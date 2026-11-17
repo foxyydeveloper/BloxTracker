@@ -35,8 +35,16 @@ DEFAULT_MAX_CCU = 5_000
 DEFAULT_MIN_VISITS = 100_000
 DEFAULT_MAX_VISITS = 5_000_000
 
-PAGES_PER_SORT = 6        # how deep to page through each Roblox discovery sort
-MAX_SORTS = 8             # how many discovery sorts to scan
+PAGES_PER_SORT = 10       # how deep to page through each Roblox discovery sort
+MAX_SORTS = 40            # how many discovery sorts to scan
+
+# Used when no keyword is given, to pull in mid-sized games that never hit the top lists
+DISCOVERY_KEYWORDS = [
+    "tycoon", "simulator", "obby", "rpg", "anime", "horror", "survival", "fighting",
+    "shooter", "racing", "story", "roleplay", "tower defense", "sandbox", "clicker",
+    "adventure", "battlegrounds", "pvp", "co-op", "puzzle", "sports", "farming",
+    "fishing", "pet", "dungeon", "zombie", "escape", "parkour", "hangout", "strategy",
+]
 DETAILS_CHUNK = 50        # universe IDs per details request
 SOCIAL_CONCURRENCY = 8    # parallel social-link lookups
 CACHE_SECONDS = 180       # reuse scan results for a few minutes (be nice to Roblox)
@@ -132,7 +140,16 @@ class RobloxClient:
         if key:
             ids = await self._discover_from_keyword(key)
         else:
-            ids = await self._discover_from_sorts()
+            sem = asyncio.Semaphore(5)
+
+            async def kw(k: str) -> set[int]:
+                async with sem:
+                    return await self._discover_from_keyword(k)
+
+            parts = await asyncio.gather(
+                self._discover_from_sorts(), *(kw(k) for k in DISCOVERY_KEYWORDS)
+            )
+            ids = set().union(*parts)
 
         self._cache[key] = (time.time(), ids)
         return ids
@@ -268,12 +285,16 @@ async def findgames(
     results = results[:count]
 
     if not results:
-        await interaction.followup.send(
-            f"Scanned {len(details)} games, but none matched "
-            f"({fmt(min_ccu)}-{fmt(max_ccu)} CCU, {fmt(min_visits)}-{fmt(max_visits)} visits"
-            f"{', with a Discord' if require_discord else ''}). "
-            "Try widening the ranges or using a keyword."
-        )
+        if matches and require_discord:
+            reason = (
+                f"{len(matches)} were in your CCU/visits range, but none list a Discord. "
+                "Try running it again, or set require_discord to False."
+            )
+        elif not matches:
+            reason = "None were in your CCU/visits range. Try widening the ranges or using a keyword."
+        else:
+            reason = "Try running it again."
+        await interaction.followup.send(f"Scanned {len(details)} games. {reason}")
         return
 
     embed = discord.Embed(
