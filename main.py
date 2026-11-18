@@ -1,11 +1,23 @@
 import os
 import discord
 from discord.ext import commands
+from discord import app_commands
+from utils import get_game_stats, GameStatsError
 
 intents = discord.Intents.default()
 bot = commands.Bot(command_prefix=commands.when_mentioned, intents=intents)
 
-
+@bot.tree.command(name="stats", description="Show public stats for a Roblox game")
+@app_commands.describe(link="The Roblox game link")
+async def stats(interaction: discord.Interaction, link: str):
+    await interaction.response.defer()
+    try:
+        embed = await get_game_stats(link)
+    except GameStatsError as e:
+        await interaction.followup.send(str(e), ephemeral=True)
+        return
+    await interaction.followup.send(embed=embed)
+    
 @bot.event
 async def on_ready():
     await bot.tree.sync()
