@@ -7,6 +7,15 @@ import discord
 
 PLACE_RE = re.compile(r"roblox\.com/(?:[a-z]{2}/)?games/(\d+)")
 
+SOCIAL_EMOJIS = {
+    "discord": "💬",
+    "youtube": "▶️",
+    "twitter": "🐦",
+    "facebook": "📘",
+    "twitch": "🟣",
+    "guilded": "🛡️",
+}
+
 
 class GameStatsError(Exception):
     pass
@@ -18,13 +27,43 @@ async def _get_json(session, url, **params):
         return await r.json()
 
 
+async def _get_social_links(session, universe_id):
+    # Social links are optional, so never let a failure here break /stats
+    try:
+        return await _get_json(
+            session, f"https://games.roblox.com/v1/games/{universe_id}/social-links/list"
+        )
+    except Exception:
+        return {"data": []}
+
+
 def _ts(iso: str) -> str:
     iso = re.sub(r"\.\d+", "", iso).replace("Z", "+00:00")
     dt = datetime.fromisoformat(iso).astimezone(timezone.utc)
     return f"<t:{int(dt.timestamp())}:D>"
 
 
-async def get_game_stats(link: str) -> discord.Embed:
+def _build_view(socials: dict) -> discord.ui.View:
+    view = discord.ui.View()
+    for link in socials.get("data", [])[:25]:  # Discord allows max 25 buttons
+        url = link.get("url")
+        if not url:
+            continue
+        kind = link.get("type") or "Link"
+        label = (link.get("title") or kind)[:80]
+        view.add_item(
+            discord.ui.Button(
+                style=discord.ButtonStyle.link,
+                label=label,
+                url=url,
+                emoji=SOCIAL_EMOJIS.get(kind.lower(), "🔗"),
+            )
+        )
+    return view
+
+
+async def get_game_stats(link: str):
+    """Returns (embed, view). The view is empty if the game has no social links."""
     match = PLACE_RE.search(link)
     if not match:
         raise GameStatsError("That doesn't look like a valid Roblox game link.")
@@ -39,7 +78,7 @@ async def get_game_stats(link: str) -> discord.Embed:
             if not universe_id:
                 raise GameStatsError("I couldn't find that game.")
 
-            details, votes, icons = await asyncio.gather(
+            details, votes, icons, socials = await asyncio.gather(
                 _get_json(session, "https://games.roblox.com/v1/games", universeIds=universe_id),
                 _get_json(session, "https://games.roblox.com/v1/games/votes", universeIds=universe_id),
                 _get_json(
@@ -49,6 +88,7 @@ async def get_game_stats(link: str) -> discord.Embed:
                     size="512x512",
                     format="Png",
                 ),
+                _get_social_links(session, universe_id),
             )
     except aiohttp.ClientError:
         raise GameStatsError("Couldn't reach Roblox right now, try again later.")
@@ -84,4 +124,5 @@ async def get_game_stats(link: str) -> discord.Embed:
     embed.add_field(name="Max Players", value=str(game["maxPlayers"]))
     embed.add_field(name="Created", value=_ts(game["created"]))
     embed.add_field(name="Updated", value=_ts(game["updated"]))
-    return embed
+
+    return embed, _build_view(socials)
