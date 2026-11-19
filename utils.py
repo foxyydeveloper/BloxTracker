@@ -8,6 +8,9 @@ import discord
 
 PLACE_RE = re.compile(r"roblox\.com/(?:[a-z]{2}/)?games/(\d+)")
 
+MAX_LOG_IMAGES = 15
+GALLERY_LIMIT = 10  # Discord allows max 10 items per media gallery
+
 SOCIAL_EMOJIS = {
     "discord": "💬",
     "youtube": "▶️",
@@ -21,6 +24,8 @@ SOCIAL_EMOJIS = {
 class GameStatsError(Exception):
     pass
 
+
+# ---------------------------------------------------------------- helpers
 
 async def _get_json(session, url, **params):
     async with session.get(url, params=params) as r:
@@ -51,6 +56,12 @@ def _ts(iso: str) -> str:
     return f"<t:{int(dt.timestamp())}:D>"
 
 
+def _genre_text(game: dict) -> str:
+    genre = game.get("genre_l1") or game.get("genre") or "N/A"
+    subgenre = game.get("genre_l2")
+    return f"{genre} / {subgenre}" if subgenre else genre
+
+
 def _build_view(socials: dict) -> discord.ui.View:
     view = discord.ui.View()
     for link in socials.get("data", [])[:25]:  # Discord allows max 25 buttons
@@ -70,8 +81,9 @@ def _build_view(socials: dict) -> discord.ui.View:
     return view
 
 
-async def get_game_stats(link: str):
-    """Returns (embed, view). The view is empty if the game has no social links."""
+# ------------------------------------------------------- shared fetching
+
+async def _fetch_game(link: str, with_socials: bool = False) -> dict:
     match = PLACE_RE.search(link)
     if not match:
         raise GameStatsError("That doesn't look like a valid Roblox game link.")
@@ -86,7 +98,7 @@ async def get_game_stats(link: str):
             if not universe_id:
                 raise GameStatsError("I couldn't find that game.")
 
-            details, votes, icons, socials = await asyncio.gather(
+            tasks = [
                 _get_json(session, "https://games.roblox.com/v1/games", universeIds=universe_id),
                 _get_json(session, "https://games.roblox.com/v1/games/votes", universeIds=universe_id),
                 _get_json(
@@ -96,10 +108,15 @@ async def get_game_stats(link: str):
                     size="512x512",
                     format="Png",
                 ),
-                _get_social_links(session, universe_id),
-            )
+            ]
+            if with_socials:
+                tasks.append(_get_social_links(session, universe_id))
+            results = await asyncio.gather(*tasks)
     except aiohttp.ClientError:
         raise GameStatsError("Couldn't reach Roblox right now, try again later.")
+
+    details, votes, icons = results[:3]
+    socials = results[3] if with_socials else {"data": []}
 
     if not details.get("data"):
         raise GameStatsError("I couldn't find that game.")
@@ -112,28 +129,139 @@ async def get_game_stats(link: str):
     total = up + down
     ratio = f"{up / total * 100:.1f}%" if total else "N/A"
 
+    icon = None
+    if icons.get("data") and icons["data"][0].get("imageUrl"):
+        icon = icons["data"][0]["imageUrl"]
+
+    return {
+        "universe_id": universe_id,
+        "game": game,
+        "up": up,
+        "down": down,
+        "ratio": ratio,
+        "icon": icon,
+        "socials": socials,
+    }
+
+
+# ------------------------------------------------------------------ /stats
+
+async def get_game_stats(link: str):
+    """Returns (embed, view). The view is empty if the game has no social links."""
+    data = await _fetch_game(link, with_socials=True)
+    game, up, down = data["game"], data["up"], data["down"]
+
     price = game.get("price")
-    genre = game.get("genre_l1") or game.get("genre") or "N/A"
-    subgenre = game.get("genre_l2")
-    genre_text = f"{genre} / {subgenre}" if subgenre else genre
     embed = discord.Embed(
         title=game["name"],
         url=f"https://www.roblox.com/games/{game['rootPlaceId']}",
         color=discord.Color.blurple(),
     )
-    if icons.get("data") and icons["data"][0].get("imageUrl"):
-        embed.set_thumbnail(url=icons["data"][0]["imageUrl"])
+    if data["icon"]:
+        embed.set_thumbnail(url=data["icon"])
 
     creator = game["creator"]
     embed.add_field(name="Creator", value=f"{creator['name']} ({creator['type']})")
-    embed.add_field(name="Genre", value=genre_text)
+    embed.add_field(name="Genre", value=_genre_text(game))
     embed.add_field(name="Price", value=f"{price} Robux" if price else "Free")
     embed.add_field(name="Playing", value=f"{game['playing']:,}")
     embed.add_field(name="Visits", value=f"{game['visits']:,}")
     embed.add_field(name="Favorites", value=f"{game['favoritedCount']:,}")
-    embed.add_field(name="Likes", value=f"👍 {up:,}  👎 {down:,}  ({ratio})")
+    embed.add_field(name="Likes", value=f"👍 {up:,}  👎 {down:,}  ({data['ratio']})")
     embed.add_field(name="Max Players", value=str(game["maxPlayers"]))
     embed.add_field(name="Created", value=_ts(game["created"]))
     embed.add_field(name="Updated", value=_ts(game["updated"]))
 
-    return embed, _build_view(socials)
+    return embed, _build_view(data["socials"])
+
+
+# -------------------------------------------------------------------- /log
+
+class GameLogView(discord.ui.LayoutView):
+    """Components V2 layout: info container, stats container, images, buttons."""
+
+    def __init__(self, data: dict, image_names: list):
+        super().__init__()
+        game = data["game"]
+        game_url = f"https://www.roblox.com/games/{game['rootPlaceId']}"
+
+        # Container 1: name, universe id, genre (+ icon on the right)
+        header = discord.ui.TextDisplay(
+            f"**{game['name']}**\n"
+            f"**Universe ID**: `{data['universe_id']}`\n"
+            f"**Genre**: {_genre_text(game)}"
+        )
+        if data["icon"]:
+            top = discord.ui.Section(header, accessory=discord.ui.Thumbnail(data["icon"]))
+            self.add_item(discord.ui.Container(top))
+        else:
+            self.add_item(discord.ui.Container(header))
+
+        # Container 2: stats
+        stats = discord.ui.TextDisplay(
+            f"**Active Players:** {game['playing']:,}\n"
+            f"**Total Visits:** {game['visits']:,}\n"
+            f"**Favourites:** {game['favoritedCount']:,}\n"
+            f"**Likes:** {data['up']:,} • **Dislikes:** {data['down']:,}\n"
+            f"**Like Ratio:** {data['ratio']}\n"
+            f"**Created on:** {_ts(game['created'])}\n"
+            f"**Updated on:** {_ts(game['updated'])}"
+        )
+        self.add_item(discord.ui.Container(stats))
+
+        # Container 3: images (a gallery holds max 10, so split into chunks)
+        if image_names:
+            images = discord.ui.Container()
+            for i in range(0, len(image_names), GALLERY_LIMIT):
+                chunk = image_names[i : i + GALLERY_LIMIT]
+                images.add_item(
+                    discord.ui.MediaGallery(
+                        *[discord.MediaGalleryItem(f"attachment://{n}") for n in chunk]
+                    )
+                )
+            self.add_item(images)
+
+        # Container 4: game button + group/creator button
+        buttons = [
+            discord.ui.Button(
+                style=discord.ButtonStyle.link,
+                label=game["name"][:80],
+                url=game_url,
+            )
+        ]
+        creator = game.get("creator") or {}
+        if creator.get("id") and creator.get("name"):
+            if creator.get("type") == "Group":
+                creator_url = f"https://www.roblox.com/communities/{creator['id']}"
+            else:
+                creator_url = f"https://www.roblox.com/users/{creator['id']}/profile"
+            buttons.append(
+                discord.ui.Button(
+                    style=discord.ButtonStyle.link,
+                    label=creator["name"][:80],
+                    url=creator_url,
+                )
+            )
+        self.add_item(discord.ui.Container(discord.ui.ActionRow(*buttons)))
+
+
+async def build_game_log(link: str, attachments: list):
+    """Returns (view, files) ready for interaction.followup.send(view=view, files=files)."""
+    if len(attachments) > MAX_LOG_IMAGES:
+        raise GameStatsError(f"You can add up to {MAX_LOG_IMAGES} images.")
+
+    for att in attachments:
+        if not (att.content_type or "").startswith("image/"):
+            raise GameStatsError(f"`{att.filename}` isn't an image.")
+
+    data = await _fetch_game(link)
+
+    names = []
+    for i, att in enumerate(attachments, 1):
+        ext = os.path.splitext(att.filename)[1].lower() or ".png"
+        names.append(f"img{i}{ext}")
+    files = await asyncio.gather(
+        *(att.to_file(filename=n) for att, n in zip(attachments, names))
+    )
+
+    return GameLogView(data, names), list(files)
