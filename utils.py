@@ -8,7 +8,7 @@ import discord
 
 PLACE_RE = re.compile(r"roblox\.com/(?:[a-z]{2}/)?games/(\d+)")
 
-MAX_LOG_IMAGES = 15
+MAX_LOG_IMAGES = 11
 GALLERY_LIMIT = 10  # Discord allows max 10 items per media gallery
 
 SOCIAL_EMOJIS = {
@@ -83,7 +83,7 @@ def _build_view(socials: dict) -> discord.ui.View:
 
 # ------------------------------------------------------- shared fetching
 
-async def _fetch_game(link: str, with_socials: bool = False) -> dict:
+async def fetch_game_data(link: str, with_socials: bool = False) -> dict:
     match = PLACE_RE.search(link)
     if not match:
         raise GameStatsError("That doesn't look like a valid Roblox game link.")
@@ -148,7 +148,7 @@ async def _fetch_game(link: str, with_socials: bool = False) -> dict:
 
 async def get_game_stats(link: str):
     """Returns (embed, view). The view is empty if the game has no social links."""
-    data = await _fetch_game(link, with_socials=True)
+    data = await fetch_game_data(link, with_socials=True)
     game, up, down = data["game"], data["up"], data["down"]
 
     price = game.get("price")
@@ -232,29 +232,29 @@ class GameLogView(discord.ui.LayoutView):
         creator = game.get("creator") or {}
         if creator.get("id") and creator.get("name"):
             if creator.get("type") == "Group":
+                tag = "[GROUP]"
                 creator_url = f"https://www.roblox.com/communities/{creator['id']}"
             else:
+                tag = "[USER]"
                 creator_url = f"https://www.roblox.com/users/{creator['id']}/profile"
+            label = f"{creator['name'][: 80 - len(tag) - 1]} {tag}"
             buttons.append(
                 discord.ui.Button(
                     style=discord.ButtonStyle.link,
-                    label=creator["name"][:80],
+                    label=label,
                     url=creator_url,
                 )
             )
         self.add_item(discord.ui.Container(discord.ui.ActionRow(*buttons)))
 
 
-async def build_game_log(link: str, attachments: list):
+async def build_game_log(data: dict, attachments: list):
     """Returns (view, files) ready for interaction.followup.send(view=view, files=files)."""
-    if len(attachments) > MAX_LOG_IMAGES:
-        raise GameStatsError(f"You can add up to {MAX_LOG_IMAGES} images.")
+    attachments = attachments[:MAX_LOG_IMAGES]
 
     for att in attachments:
         if not (att.content_type or "").startswith("image/"):
             raise GameStatsError(f"`{att.filename}` isn't an image.")
-
-    data = await _fetch_game(link)
 
     names = []
     for i, att in enumerate(attachments, 1):
