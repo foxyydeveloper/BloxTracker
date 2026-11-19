@@ -99,7 +99,7 @@ async def log(interaction: discord.Interaction, link: str):
     t0 = time.perf_counter()
 
     try:
-        data = await fetch_game_data(link)
+        data = await fetch_game_data(link, with_links=True)
     except GameStatsError as e:
         await interaction.followup.send(str(e), ephemeral=True)
         return
@@ -115,15 +115,14 @@ async def log(interaction: discord.Interaction, link: str):
     print(f"[log] collected {len(images)} image(s) at {time.perf_counter() - t0:.1f}s")
 
     try:
-        parts = await build_game_log(data, images)
+        view, files = await build_game_log(data, images)
     except GameStatsError as e:
         await interaction.followup.send(str(e), ephemeral=True)
         return
     print(f"[log] downloaded images at {time.perf_counter() - t0:.1f}s")
 
     try:
-        for view, files in parts:
-            await interaction.followup.send(view=view, files=files)
+        await interaction.followup.send(view=view, files=files)
     except discord.HTTPException as e:
         print(f"[log] send failed: HTTP {e.status}, code {e.code}, {e.text}")
         await interaction.followup.send(
