@@ -115,19 +115,20 @@ async def log(interaction: discord.Interaction, link: str):
     print(f"[log] collected {len(images)} image(s) at {time.perf_counter() - t0:.1f}s")
 
     try:
-        view, files = await build_game_log(data, images)
+        parts = await build_game_log(data, images)
     except GameStatsError as e:
         await interaction.followup.send(str(e), ephemeral=True)
         return
     print(f"[log] downloaded images at {time.perf_counter() - t0:.1f}s")
 
     try:
-        await interaction.followup.send(view=view, files=files)
+        for view, files in parts:
+            await interaction.followup.send(view=view, files=files)
     except discord.HTTPException as e:
         print(f"[log] send failed: HTTP {e.status}, code {e.code}, {e.text}")
-        hint = " The images may be too large for this server's upload limit." if e.status == 413 else ""
         await interaction.followup.send(
-            f"Couldn't post the log (Discord error {e.status}).{hint}", ephemeral=True
+            f"Couldn't post the log (Discord error {e.status}).\n```{(e.text or '')[:300]}```",
+            ephemeral=True,
         )
         return
     print(f"[log] posted at {time.perf_counter() - t0:.1f}s")
