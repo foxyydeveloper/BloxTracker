@@ -8,15 +8,10 @@ import aiohttp
 import discord
 
 PLACE_RE = re.compile(r"roblox\.com/(?:[a-z]{2}/)?games/(\d+)")
-INVITE_RE = re.compile(
-    r"(?:https?://)?(?:www\.)?(?:discord(?:app)?\.com/invite|discord\.gg)/([A-Za-z0-9-]{2,32})",
-    re.IGNORECASE,
-)
 
 MAX_LOG_IMAGES = 12
 GALLERY_LIMIT = 10  # Discord allows max 10 items per media gallery
 MAX_FILES_PER_MESSAGE = 10  # Discord allows max 10 attachments per message
-MAX_DISCORD_LINKS = 6
 
 IMAGE_EXTS = (".png", ".jpg", ".jpeg", ".gif", ".webp")
 
@@ -112,42 +107,16 @@ def _build_view(socials: dict) -> discord.ui.View:
     return view
 
 
-# ------------------------------------------------- group / owner / discord
+# ------------------------------------------------------ group / owner
 
-async def _resolve_invite(session, code):
-    """Returns (alive, server_name). Unknown errors keep the link (alive=True)."""
-    try:
-        async with session.get(f"https://discord.com/api/v10/invites/{code}") as r:
-            if r.status == 404:
-                return False, None  # expired / invalid invite
-            if r.status != 200:
-                return True, None
-            body = await r.json()
-            return True, (body.get("guild") or {}).get("name")
-    except Exception:
-        return True, None
-
-
-async def _collect_links(session, game: dict, socials: dict) -> dict:
-    """Finds the group, owner and Discord invite links for a game."""
+async def _collect_links(session, game: dict) -> dict:
+    """Finds the Roblox group and owner for a game (Roblox links only)."""
     creator = game.get("creator") or {}
     group = owner = None
-    texts = [game.get("description") or ""]
-    raw_discord_urls = []
-
-    def add_social(links_json):
-        for link in links_json.get("data", []):
-            if (link.get("type") or "").lower() == "discord" and link.get("url"):
-                raw_discord_urls.append(link["url"])
-
-    add_social(socials)  # game social links (only available with ROBLOX_COOKIE)
 
     creator_id = creator.get("id")
     if creator_id and creator.get("type") == "Group":
-        info, group_socials = await asyncio.gather(
-            _safe_json(session, f"https://groups.roblox.com/v1/groups/{creator_id}", "group"),
-            _safe_json(session, f"https://groups.roblox.com/v1/groups/{creator_id}/social-links", "group-social-links"),
-        )
+        info = await _safe_json(session, f"https://groups.roblox.com/v1/groups/{creator_id}", "group")
         group = {
             "name": info.get("name") or creator.get("name") or "Group",
             "url": f"https://www.roblox.com/communities/{creator_id}",
@@ -158,8 +127,6 @@ async def _collect_links(session, game: dict, socials: dict) -> dict:
                 "name": owner_info.get("username") or owner_info.get("displayName") or "Owner",
                 "url": f"https://www.roblox.com/users/{owner_info['userId']}/profile",
             }
-        texts.append(info.get("description") or "")
-        add_social(group_socials)
     elif creator_id:
         # A user made the game, so they are the owner
         owner = {
@@ -167,30 +134,7 @@ async def _collect_links(session, game: dict, socials: dict) -> dict:
             "url": f"https://www.roblox.com/users/{creator_id}/profile",
         }
 
-    # Collect unique invites: social links first, then anything in the descriptions
-    codes, extra_urls = [], []
-    for url in raw_discord_urls:
-        m = INVITE_RE.search(url)
-        if m:
-            if m.group(1) not in codes:
-                codes.append(m.group(1))
-        elif url not in extra_urls:
-            extra_urls.append(url)
-    for text in texts:
-        for code in INVITE_RE.findall(text):
-            if code not in codes:
-                codes.append(code)
-    codes = codes[:MAX_DISCORD_LINKS]
-
-    resolved = await asyncio.gather(*(_resolve_invite(session, c) for c in codes))
-    discords = []
-    for code, (alive, name) in zip(codes, resolved):
-        if alive:
-            discords.append({"name": name or f"discord.gg/{code}", "url": f"https://discord.gg/{code}"})
-    for url in extra_urls[: max(0, MAX_DISCORD_LINKS - len(discords))]:
-        discords.append({"name": "Discord", "url": url})
-
-    return {"group": group, "owner": owner, "discords": discords}
+    return {"group": group, "owner": owner}
 
 
 # ------------------------------------------------------- shared fetching
@@ -200,7 +144,7 @@ async def fetch_game_data(link: str, with_socials: bool = False, with_links: boo
     if not match:
         raise GameStatsError("That doesn't look like a valid Roblox game link.")
     place_id = match.group(1)
-    need_socials = with_socials or with_links
+    need_socials = with_socials
 
     links = None
     try:
@@ -235,7 +179,7 @@ async def fetch_game_data(link: str, with_socials: bool = False, with_links: boo
             game = details["data"][0]
 
             if with_links:
-                links = await _collect_links(session, game, socials)
+                links = await _collect_links(session, game)
     except (aiohttp.ClientError, asyncio.TimeoutError):
         raise GameStatsError("Couldn't reach Roblox right now, try again later.")
 
@@ -296,7 +240,7 @@ async def get_game_stats(link: str):
 # -------------------------------------------------------------------- /log
 
 class GameLogView(discord.ui.LayoutView):
-    """Components V2 layout: info container, stats container, images, links."""
+    """Components V2 layout: info container, stats container, images, Roblox links."""
 
     def __init__(self, data: dict, image_names: list):
         super().__init__()
@@ -340,7 +284,7 @@ class GameLogView(discord.ui.LayoutView):
                 )
             self.add_item(images)
 
-        # Container 4: links -> [Game] [Group] [Owner] and every [Discord] found
+        # Container 4: Roblox links -> [Game] [Group] [Owner]
         def link_button(label, url):
             return discord.ui.Button(style=discord.ButtonStyle.link, label=label, url=url)
 
@@ -349,8 +293,6 @@ class GameLogView(discord.ui.LayoutView):
             buttons.append(link_button(_label(links["group"]["name"], "[Group]"), links["group"]["url"]))
         if links.get("owner"):
             buttons.append(link_button(_label(links["owner"]["name"], "[Owner]"), links["owner"]["url"]))
-        for d in links.get("discords", []):
-            buttons.append(link_button(_label(d["name"], "[Discord]"), d["url"]))
 
         # An action row holds max 5 buttons
         rows = [discord.ui.ActionRow(*buttons[i : i + 5]) for i in range(0, len(buttons), 5)]
