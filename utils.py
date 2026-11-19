@@ -21,8 +21,15 @@ SOCIAL_EMOJIS = {
 }
 
 
+IMAGE_EXTS = (".png", ".jpg", ".jpeg", ".gif", ".webp")
+
+
 class GameStatsError(Exception):
     pass
+
+
+def is_image(att) -> bool:
+    return (att.content_type or "").startswith("image/") or att.filename.lower().endswith(IMAGE_EXTS)
 
 
 # ---------------------------------------------------------------- helpers
@@ -90,7 +97,7 @@ async def fetch_game_data(link: str, with_socials: bool = False) -> dict:
     place_id = match.group(1)
 
     try:
-        async with aiohttp.ClientSession() as session:
+        async with aiohttp.ClientSession(timeout=aiohttp.ClientTimeout(total=15)) as session:
             universe = await _get_json(
                 session, f"https://apis.roblox.com/universes/v1/places/{place_id}/universe"
             )
@@ -112,7 +119,7 @@ async def fetch_game_data(link: str, with_socials: bool = False) -> dict:
             if with_socials:
                 tasks.append(_get_social_links(session, universe_id))
             results = await asyncio.gather(*tasks)
-    except aiohttp.ClientError:
+    except (aiohttp.ClientError, asyncio.TimeoutError):
         raise GameStatsError("Couldn't reach Roblox right now, try again later.")
 
     details, votes, icons = results[:3]
@@ -253,7 +260,7 @@ async def build_game_log(data: dict, attachments: list):
     attachments = attachments[:MAX_LOG_IMAGES]
 
     for att in attachments:
-        if not (att.content_type or "").startswith("image/"):
+        if not is_image(att):
             raise GameStatsError(f"`{att.filename}` isn't an image.")
 
     names = []

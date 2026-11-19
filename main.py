@@ -1,5 +1,7 @@
 import asyncio
 import os
+import time
+import traceback
 
 import discord
 from discord import app_commands
@@ -11,6 +13,7 @@ from utils import (
     build_game_log,
     fetch_game_data,
     get_game_stats,
+    is_image,
 )
 
 intents = discord.Intents.default()
@@ -18,12 +21,8 @@ intents.message_content = True  # needed to read image attachments you upload
 bot = commands.Bot(command_prefix=commands.when_mentioned, intents=intents)
 
 PER_MESSAGE_LIMIT = 10  # Discord's max attachments per message
-START_TIMEOUT = 90      # seconds to wait for the first upload
+START_TIMEOUT = 60      # seconds to wait for the first upload
 IDLE_TIMEOUT = 30       # seconds to wait for a follow-up message after a full one
-
-
-def _is_image(att: discord.Attachment) -> bool:
-    return (att.content_type or "").startswith("image/")
 
 
 async def collect_images(interaction: discord.Interaction) -> list:
@@ -32,7 +31,7 @@ async def collect_images(interaction: discord.Interaction) -> list:
     def check(m: discord.Message) -> bool:
         if m.author.id != interaction.user.id or m.channel.id != interaction.channel_id:
             return False
-        return m.content.strip().lower() == "skip" or any(_is_image(a) for a in m.attachments)
+        return m.content.strip().lower() == "skip" or any(is_image(a) for a in m.attachments)
 
     images = []
     timeout = START_TIMEOUT
@@ -41,7 +40,7 @@ async def collect_images(interaction: discord.Interaction) -> list:
             msg = await bot.wait_for("message", check=check, timeout=timeout)
         except asyncio.TimeoutError:
             break
-        batch = [a for a in msg.attachments if _is_image(a)]
+        batch = [a for a in msg.attachments if is_image(a)]
         if not batch:  # they typed "skip"
             break
         images.extend(batch)
@@ -52,9 +51,28 @@ async def collect_images(interaction: discord.Interaction) -> list:
 
 
 @bot.event
-async def on_ready():
+async def setup_hook():
+    # Sync once at startup (on_ready can fire many times and syncing there is rate limited)
     await bot.tree.sync()
+
+
+@bot.event
+async def on_ready():
     print(f"Logged in as {bot.user}")
+
+
+@bot.tree.error
+async def on_app_command_error(interaction: discord.Interaction, error: app_commands.AppCommandError):
+    # Show errors in the console AND to the user instead of silently hanging
+    print("".join(traceback.format_exception(type(error), error, error.__traceback__)))
+    msg = "Something went wrong. Check the bot console for details."
+    try:
+        if interaction.response.is_done():
+            await interaction.followup.send(msg, ephemeral=True)
+        else:
+            await interaction.response.send_message(msg, ephemeral=True)
+    except discord.HTTPException:
+        pass
 
 
 @bot.tree.command(name="ping", description="Check if the bot is alive")
@@ -78,12 +96,14 @@ async def stats(interaction: discord.Interaction, link: str):
 @app_commands.describe(link="The Roblox game link")
 async def log(interaction: discord.Interaction, link: str):
     await interaction.response.defer(ephemeral=True)
+    t0 = time.perf_counter()
 
     try:
         data = await fetch_game_data(link)
     except GameStatsError as e:
         await interaction.followup.send(str(e), ephemeral=True)
         return
+    print(f"[log] fetched game data in {time.perf_counter() - t0:.1f}s")
 
     await interaction.followup.send(
         f"📸 Send your images now in this channel (up to {MAX_LOG_IMAGES}).\n"
@@ -92,14 +112,25 @@ async def log(interaction: discord.Interaction, link: str):
         ephemeral=True,
     )
     images = await collect_images(interaction)
+    print(f"[log] collected {len(images)} image(s) at {time.perf_counter() - t0:.1f}s")
 
     try:
         view, files = await build_game_log(data, images)
     except GameStatsError as e:
         await interaction.followup.send(str(e), ephemeral=True)
         return
+    print(f"[log] downloaded images at {time.perf_counter() - t0:.1f}s")
 
-    await interaction.followup.send(view=view, files=files)
+    try:
+        await interaction.followup.send(view=view, files=files)
+    except discord.HTTPException as e:
+        print(f"[log] send failed: HTTP {e.status}, code {e.code}, {e.text}")
+        hint = " The images may be too large for this server's upload limit." if e.status == 413 else ""
+        await interaction.followup.send(
+            f"Couldn't post the log (Discord error {e.status}).{hint}", ephemeral=True
+        )
+        return
+    print(f"[log] posted at {time.perf_counter() - t0:.1f}s")
     await interaction.edit_original_response(content="Logged ✅")
 
 
