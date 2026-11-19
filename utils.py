@@ -10,6 +10,7 @@ PLACE_RE = re.compile(r"roblox\.com/(?:[a-z]{2}/)?games/(\d+)")
 
 MAX_LOG_IMAGES = 11
 GALLERY_LIMIT = 10  # Discord allows max 10 items per media gallery
+MAX_FILES_PER_MESSAGE = 10  # Discord allows max 10 attachments per message
 
 SOCIAL_EMOJIS = {
     "discord": "💬",
@@ -187,36 +188,37 @@ async def get_game_stats(link: str):
 class GameLogView(discord.ui.LayoutView):
     """Components V2 layout: info container, stats container, images, buttons."""
 
-    def __init__(self, data: dict, image_names: list):
+    def __init__(self, data: dict, image_names: list, show_header: bool = True, show_buttons: bool = True):
         super().__init__()
         game = data["game"]
         game_url = f"https://www.roblox.com/games/{game['rootPlaceId']}"
 
-        # Container 1: name, universe id, genre (+ icon on the right)
-        header = discord.ui.TextDisplay(
-            f"**{game['name']}**\n"
-            f"**Universe ID**: `{data['universe_id']}`\n"
-            f"**Genre**: {_genre_text(game)}"
-        )
-        if data["icon"]:
-            top = discord.ui.Section(header, accessory=discord.ui.Thumbnail(data["icon"]))
-            self.add_item(discord.ui.Container(top))
-        else:
-            self.add_item(discord.ui.Container(header))
+        if show_header:
+            # Container 1: name, universe id, genre (+ icon on the right)
+            header = discord.ui.TextDisplay(
+                f"**{game['name']}**\n"
+                f"**Universe ID**: `{data['universe_id']}`\n"
+                f"**Genre**: {_genre_text(game)}"
+            )
+            if data["icon"]:
+                top = discord.ui.Section(header, accessory=discord.ui.Thumbnail(data["icon"]))
+                self.add_item(discord.ui.Container(top))
+            else:
+                self.add_item(discord.ui.Container(header))
 
-        # Container 2: stats
-        stats = discord.ui.TextDisplay(
-            f"**Active Players:** {game['playing']:,}\n"
-            f"**Total Visits:** {game['visits']:,}\n"
-            f"**Favourites:** {game['favoritedCount']:,}\n"
-            f"**Likes:** {data['up']:,} • **Dislikes:** {data['down']:,}\n"
-            f"**Like Ratio:** {data['ratio']}\n"
-            f"**Created on:** {_ts(game['created'])}\n"
-            f"**Updated on:** {_ts(game['updated'])}"
-        )
-        self.add_item(discord.ui.Container(stats))
+            # Container 2: stats
+            stats = discord.ui.TextDisplay(
+                f"**Active Players:** {game['playing']:,}\n"
+                f"**Total Visits:** {game['visits']:,}\n"
+                f"**Favourites:** {game['favoritedCount']:,}\n"
+                f"**Likes:** {data['up']:,} • **Dislikes:** {data['down']:,}\n"
+                f"**Like Ratio:** {data['ratio']}\n"
+                f"**Created on:** {_ts(game['created'])}\n"
+                f"**Updated on:** {_ts(game['updated'])}"
+            )
+            self.add_item(discord.ui.Container(stats))
 
-        # Container 3: images (a gallery holds max 10, so split into chunks)
+        # Container 3: images
         if image_names:
             images = discord.ui.Container()
             for i in range(0, len(image_names), GALLERY_LIMIT):
@@ -229,34 +231,39 @@ class GameLogView(discord.ui.LayoutView):
             self.add_item(images)
 
         # Container 4: game button + group/creator button
-        buttons = [
-            discord.ui.Button(
-                style=discord.ButtonStyle.link,
-                label=game["name"][:80],
-                url=game_url,
-            )
-        ]
-        creator = game.get("creator") or {}
-        if creator.get("id") and creator.get("name"):
-            if creator.get("type") == "Group":
-                tag = "[GROUP]"
-                creator_url = f"https://www.roblox.com/communities/{creator['id']}"
-            else:
-                tag = "[USER]"
-                creator_url = f"https://www.roblox.com/users/{creator['id']}/profile"
-            label = f"{creator['name'][: 80 - len(tag) - 1]} {tag}"
-            buttons.append(
+        if show_buttons:
+            buttons = [
                 discord.ui.Button(
                     style=discord.ButtonStyle.link,
-                    label=label,
-                    url=creator_url,
+                    label=game["name"][:80],
+                    url=game_url,
                 )
-            )
-        self.add_item(discord.ui.Container(discord.ui.ActionRow(*buttons)))
+            ]
+            creator = game.get("creator") or {}
+            if creator.get("id") and creator.get("name"):
+                if creator.get("type") == "Group":
+                    tag = "[GROUP]"
+                    creator_url = f"https://www.roblox.com/communities/{creator['id']}"
+                else:
+                    tag = "[USER]"
+                    creator_url = f"https://www.roblox.com/users/{creator['id']}/profile"
+                label = f"{creator['name'][: 80 - len(tag) - 1]} {tag}"
+                buttons.append(
+                    discord.ui.Button(
+                        style=discord.ButtonStyle.link,
+                        label=label,
+                        url=creator_url,
+                    )
+                )
+            self.add_item(discord.ui.Container(discord.ui.ActionRow(*buttons)))
 
 
 async def build_game_log(data: dict, attachments: list):
-    """Returns (view, files) ready for interaction.followup.send(view=view, files=files)."""
+    """Returns a list of (view, files) messages to send in order.
+
+    Discord allows max 10 attachments per message, so with 11 images the log is
+    split: message 1 = info + stats + first 10 images, message 2 = the rest + buttons.
+    """
     attachments = attachments[:MAX_LOG_IMAGES]
 
     for att in attachments:
@@ -267,8 +274,15 @@ async def build_game_log(data: dict, attachments: list):
     for i, att in enumerate(attachments, 1):
         ext = os.path.splitext(att.filename)[1].lower() or ".png"
         names.append(f"img{i}{ext}")
-    files = await asyncio.gather(
-        *(att.to_file(filename=n) for att, n in zip(attachments, names))
+    files = list(
+        await asyncio.gather(*(att.to_file(filename=n) for att, n in zip(attachments, names)))
     )
 
-    return GameLogView(data, names), list(files)
+    if len(names) <= MAX_FILES_PER_MESSAGE:
+        return [(GameLogView(data, names), files)]
+
+    n = MAX_FILES_PER_MESSAGE
+    return [
+        (GameLogView(data, names[:n], show_buttons=False), files[:n]),
+        (GameLogView(data, names[n:], show_header=False), files[n:]),
+    ]
