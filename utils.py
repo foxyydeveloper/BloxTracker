@@ -9,9 +9,10 @@ import discord
 
 PLACE_RE = re.compile(r"roblox\.com/(?:[a-z]{2}/)?games/(\d+)")
 
-MAX_LOG_IMAGES = 12
+MAX_LOG_IMAGES = 20
 GALLERY_LIMIT = 10  # Discord allows max 10 items per media gallery
 MAX_FILES_PER_MESSAGE = 10  # Discord allows max 10 attachments per message
+SEPARATOR_WIDTH = 120  # wide neon divider between joined images
 
 IMAGE_EXTS = (".png", ".jpg", ".jpeg", ".gif", ".webp")
 
@@ -299,8 +300,21 @@ class GameLogView(discord.ui.LayoutView):
         self.add_item(discord.ui.Container(*rows))
 
 
+def _separator(height: int):
+    """Wide black band with glowing white neon edges, so joined images can't be mixed up."""
+    from PIL import Image, ImageChops, ImageDraw, ImageFilter
+
+    w = SEPARATOR_WIDTH
+    band = Image.new("RGB", (w, height), (0, 0, 0))
+    draw = ImageDraw.Draw(band)
+    for cx in (22, w - 23):
+        draw.rectangle([cx - 7, 0, cx + 7, height], fill=(255, 255, 255))
+    glow = band.filter(ImageFilter.GaussianBlur(12))
+    return ImageChops.lighter(band, glow)  # crisp white lines plus a soft glow around them
+
+
 def _merge_images(blobs: list) -> bytes:
-    """Stitch images side by side into one JPEG (runs in a thread, Pillow is CPU-bound)."""
+    """Stitch images side by side with neon separators into one JPEG (runs in a thread)."""
     try:
         from PIL import Image
     except ImportError:
@@ -314,13 +328,16 @@ def _merge_images(blobs: list) -> bytes:
         im if im.height == height else im.resize((max(1, round(im.width * height / im.height)), height), Image.LANCZOS)
         for im in imgs
     ]
-    gap = 12
-    width = sum(im.width for im in resized) + gap * (len(resized) - 1)
-    canvas = Image.new("RGB", (width, height), (30, 31, 34))
+    width = sum(im.width for im in resized) + SEPARATOR_WIDTH * (len(resized) - 1)
+    canvas = Image.new("RGB", (width, height), (0, 0, 0))
+    sep = _separator(height)
     x = 0
-    for im in resized:
+    for i, im in enumerate(resized):
         canvas.paste(im, (x, 0))
-        x += im.width + gap
+        x += im.width
+        if i < len(resized) - 1:
+            canvas.paste(sep, (x, 0))
+            x += SEPARATOR_WIDTH
     if canvas.width > 4096:  # keep the file reasonable
         scale = 4096 / canvas.width
         canvas = canvas.resize((4096, max(1, round(canvas.height * scale))), Image.LANCZOS)
@@ -335,7 +352,7 @@ async def build_game_log(data: dict, attachments: list):
 
     Discord allows max 10 attachments per message. When there are more than 10
     images, the last ones are stitched together in pairs so everything still fits
-    in a single message (11 images -> 1 pair, 12 images -> 2 pairs).
+    in a single message (11 images -> 1 pair, 15 -> 5 pairs, 20 -> 10 pairs).
     """
     attachments = attachments[:MAX_LOG_IMAGES]
 
