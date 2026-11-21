@@ -29,11 +29,13 @@ FEEDS = [
 SCAN_INTERVAL_MINUTES = 3   # how often it scans
 POSTS_PER_CYCLE = 3         # max new games posted per channel per scan
 MAX_SORTS = 12              # chart sorts read per scan
-KEYWORDS_PER_CYCLE = 2      # general keyword searches per scan (rotates through SEARCH_KEYWORDS)
+KEYWORDS_PER_CYCLE = 1      # general keyword searches per scan (rotates through SEARCH_KEYWORDS)
 PRIORITY_PER_CYCLE = 1      # "new game" searches per scan (rotates through PRIORITY_KEYWORDS)
 SEARCH_DELAY = 7            # seconds between searches (Roblox rate limits them quickly)
 SORT_DELAY = 1.2            # seconds between chart reads
-RATE_LIMIT_COOLDOWN = 300   # after a 429, skip keyword searches for this many seconds
+RATE_LIMIT_COOLDOWN = 600   # after a 429, skip keyword searches this long; doubles each repeat (max 1 hour)
+MAX_DISCORD_CHECKS = 15     # games checked for a Discord link per scan
+NO_DISCORD_TTL = 6 * 3600   # a game found without any Discord link is not re-checked for this long
 DETAILS_CHUNK = 50          # Roblox rejects more than 50 universe IDs per request
 MAX_REMEMBERED = 2000       # posted games remembered per channel
 # Used even if Roblox's list of sorts can't be read
@@ -98,6 +100,8 @@ _variant_cursor = 0
 _dead_variants = set()
 _lock = None
 _search_pause_until = 0.0  # keyword searches are skipped until this monotonic time
+_search_backoff = 0.0      # current cooldown length, grows while Roblox keeps saying 429
+_no_discord = {}           # universe id -> monotonic time it was found without any Discord link
 
 
 # --------------------------------------------------------------- discovery
@@ -191,7 +195,7 @@ async def discover_universe_ids(session, report: dict = None) -> list:
     if chart_total == 0 and (device, country) != CHART_VARIANTS[0] and not utils.recently_rate_limited(60):
         _dead_variants.add((device, country))  # this device/country gives nothing, stop asking
 
-    global _search_pause_until
+    global _search_pause_until, _search_backoff
     if time.monotonic() < _search_pause_until:
         left = int(_search_pause_until - time.monotonic())
         report["searches"].append(("(skipped)", f"cooling down {left}s"))
@@ -205,12 +209,15 @@ async def discover_universe_ids(session, report: dict = None) -> list:
             except RateLimited as e:
                 utils._warn(f"[search:{kw}] {e}")
                 report["searches"].append((kw, "rate limited"))
-                _search_pause_until = time.monotonic() + RATE_LIMIT_COOLDOWN
+                _search_backoff = min((_search_backoff or RATE_LIMIT_COOLDOWN / 2) * 2, 3600)
+                _search_pause_until = time.monotonic() + _search_backoff
+                report["searches"].append(("(cooldown)", f"{int(_search_backoff)}s"))
                 break  # stop searching now; the next scans skip searches until the cooldown ends
             except Exception as e:
                 utils._warn(f"[search:{kw}] failed: {e}")
                 report["searches"].append((kw, "failed"))
                 continue
+            _search_backoff = 0.0  # a search went through, so the next 429 starts from the base cooldown
             values = _walk_values(result, "universeId")
             report["searches"].append((kw, len(values)))
             found += values
@@ -339,6 +346,8 @@ async def _run_cycle(bot, post: bool) -> dict:
 
         now = datetime.now(timezone.utc)
         selected = []  # (feed entry, channel key, game)
+        links_by_id = {}  # universe id -> links (only games that have a Discord)
+        budget = {"checks": MAX_DISCORD_CHECKS}
         for feed in FEEDS:
             key = str(feed["channel_id"])
             seen = {str(x) for x in posted.get(key, [])}
@@ -352,11 +361,14 @@ async def _run_cycle(bot, post: bool) -> dict:
                 "errors": [],
             }
             report["feeds"].append(entry)
-            selected += [(entry, key, g) for g in matches[:POSTS_PER_CYCLE]]
+            chosen = await _pick_with_discord(session, matches, links_by_id, budget)
+            entry["with_discord"] = len(chosen)
+            print(f"[feed] channel {key}: {len(chosen)} with a Discord link")
+            selected += [(entry, key, g) for g in chosen]
 
         if post and selected:
             unique = list({g["id"]: g for _, _, g in selected}.values())
-            datas = await build_game_data_batch(session, unique)  # ~3 requests for all games
+            datas = await build_game_data_batch(session, unique, links_by_id)
             for entry, key, game in selected:
                 data = datas.get(game["id"])
                 if not data:
@@ -377,6 +389,35 @@ async def _run_cycle(bot, post: bool) -> dict:
     return report
 
 
+async def _pick_with_discord(session, matches: list, links_by_id: dict, budget: dict) -> list:
+    """The first POSTS_PER_CYCLE matches that have a Discord link (game, group or owner)."""
+    chosen = []
+    for g in matches:
+        if len(chosen) >= POSTS_PER_CYCLE:
+            break
+        uid = g["id"]
+        if uid not in links_by_id:
+            t = _no_discord.get(uid)
+            if t and time.monotonic() - t < NO_DISCORD_TTL:
+                continue  # checked recently, no Discord
+            if budget["checks"] <= 0 or utils.recently_rate_limited():
+                break  # out of budget (or Roblox said slow down): the rest wait for the next scan
+            budget["checks"] -= 1
+            links = await utils._collect_links(session, g)
+            await asyncio.sleep(0.3)
+            if links.get("discord"):
+                links_by_id[uid] = links
+            elif utils.recently_rate_limited(5):
+                break  # lookup was cut short by a 429, don't write the game off
+            else:
+                if len(_no_discord) >= 5000:
+                    _no_discord.clear()
+                _no_discord[uid] = time.monotonic()
+                continue
+        chosen.append(g)
+    return chosen
+
+
 def format_report(report: dict) -> str:
     mode = "posted" if report["posted_mode"] else "dry run, nothing posted"
     lines = [f"**Feed scan** ({mode})"]
@@ -385,7 +426,7 @@ def format_report(report: dict) -> str:
         lines.append("Searches: " + ", ".join(f"{k} {n}" for k, n in report["searches"]))
     lines.append(f"Games found: {report['found']} (details for {report['details']})")
     for f in report["feeds"]:
-        line = f"#…{str(f['channel_id'])[-4:]}: {f['matches_total']} match(es)"
+        line = f"#…{str(f['channel_id'])[-4:]}: {f['matches_total']} match(es), {f.get('with_discord', 0)} with Discord"
         if f["matches"]:
             line += " → " + ", ".join(f"{n} ({c} CCU)" for n, c in f["matches"][:3])
         if f["posted"]:

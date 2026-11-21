@@ -262,7 +262,7 @@ def _norm_discord(url: str):
 
 
 def _add_unique(bucket: list, url: str, tag: str):
-    """bucket holds (url, tag) pairs, tag = Game / Group. First source wins."""
+    """bucket holds (url, tag) pairs, tag = Game / Group / Owner. First source wins."""
     if url and url.lower() not in {u.lower() for u, _ in bucket}:
         bucket.append((url, tag))
 
@@ -335,19 +335,37 @@ def _build_view(socials: dict) -> discord.ui.View:
 
 # ------------------------------------------------------ group / owner
 
+_BIO_CACHE = {}  # user id -> (time, bio)
+
+
+async def _user_bio(session, user_id) -> str:
+    hit = _BIO_CACHE.get(user_id)
+    if hit and time.monotonic() - hit[0] < GROUP_TTL:
+        return hit[1]
+    info = await _safe_json(session, f"https://users.roblox.com/v1/users/{user_id}", "user-bio")
+    bio = info.get("description") or ""
+    if info:
+        if len(_BIO_CACHE) >= 500:
+            _BIO_CACHE.clear()
+        _BIO_CACHE[user_id] = (time.monotonic(), bio)
+    return bio
+
+
 async def _collect_links(session, game: dict) -> dict:
     """Finds the Roblox group + owner for a game, plus any Discord links.
 
-    Discord links are (url, tag) pairs, tag = Game / Group, gathered from (in order):
+    Discord links are (url, tag) pairs, tag = Game / Group / Owner, gathered from (in order):
       1. the game's own social links          -> Game   (needs ROBLOX_COOKIE)
       2. the group's social links             -> Group  (needs ROBLOX_COOKIE)
       3. invites typed in the game description -> Game
          invites typed in the group description -> Group
+         invites typed in the owner's profile bio -> Owner
     """
     creator = game.get("creator") or {}
     group = owner = None
     discord_urls = []
     texts = [(game.get("description") or "", "Game")]
+    owner_id = None
 
     if game.get("id"):
         _add_socials(await _social_entries(session, "game", game["id"]), discord_urls, "Game")
@@ -367,6 +385,7 @@ async def _collect_links(session, game: dict) -> dict:
         }
         owner_info = info.get("owner") or {}
         if owner_info.get("userId"):
+            owner_id = owner_info["userId"]
             owner = {
                 "name": owner_info.get("username") or owner_info.get("displayName") or "Owner",
                 "url": f"https://www.roblox.com/users/{owner_info['userId']}/profile",
@@ -375,10 +394,14 @@ async def _collect_links(session, game: dict) -> dict:
         _add_socials(await _social_entries(session, "group", creator_id), discord_urls, "Group")
     elif creator_id:
         # A user made the game, so they are the owner
+        owner_id = creator_id
         owner = {
             "name": creator.get("name") or "Owner",
             "url": f"https://www.roblox.com/users/{creator_id}/profile",
         }
+
+    if owner_id:
+        texts.append((await _user_bio(session, owner_id), "Owner"))
 
     for text, tag in texts:  # last resort: invites typed into descriptions / bios
         for m in DISCORD_RE.finditer(text):
@@ -482,7 +505,7 @@ async def fetch_thumbnails(universe_id, count: int = 4) -> list:
     return urls[:count]
 
 
-async def build_game_data_batch(session, games: list) -> dict:
+async def build_game_data_batch(session, games: list, links_map: dict = None) -> dict:
     """universeId -> data dict (same shape /log uses, plus "thumbs") for many games at once.
     One request each for votes, icons and thumbnails covers every game."""
     ids = ",".join(str(g["id"]) for g in games)
@@ -510,7 +533,7 @@ async def build_game_data_batch(session, games: list) -> dict:
     out = {}
     for g in games:
         uid = g["id"]
-        links = await _collect_links(session, g)  # group lookups are cached for an hour
+        links = (links_map or {}).get(uid) or await _collect_links(session, g)  # lookups are cached for an hour
         up = vote_map.get(uid, {}).get("upVotes", 0)
         down = vote_map.get(uid, {}).get("downVotes", 0)
         total = up + down
@@ -604,7 +627,7 @@ class GameLogView(discord.ui.LayoutView):
             self.add_item(images)
 
         # Container 4, row 1: ROBLOX [Game] | ROBLOX [Group]
-        # Row 2 (only if found): DISCORD [Game] | DISCORD [Group]
+        # Row 2 (only if found): DISCORD [Game] | DISCORD [Group] | DISCORD [Owner]
         def link_button(label, url, emoji_key):
             return discord.ui.Button(
                 style=discord.ButtonStyle.link, label=label, url=url, emoji=get_emoji(emoji_key)
