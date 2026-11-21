@@ -34,12 +34,15 @@ PRIORITY_PER_CYCLE = 2      # "new game" searches per scan (rotates through PRIO
 SEARCH_DELAY = 1.5            # seconds between searches (Roblox rate limits them quickly)
 SORT_DELAY = 0.2            # seconds between chart reads
 RATE_LIMIT_COOLDOWN = 120   # after a 429, skip keyword searches this long; doubles each repeat (max 1 hour)
-REQUIRE_DISCORD = True      # False = post everything again, no Discord needed
+REQUIRE_DISCORD = False     # True = ONLY post games that have a Discord link
+MIN_POSTS_PER_SCAN = 3      # aim for at least this many posts per scan (one scan per minute); see REQUIRE_DISCORD
 MAX_DISCORD_CHECKS = 80     # games checked for a Discord link per scan
 CHECK_WORKERS = 6           # Discord checks running at the same time
 STRIKE_LIMIT = 10           # this many rate-limited checks in a row ends the scan's checking
 CHECK_DELAY = 0.1           # seconds between those checks (keeps Roblox from rate limiting)
-NO_DISCORD_TTL = 6 * 3600   # a game found without any Discord link is not re-checked for this long
+NO_DISCORD_TTL = 24 * 3600  # a game found without any Discord link is not re-checked for this long
+HAS_DISCORD_TTL = 24 * 3600  # a Discord link found for a game is reused for this long
+PENDING_TTL = 30 * 60       # matches that couldn't be checked yet (rate limit / check budget) are retried this long
 DETAILS_CHUNK = 50          # Roblox rejects more than 50 universe IDs per request
 MAX_REMEMBERED = 2000       # posted games remembered per channel
 # Used even if Roblox's list of sorts can't be read
@@ -105,7 +108,68 @@ _dead_variants = set()
 _lock = None
 _search_pause_until = 0.0  # keyword searches are skipped until this monotonic time
 _search_backoff = 0.0      # current cooldown length, grows while Roblox keeps saying 429
-_no_discord = {}           # universe id -> monotonic time it was found without any Discord link
+
+DISCORD_CACHE_FILE = os.path.join(os.path.dirname(os.path.abspath(__file__)), "discord_cache.json")
+_has_discord = {}   # universe id -> (epoch time, links)  games found WITH a Discord link
+_no_discord = {}    # universe id -> epoch time           games found WITHOUT any Discord link
+_pending = {}       # universe id -> (game, epoch time)   matches not checked yet (rate limit / check budget)
+_cache_dirty = False
+
+
+def _remember_discord(uid, links):
+    global _cache_dirty
+    _has_discord[uid] = (time.time(), links)
+    _no_discord.pop(uid, None)
+    _cache_dirty = True
+
+
+def _remember_none(uid):
+    global _cache_dirty
+    _no_discord[uid] = time.time()
+    _has_discord.pop(uid, None)
+    _cache_dirty = True
+
+
+def _load_discord_cache():
+    """Reads the 24h Discord cache from disk so a restart doesn't throw it away."""
+    try:
+        with open(DISCORD_CACHE_FILE) as f:
+            data = json.load(f)
+    except Exception:
+        return
+    now = time.time()
+    for k, v in (data.get("has") or {}).items():
+        if now - v["t"] < HAS_DISCORD_TTL:
+            _has_discord[int(k)] = (v["t"], v["links"])
+    for k, t in (data.get("none") or {}).items():
+        if now - t < NO_DISCORD_TTL:
+            _no_discord[int(k)] = t
+    print(f"[feed] loaded Discord cache: {len(_has_discord)} with Discord, {len(_no_discord)} without")
+
+
+def _save_discord_cache():
+    global _cache_dirty
+    if not _cache_dirty:
+        return
+    now = time.time()
+    has = {u: e for u, e in _has_discord.items() if now - e[0] < HAS_DISCORD_TTL}
+    none = {u: t for u, t in _no_discord.items() if now - t < NO_DISCORD_TTL}
+    has = dict(sorted(has.items(), key=lambda kv: kv[1][0])[-3000:])    # keep the newest entries
+    none = dict(sorted(none.items(), key=lambda kv: kv[1])[-10000:])
+    _has_discord.clear()
+    _has_discord.update(has)
+    _no_discord.clear()
+    _no_discord.update(none)
+    try:
+        with open(DISCORD_CACHE_FILE, "w") as f:
+            json.dump({"has": {str(u): {"t": t, "links": l} for u, (t, l) in has.items()},
+                       "none": {str(u): t for u, t in none.items()}}, f)
+        _cache_dirty = False
+    except Exception as e:
+        print(f"[feed] couldn't save {DISCORD_CACHE_FILE}: {e}")
+
+
+_load_discord_cache()
 
 
 # --------------------------------------------------------------- discovery
@@ -345,23 +409,25 @@ async def _run_cycle(bot, post: bool) -> dict:
     async with aiohttp.ClientSession(timeout=aiohttp.ClientTimeout(total=20)) as session:
         ids = await discover_universe_ids(session, report)
         games = await fetch_game_details(session, ids)
+        games = await _merge_pending(session, games)
         report["found"], report["details"] = len(ids), len(games)
         print(f"[feed] {report['variant']}: found {len(ids)} games, {len(games)} with details")
 
         now = datetime.now(timezone.utc)
         selected = []  # (feed entry, channel key, game)
         links_by_id = {}  # universe id -> links (only games that have a Discord)
-        budget = {"checks": MAX_DISCORD_CHECKS, "found": 0, "limited": 0, "strikes": 0, "known_none": 0}
+        budget = {"checks": MAX_DISCORD_CHECKS, "found": 0, "limited": 0, "strikes": 0, "known_none": 0, "cached": 0, "unchecked": {}}
         per_feed = []  # (feed, key, matches)
         for feed in FEEDS:
             key = str(feed["channel_id"])
             seen = {str(x) for x in posted.get(key, [])}
             per_feed.append((feed, key, pick_games(games, feed, seen, now)))
 
-        if REQUIRE_DISCORD:  # check every candidate (highest CCU first) in parallel
-            candidates = list({g["id"]: g for _, _, ms in per_feed for g in ms}.values())
-            candidates.sort(key=lambda g: g.get("playing", 0), reverse=True)
-            await _precheck(session, candidates, links_by_id, budget)
+        # check candidates in parallel, taking turns between channels so each gets a share; answers are cached 24h
+        candidates = _interleave([ms for _, _, ms in per_feed])
+        await _precheck(session, candidates, links_by_id, budget)
+        _update_pending(candidates, budget)
+        sources = []  # (entry, key, matches) for the top-up below
 
         for feed, key, matches in per_feed:
             print(f"[feed] channel {key}: {len(matches)} new match(es)")
@@ -373,25 +439,28 @@ async def _run_cycle(bot, post: bool) -> dict:
                 "errors": [],
             }
             report["feeds"].append(entry)
-            if REQUIRE_DISCORD:
-                chosen = _pick_with_discord(matches, links_by_id)
-            else:
-                chosen = matches[:POSTS_PER_CYCLE]
+            chosen = _pick_with_discord(matches, links_by_id)
             entry["with_discord"] = len(chosen)
+            sources.append((entry, key, matches))
             print(f"[feed] channel {key}: {len(chosen)} to post")
             selected += [(entry, key, g) for g in chosen]
 
-        if REQUIRE_DISCORD:
-            used = MAX_DISCORD_CHECKS - budget["checks"]
-            print(
-                f"[feed] discord check: {used} checked, {budget['found']} with Discord, "
-                f"{budget['limited']} cut short by rate limit, {budget['known_none']} skipped (known none)"
-            )
-            report["discord_check"] = (used, budget["found"], budget["limited"])
+        if not REQUIRE_DISCORD and len(selected) < MIN_POSTS_PER_SCAN:
+            _top_up(selected, sources)
+
+        used = MAX_DISCORD_CHECKS - budget["checks"]
+        print(
+            f"[feed] discord check: {used} checked, {budget['found']} found, {budget['cached']} cached, "
+            f"{budget['known_none']} known none, {budget['limited']} cut short by rate limit, {len(_pending)} waiting"
+        )
+        report["discord_check"] = (used, budget["found"], budget["limited"], budget["cached"], budget["known_none"], len(_pending))
 
         if post and selected:
             unique = list({g["id"]: g for _, _, g in selected}.values())
             datas = await build_game_data_batch(session, unique)  # full link lookup, mostly cached by now
+            for uid, d in datas.items():
+                if d["links"].get("discord"):
+                    _remember_discord(uid, d["links"])
             for entry, key, game in selected:
                 data = datas.get(game["id"])
                 if not data:
@@ -408,20 +477,29 @@ async def _run_cycle(bot, post: bool) -> dict:
                 _save_posted(posted)
                 await asyncio.sleep(1)
 
+    _save_discord_cache()
     report["warnings"] = list(utils.LAST_WARNINGS)
     return report
 
 
 async def _check_game(session, g: dict, links_by_id: dict, budget: dict):
-    """Quick Discord check of one game. A 429 never counts as 'no Discord': it is retried next scan."""
+    """Quick Discord check of one game, cached for 24h. A 429 never counts as 'no Discord':
+    the game goes on the retry list and is checked again next scan."""
     uid = g["id"]
     if uid in links_by_id:
         return
+    now = time.time()
+    hit = _has_discord.get(uid)
+    if hit and now - hit[0] < HAS_DISCORD_TTL:
+        links_by_id[uid] = hit[1]
+        budget["cached"] += 1
+        return
     t = _no_discord.get(uid)
-    if t and time.monotonic() - t < NO_DISCORD_TTL:
+    if t and now - t < NO_DISCORD_TTL:
         budget["known_none"] += 1
         return
     if budget["checks"] <= 0 or budget["strikes"] >= STRIKE_LIMIT:
+        budget["unchecked"][uid] = g
         return
     budget["checks"] -= 1
     before = utils.RATE_LIMIT_COUNT
@@ -429,18 +507,79 @@ async def _check_game(session, g: dict, links_by_id: dict, budget: dict):
     limited = utils.RATE_LIMIT_COUNT != before
     if links.get("discord"):
         links_by_id[uid] = links
+        _remember_discord(uid, links)
         budget["found"] += 1
         budget["strikes"] = 0
     elif limited:
         budget["limited"] += 1
         budget["strikes"] += 1
+        budget["unchecked"][uid] = g
         await asyncio.sleep(3)
     else:
         budget["strikes"] = 0
-        if len(_no_discord) >= 5000:
-            _no_discord.clear()
-        _no_discord[uid] = time.monotonic()
+        _remember_none(uid)
     await asyncio.sleep(CHECK_DELAY)
+
+
+def _interleave(lists: list) -> list:
+    """Round-robin over each channel's match list (already highest CCU first), so a busy
+    high-CCU channel can't use up the whole check budget before the others get a turn."""
+    seen, out = set(), []
+    for i in range(max((len(l) for l in lists), default=0)):
+        for l in lists:
+            if i < len(l) and l[i]["id"] not in seen:
+                seen.add(l[i]["id"])
+                out.append(l[i])
+    return out
+
+
+async def _merge_pending(session, games: list) -> list:
+    """Adds back matches that couldn't be checked last scan (fresh stats, one request per 50)."""
+    now = time.time()
+    for uid in [u for u, (_, t) in _pending.items() if now - t > PENDING_TTL]:
+        _pending.pop(uid, None)
+    have = {g["id"] for g in games}
+    want = [u for u in _pending if u not in have]
+    if want:
+        games = games + await fetch_game_details(session, want[:150])
+    return games
+
+
+def _update_pending(candidates: list, budget: dict):
+    """Remembers candidates that weren't checked this scan; forgets the ones that were."""
+    for g in candidates:
+        uid = g["id"]
+        if uid in budget["unchecked"]:
+            first = _pending[uid][1] if uid in _pending else time.time()
+            if uid in _pending or len(_pending) < 300:
+                _pending[uid] = (g, first)
+        else:
+            _pending.pop(uid, None)
+
+
+def _top_up(selected: list, sources: list):
+    """Fewer than MIN_POSTS_PER_SCAN games have a Discord: fill up with games that were
+    confirmed to have none (never with games whose Discord status is still unknown)."""
+    chosen = {(key, g["id"]) for _, key, g in selected}
+    per_channel = {}
+    for _, key, _g in selected:
+        per_channel[key] = per_channel.get(key, 0) + 1
+    now = time.time()
+    extra = []
+    for entry, key, matches in sources:
+        for g in matches:
+            t = _no_discord.get(g["id"])
+            if t and now - t < NO_DISCORD_TTL and (key, g["id"]) not in chosen:
+                extra.append((entry, key, g))
+    extra.sort(key=lambda x: x[2].get("playing", 0), reverse=True)
+    for entry, key, g in extra:
+        if len(selected) >= MIN_POSTS_PER_SCAN:
+            break
+        if per_channel.get(key, 0) >= POSTS_PER_CYCLE:
+            continue
+        selected.append((entry, key, g))
+        per_channel[key] = per_channel.get(key, 0) + 1
+        entry["topped_up"] = entry.get("topped_up", 0) + 1
 
 
 async def _precheck(session, candidates: list, links_by_id: dict, budget: dict):
@@ -467,10 +606,15 @@ def format_report(report: dict) -> str:
         lines.append("Searches: " + ", ".join(f"{k} {n}" for k, n in report["searches"]))
     lines.append(f"Games found: {report['found']} (details for {report['details']})")
     if report.get("discord_check"):
-        c, ok, lim = report["discord_check"]
-        lines.append(f"Discord check: {c} checked, {ok} with Discord, {lim} cut short by rate limit")
+        c, ok, lim, cached, none, waiting = report["discord_check"]
+        lines.append(
+            f"Discord: {c} checked, {ok} found, {cached} cached, {none} known none, "
+            f"{lim} rate limited, {waiting} waiting"
+        )
     for f in report["feeds"]:
         line = f"#…{str(f['channel_id'])[-4:]}: {f['matches_total']} match(es), {f.get('with_discord', 0)} with Discord"
+        if f.get("topped_up"):
+            line += f" (+{f['topped_up']} without)"
         if f["matches"]:
             line += " → " + ", ".join(f"{n} ({c} CCU)" for n, c in f["matches"][:3])
         if f["posted"]:

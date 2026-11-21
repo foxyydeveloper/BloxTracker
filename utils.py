@@ -57,7 +57,7 @@ LAST_WARNINGS = []  # recent problems from optional lookups, shown by /feedscan
 CACHE_TTL = 60  # seconds: repeated lookups of the same game reuse the result
 _CACHE = {}
 _GROUP_CACHE = {}  # group id -> (time, info), groups rarely change
-GROUP_TTL = 3600
+GROUP_TTL = 24 * 3600  # group info, social links and owner bios are cached for 24 hours
 
 
 class RateLimited(GameStatsError):
@@ -284,7 +284,7 @@ def _add_socials(entries, discord_urls: list, tag: str):
 
 
 async def _social_entries(session, kind: str, ident) -> list:
-    """Social links of a game (needs ROBLOX_COOKIE) or a group (public). Cached for an hour."""
+    """Social links of a game (needs ROBLOX_COOKIE) or a group (public). Cached for 24 hours."""
     global _warned_no_cookie
     key = (kind, ident)
     hit = _SOCIAL_CACHE.get(key)
@@ -310,7 +310,7 @@ async def _social_entries(session, kind: str, ident) -> list:
         return []
     entries = data.get("data") or []
     print(f"[socials] {kind} {ident}: {[e.get('type') for e in entries] or 'no links set'}")
-    if len(_SOCIAL_CACHE) >= 500:
+    if len(_SOCIAL_CACHE) >= 5000:
         _SOCIAL_CACHE.clear()
     _SOCIAL_CACHE[key] = (time.monotonic(), entries)
     return entries
@@ -347,7 +347,7 @@ async def _user_bio(session, user_id) -> str:
     info = await _safe_json(session, f"https://users.roblox.com/v1/users/{user_id}", "user-bio")
     bio = info.get("description") or ""
     if info:
-        if len(_BIO_CACHE) >= 500:
+        if len(_BIO_CACHE) >= 5000:
             _BIO_CACHE.clear()
         _BIO_CACHE[user_id] = (time.monotonic(), bio)
     return bio
