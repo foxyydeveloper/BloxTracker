@@ -4,6 +4,7 @@ channel's CCU / visits / age ranges and posts them (same layout as /log, no atta
 import asyncio
 import json
 import os
+import random
 import re
 import traceback
 import uuid
@@ -33,7 +34,41 @@ FEEDS = [
 SCAN_INTERVAL_MINUTES = 5   # how often it scans
 POSTS_PER_CYCLE = 1         # max new games posted per channel per scan
 MAX_SORTS = 12              # how many Roblox discover sorts to read per scan
-SEARCH_KEYWORDS = ["simulator", "tycoon", "obby", "rng", "tower defense", "idle", "anime", "survival"]
+SEARCH_KEYWORDS = [
+    # Roblox staples
+    'simulator', 'tycoon', 'obby', 'tower defense', 'rng', 'idle', 'clicker', 'incremental', 'merge', 'anime', 'brainrot', 'grow', 'steal', 'pet', 'egg hatch', 'gacha', 'lucky block', 'luck', 'spin', 'trading', 'collect', 'upgrade', 'rebirth',
+    # Action / fighting
+    'battlegrounds', 'fighting', 'sword', 'swordfight', 'boxing', 'wrestling', 'martial arts', 'ninja', 'samurai', 'anime fighters', 'brawl', 'arena', 'pvp', 'duel', 'assassin', 'hunters', 'raid', 'boss', 'dungeon', 'gladiator', 'superhero',
+    # Shooter / military
+    'shooter', 'fps', 'gun', 'sniper', 'war', 'military', 'army', 'tank', 'plane', 'helicopter', 'battle royale', 'zombie', 'apocalypse',
+    # Adventure / RPG
+    'rpg', 'adventure', 'quest', 'fantasy', 'medieval', 'kingdom', 'dragon', 'magic', 'wizard', 'knight', 'loot', 'treasure', 'legend', 'heroes',
+    # Open world / sandbox
+    'open world', 'sandbox', 'building', 'build', 'craft', 'mining', 'survival', 'island', 'castle', 'base',
+    # Horror / mystery
+    'horror', 'scary', 'backrooms', 'haunted', 'ghost', 'creepy', 'monster', 'nightmare', 'scp', 'murder mystery', 'escape', 'mystery', 'detective', 'story',
+    # Social / roleplay
+    'roleplay', 'hangout', 'social', 'avatar', 'dress up', 'fashion', 'hair', 'family', 'school', 'city', 'town', 'house', 'cafe', 'restaurant', 'hotel', 'camping', 'vacation', 'beach', 'party', 'dance', 'music', 'concert', 'karaoke',
+    # Casual / party
+    'party games', 'minigames', 'obstacle', 'parkour', 'tag', 'hide and seek', 'prop hunt', 'color block', 'squid game', 'floor is lava', 'trivia', 'quiz',
+    # Sports
+    'sports', 'soccer', 'football', 'basketball', 'baseball', 'volleyball', 'tennis', 'golf', 'hockey', 'skate', 'skateboard', 'bmx', 'bike', 'rugby', 'cricket', 'fishing', 'hunting',
+    # Racing / vehicles
+    'racing', 'driving', 'car', 'drift', 'truck', 'bus', 'train', 'motorcycle', 'boat', 'naval', 'pirate', 'ship', 'flying', 'flight', 'airport',
+    # Jobs / sim life
+    'farming', 'farm', 'garden', 'cooking', 'bakery', 'pizza', 'delivery', 'shop', 'store', 'supermarket', 'mall', 'factory', 'lumber', 'bee', 'lawn', 'cleaning', 'construction', 'hospital', 'police', 'prison', 'fire', 'firefighter', 'taxi',
+    # Sci-fi
+    'space', 'alien', 'robot', 'mech', 'cyberpunk', 'futuristic', 'galaxy', 'planet', 'laser',
+    # Strategy / puzzle / learning
+    'strategy', 'puzzle', 'maze', 'logic', 'escape room', 'card', 'board game', 'chess', 'math', 'learn', 'typing', 'coding', 'education', 'drawing', 'art',
+    # Creatures / themes
+    'dinosaur', 'shark', 'cat', 'dog', 'slime', 'tamer', 'creature', 'wolf', 'bear', 'fox', 'bunny', 'fantasy pets',
+    # Settings / seasons
+    'western', 'cowboy', 'desert', 'ocean', 'jungle', 'winter', 'christmas', 'halloween', 'summer',
+    # Fresh games (new titles often use these)
+    'new', 'update', '[new]', '[update]', 'beta', 'alpha', 'early access', 'release', 'codes', 'free',
+]
+random.shuffle(SEARCH_KEYWORDS)  # different order after each restart, so every keyword gets its turn
 KEYWORDS_PER_CYCLE = 3      # search keywords used per scan (rotates through the list)
 SEARCH_DELAY = 3            # seconds between searches (Roblox rate limits them quickly)
 DETAILS_CHUNK = 50          # Roblox rejects more than 50 universe IDs per request
