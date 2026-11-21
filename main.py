@@ -7,6 +7,7 @@ import discord
 from discord import app_commands
 from discord.ext import commands
 
+from analytics import register as register_analytics
 from feed import format_report, run_cycle, start_feed
 from utils import (
     MAX_LOG_IMAGES,
@@ -22,6 +23,7 @@ from utils import (
 intents = discord.Intents.default()
 intents.message_content = True  # needed to read image attachments you upload
 bot = commands.Bot(command_prefix=commands.when_mentioned, intents=intents)
+register_analytics(bot)  # /analytics and /analyticstest (see analytics.py)
 
 PER_MESSAGE_LIMIT = 10  # Discord's max attachments per message
 START_TIMEOUT = 60      # seconds to wait for the first upload
