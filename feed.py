@@ -6,6 +6,7 @@ import json
 import os
 import random
 import re
+import time
 import traceback
 import uuid
 from datetime import datetime, timezone
@@ -28,9 +29,11 @@ FEEDS = [
 SCAN_INTERVAL_MINUTES = 3   # how often it scans
 POSTS_PER_CYCLE = 3         # max new games posted per channel per scan
 MAX_SORTS = 12              # chart sorts read per scan
-KEYWORDS_PER_CYCLE = 4      # general keyword searches per scan (rotates through SEARCH_KEYWORDS)
-PRIORITY_PER_CYCLE = 2      # "new game" searches per scan (rotates through PRIORITY_KEYWORDS)
-SEARCH_DELAY = 4            # seconds between searches (Roblox rate limits them quickly)
+KEYWORDS_PER_CYCLE = 2      # general keyword searches per scan (rotates through SEARCH_KEYWORDS)
+PRIORITY_PER_CYCLE = 1      # "new game" searches per scan (rotates through PRIORITY_KEYWORDS)
+SEARCH_DELAY = 7            # seconds between searches (Roblox rate limits them quickly)
+SORT_DELAY = 1.2            # seconds between chart reads
+RATE_LIMIT_COOLDOWN = 300   # after a 429, skip keyword searches for this many seconds
 DETAILS_CHUNK = 50          # Roblox rejects more than 50 universe IDs per request
 MAX_REMEMBERED = 2000       # posted games remembered per channel
 # Used even if Roblox's list of sorts can't be read
@@ -94,6 +97,7 @@ _priority_cursor = 0
 _variant_cursor = 0
 _dead_variants = set()
 _lock = None
+_search_pause_until = 0.0  # keyword searches are skipped until this monotonic time
 
 
 # --------------------------------------------------------------- discovery
@@ -180,31 +184,37 @@ async def discover_universe_ids(session, report: dict = None) -> list:
         report["sorts"].append((sort_id, len(values)))
         chart_total += len(values)
         found += values
-        await asyncio.sleep(0.4)
-    if chart_total == 0 and (device, country) != CHART_VARIANTS[0]:
+        if utils.recently_rate_limited():
+            utils._warn("[charts] rate limited, stopping chart reads for this scan")
+            break
+        await asyncio.sleep(SORT_DELAY)
+    if chart_total == 0 and (device, country) != CHART_VARIANTS[0] and not utils.recently_rate_limited(60):
         _dead_variants.add((device, country))  # this device/country gives nothing, stop asking
 
-    failures = 0
-    for kw in _next_keywords():
-        url = f"{base}/search-api/omni-search?searchQuery={quote(kw)}&sessionId={sid}&pageType=all"
-        try:
-            result = await utils._request(session, url)
-        except RateLimited as e:
-            utils._warn(f"[search:{kw}] {e}")
-            report["searches"].append((kw, "rate limited"))
-            failures += 1
-            if failures >= 2:
-                break
-            await asyncio.sleep(10)
-            continue
-        except Exception as e:
-            utils._warn(f"[search:{kw}] failed: {e}")
-            report["searches"].append((kw, "failed"))
-            continue
-        values = _walk_values(result, "universeId")
-        report["searches"].append((kw, len(values)))
-        found += values
-        await asyncio.sleep(SEARCH_DELAY)
+    global _search_pause_until
+    if time.monotonic() < _search_pause_until:
+        left = int(_search_pause_until - time.monotonic())
+        report["searches"].append(("(skipped)", f"cooling down {left}s"))
+    else:
+        for kw in _next_keywords():
+            if utils.recently_rate_limited(10):  # a chart read just got limited, give it a moment
+                await asyncio.sleep(10)
+            url = f"{base}/search-api/omni-search?searchQuery={quote(kw)}&sessionId={sid}&pageType=all"
+            try:
+                result = await utils._request(session, url)
+            except RateLimited as e:
+                utils._warn(f"[search:{kw}] {e}")
+                report["searches"].append((kw, "rate limited"))
+                _search_pause_until = time.monotonic() + RATE_LIMIT_COOLDOWN
+                break  # stop searching now; the next scans skip searches until the cooldown ends
+            except Exception as e:
+                utils._warn(f"[search:{kw}] failed: {e}")
+                report["searches"].append((kw, "failed"))
+                continue
+            values = _walk_values(result, "universeId")
+            report["searches"].append((kw, len(values)))
+            found += values
+            await asyncio.sleep(SEARCH_DELAY)
 
     ids = []
     for v in found:
