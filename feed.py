@@ -15,13 +15,7 @@ import aiohttp
 from discord.ext import tasks
 
 import utils
-from utils import (
-    GameLogView,
-    RateLimited,
-    _safe_json,
-    fetch_game_data,
-    fetch_thumbnails,
-)
+from utils import GameLogView, RateLimited, _safe_json, build_game_data_batch
 
 # ------------------------------------------------------------------ config
 # Each feed uses inclusive (min, max) ranges.
@@ -31,9 +25,33 @@ FEEDS = [
     {"channel_id": 1573326748303499294, "ccu": (500, 10000), "visits": (0, 2_500_000), "days_old": (0, 60)},
 ]
 
-SCAN_INTERVAL_MINUTES = 5   # how often it scans
-POSTS_PER_CYCLE = 1         # max new games posted per channel per scan
-MAX_SORTS = 12              # how many Roblox discover sorts to read per scan
+SCAN_INTERVAL_MINUTES = 3   # how often it scans
+POSTS_PER_CYCLE = 3         # max new games posted per channel per scan
+MAX_SORTS = 12              # chart sorts read per scan
+KEYWORDS_PER_CYCLE = 4      # general keyword searches per scan (rotates through SEARCH_KEYWORDS)
+PRIORITY_PER_CYCLE = 2      # "new game" searches per scan (rotates through PRIORITY_KEYWORDS)
+SEARCH_DELAY = 4            # seconds between searches (Roblox rate limits them quickly)
+DETAILS_CHUNK = 50          # Roblox rejects more than 50 universe IDs per request
+MAX_REMEMBERED = 2000       # posted games remembered per channel
+# Used even if Roblox's list of sorts can't be read
+FALLBACK_SORTS = ["top-trending", "up-and-coming", "top-playing-now", "top-revisited", "fun-with-friends"]
+
+# Charts differ per device and country, so every scan reads a different variant and the
+# bot sees many more games over time. A variant that returns nothing is skipped from then on.
+CHART_VARIANTS = [
+    ("computer", "all"), ("phone", "all"), ("console", "all"), ("tablet", "all"),
+    ("computer", "us"), ("computer", "gb"), ("computer", "br"), ("computer", "de"),
+    ("computer", "fr"), ("computer", "mx"), ("computer", "id"), ("computer", "ph"),
+    ("computer", "tr"), ("computer", "ca"), ("computer", "au"),
+]
+
+# Words that often show up in the titles of brand-new games; a couple are searched every scan
+PRIORITY_KEYWORDS = [
+    "new", "[new]", "update", "[update]", "beta", "alpha", "early access", "release", "just released",
+    "new game", "2026", "codes", "free", "v1", "demo", "test", "playtest", "wip", "unreleased",
+    "launch", "official", "grand opening", "day 1", "soon", "fresh",
+]
+
 SEARCH_KEYWORDS = [
     # Roblox staples
     'simulator', 'tycoon', 'obby', 'tower defense', 'rng', 'idle', 'clicker', 'incremental', 'merge', 'anime', 'brainrot', 'grow', 'steal', 'pet', 'egg hatch', 'gacha', 'lucky block', 'luck', 'spin', 'trading', 'collect', 'upgrade', 'rebirth',
@@ -69,15 +87,12 @@ SEARCH_KEYWORDS = [
     'new', 'update', '[new]', '[update]', 'beta', 'alpha', 'early access', 'release', 'codes', 'free',
 ]
 random.shuffle(SEARCH_KEYWORDS)  # different order after each restart, so every keyword gets its turn
-KEYWORDS_PER_CYCLE = 3      # search keywords used per scan (rotates through the list)
-SEARCH_DELAY = 3            # seconds between searches (Roblox rate limits them quickly)
-DETAILS_CHUNK = 50          # Roblox rejects more than 50 universe IDs per request
-MAX_REMEMBERED = 2000       # posted games remembered per channel
-# Used even if Roblox's list of sorts can't be read
-FALLBACK_SORTS = ["top-trending", "up-and-coming", "top-playing-now", "top-revisited", "fun-with-friends"]
 
 POSTED_FILE = os.path.join(os.path.dirname(os.path.abspath(__file__)), "posted_games.json")
 _keyword_cursor = 0
+_priority_cursor = 0
+_variant_cursor = 0
+_dead_variants = set()
 _lock = None
 
 
@@ -119,41 +134,69 @@ def _game_sort_ids(obj):
     return list(dict.fromkeys(ids))
 
 
+def _next_variant():
+    global _variant_cursor
+    for _ in range(len(CHART_VARIANTS)):
+        variant = CHART_VARIANTS[_variant_cursor % len(CHART_VARIANTS)]
+        _variant_cursor += 1
+        if variant not in _dead_variants:
+            return variant
+    return CHART_VARIANTS[0]
+
+
+def _next_keywords():
+    """A couple of "new game" words plus a few general ones, rotating through both lists."""
+    global _keyword_cursor, _priority_cursor
+    picks = []
+    for _ in range(min(PRIORITY_PER_CYCLE, len(PRIORITY_KEYWORDS))):
+        picks.append(PRIORITY_KEYWORDS[_priority_cursor % len(PRIORITY_KEYWORDS)])
+        _priority_cursor += 1
+    for _ in range(min(KEYWORDS_PER_CYCLE, len(SEARCH_KEYWORDS))):
+        picks.append(SEARCH_KEYWORDS[_keyword_cursor % len(SEARCH_KEYWORDS)])
+        _keyword_cursor += 1
+    return list(dict.fromkeys(picks))
+
+
 async def discover_universe_ids(session, report: dict = None) -> list:
-    """Universe IDs from Roblox's discover sorts plus a few rotating keyword searches."""
-    global _keyword_cursor
+    """Universe IDs from one chart variant plus a handful of keyword searches."""
     report = report if report is not None else {}
     report.setdefault("sorts", [])
     report.setdefault("searches", [])
+    device, country = _next_variant()
+    report["variant"] = f"{device}/{country}"
     sid = str(uuid.uuid4())
     base = "https://apis.roblox.com"
+    qs = f"sessionId={sid}&device={device}&country={country}"
     found = []
 
-    sorts = await _safe_json(
-        session, f"{base}/explore-api/v1/get-sorts?sessionId={sid}&device=computer&country=all", "explore-sorts"
-    )
+    sorts = await _safe_json(session, f"{base}/explore-api/v1/get-sorts?{qs}", "explore-sorts")
     sort_ids = list(dict.fromkeys(_game_sort_ids(sorts) + FALLBACK_SORTS))[:MAX_SORTS]
+    chart_total = 0
     for sort_id in sort_ids:
         content = await _safe_json(
-            session,
-            f"{base}/explore-api/v1/get-sort-content?sessionId={sid}&sortId={quote(sort_id)}&device=computer&country=all",
-            f"sort:{sort_id}",
+            session, f"{base}/explore-api/v1/get-sort-content?{qs}&sortId={quote(sort_id)}", f"sort:{sort_id}"
         )
         values = _walk_values(content, "universeId")
         report["sorts"].append((sort_id, len(values)))
+        chart_total += len(values)
         found += values
         await asyncio.sleep(0.4)
+    if chart_total == 0 and (device, country) != CHART_VARIANTS[0]:
+        _dead_variants.add((device, country))  # this device/country gives nothing, stop asking
 
-    for _ in range(min(KEYWORDS_PER_CYCLE, len(SEARCH_KEYWORDS))):
-        kw = SEARCH_KEYWORDS[_keyword_cursor % len(SEARCH_KEYWORDS)]
-        _keyword_cursor += 1
+    failures = 0
+    for kw in _next_keywords():
         url = f"{base}/search-api/omni-search?searchQuery={quote(kw)}&sessionId={sid}&pageType=all"
         try:
             result = await utils._request(session, url)
         except RateLimited as e:
             utils._warn(f"[search:{kw}] {e}")
             report["searches"].append((kw, "rate limited"))
-            break  # skip the remaining searches this scan
+            failures += 1
+            if failures >= 2:
+                break
+            await asyncio.sleep(10)
+            continue
         except Exception as e:
             utils._warn(f"[search:{kw}] failed: {e}")
             report["searches"].append((kw, "failed"))
@@ -259,11 +302,9 @@ def _save_posted(posted: dict):
 
 # ----------------------------------------------------------------- posting
 
-async def post_game(bot, channel_id: int, game: dict):
+async def send_game(bot, channel_id: int, data: dict):
     channel = bot.get_channel(channel_id) or await bot.fetch_channel(channel_id)
-    data = await fetch_game_data(f"https://www.roblox.com/games/{game['rootPlaceId']}", with_links=True)
-    thumbs = await fetch_thumbnails(data["universe_id"])
-    await channel.send(view=GameLogView(data, [], image_urls=thumbs))
+    await channel.send(view=GameLogView(data, [], image_urls=data.get("thumbs")))
 
 
 async def run_cycle(bot, post: bool = True) -> dict:
@@ -278,48 +319,49 @@ async def run_cycle(bot, post: bool = True) -> dict:
 async def _run_cycle(bot, post: bool) -> dict:
     report = {"posted_mode": post, "sorts": [], "searches": [], "found": 0, "details": 0, "feeds": []}
     utils.LAST_WARNINGS.clear()
-
     posted = _load_posted()
-    async with aiohttp.ClientSession(timeout=aiohttp.ClientTimeout(total=15)) as session:
+
+    async with aiohttp.ClientSession(timeout=aiohttp.ClientTimeout(total=20)) as session:
         ids = await discover_universe_ids(session, report)
         games = await fetch_game_details(session, ids)
-    report["found"], report["details"] = len(ids), len(games)
-    print(f"[feed] found {len(ids)} games, {len(games)} with details")
+        report["found"], report["details"] = len(ids), len(games)
+        print(f"[feed] {report['variant']}: found {len(ids)} games, {len(games)} with details")
 
-    now = datetime.now(timezone.utc)
-    stop = False
-    for feed in FEEDS:
-        key = str(feed["channel_id"])
-        seen = {str(x) for x in posted.get(key, [])}
-        matches = pick_games(games, feed, seen, now)
-        print(f"[feed] channel {key}: {len(matches)} new match(es)")
-        entry = {
-            "channel_id": feed["channel_id"],
-            "matches_total": len(matches),
-            "matches": [(g.get("name", "?"), g.get("playing", 0)) for g in matches[:5]],
-            "posted": [],
-            "errors": [],
-        }
-        report["feeds"].append(entry)
-        if not post or stop:
-            continue
+        now = datetime.now(timezone.utc)
+        selected = []  # (feed entry, channel key, game)
+        for feed in FEEDS:
+            key = str(feed["channel_id"])
+            seen = {str(x) for x in posted.get(key, [])}
+            matches = pick_games(games, feed, seen, now)
+            print(f"[feed] channel {key}: {len(matches)} new match(es)")
+            entry = {
+                "channel_id": feed["channel_id"],
+                "matches_total": len(matches),
+                "matches": [(g.get("name", "?"), g.get("playing", 0)) for g in matches[:5]],
+                "posted": [],
+                "errors": [],
+            }
+            report["feeds"].append(entry)
+            selected += [(entry, key, g) for g in matches[:POSTS_PER_CYCLE]]
 
-        for game in matches[:POSTS_PER_CYCLE]:
-            try:
-                await post_game(bot, feed["channel_id"], game)
-            except RateLimited as e:
-                print(f"[feed] {e} Pausing until the next scan.")
-                entry["errors"].append("rate limited, paused")
-                stop = True
-                break
-            except Exception as e:
-                print(f"[feed] failed to post {game.get('id')} to {key}: {e}")
-                entry["errors"].append(str(e)[:80])
-                continue
-            entry["posted"].append(game.get("name", "?"))
-            posted[key] = (list(posted.get(key, [])) + [game["id"]])[-MAX_REMEMBERED:]
-            _save_posted(posted)
-            await asyncio.sleep(1)
+        if post and selected:
+            unique = list({g["id"]: g for _, _, g in selected}.values())
+            datas = await build_game_data_batch(session, unique)  # ~3 requests for all games
+            for entry, key, game in selected:
+                data = datas.get(game["id"])
+                if not data:
+                    entry["errors"].append("missing data")
+                    continue
+                try:
+                    await send_game(bot, entry["channel_id"], data)
+                except Exception as e:
+                    print(f"[feed] failed to post {game.get('id')} to {key}: {e}")
+                    entry["errors"].append(str(e)[:80])
+                    continue
+                entry["posted"].append(game.get("name", "?"))
+                posted[key] = (list(posted.get(key, [])) + [game["id"]])[-MAX_REMEMBERED:]
+                _save_posted(posted)
+                await asyncio.sleep(1)
 
     report["warnings"] = list(utils.LAST_WARNINGS)
     return report
@@ -328,7 +370,7 @@ async def _run_cycle(bot, post: bool) -> dict:
 def format_report(report: dict) -> str:
     mode = "posted" if report["posted_mode"] else "dry run, nothing posted"
     lines = [f"**Feed scan** ({mode})"]
-    lines.append("Sorts: " + (", ".join(f"{s} {n}" for s, n in report["sorts"]) or "none"))
+    lines.append(f"Charts ({report.get('variant', '?')}): " + (", ".join(f"{s} {n}" for s, n in report["sorts"]) or "none"))
     if report["searches"]:
         lines.append("Searches: " + ", ".join(f"{k} {n}" for k, n in report["searches"]))
     lines.append(f"Games found: {report['found']} (details for {report['details']})")

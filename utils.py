@@ -41,6 +41,8 @@ LAST_WARNINGS = []  # recent problems from optional lookups, shown by /feedscan
 
 CACHE_TTL = 60  # seconds: repeated lookups of the same game reuse the result
 _CACHE = {}
+_GROUP_CACHE = {}  # group id -> (time, info), groups rarely change
+GROUP_TTL = 3600
 
 
 class RateLimited(GameStatsError):
@@ -168,7 +170,13 @@ async def _collect_links(session, game: dict) -> dict:
 
     creator_id = creator.get("id")
     if creator_id and creator.get("type") == "Group":
-        info = await _safe_json(session, f"https://groups.roblox.com/v1/groups/{creator_id}", "group")
+        hit = _GROUP_CACHE.get(creator_id)
+        if hit and time.monotonic() - hit[0] < GROUP_TTL:
+            info = hit[1]
+        else:
+            info = await _safe_json(session, f"https://groups.roblox.com/v1/groups/{creator_id}", "group")
+            if info:
+                _GROUP_CACHE[creator_id] = (time.monotonic(), info)
         group = {
             "name": info.get("name") or creator.get("name") or "Group",
             "url": f"https://www.roblox.com/communities/{creator_id}",
@@ -282,6 +290,52 @@ async def fetch_thumbnails(universe_id, count: int = 4) -> list:
             if t.get("imageUrl") and t.get("state", "Completed") == "Completed":
                 urls.append(t["imageUrl"])
     return urls[:count]
+
+
+async def build_game_data_batch(session, games: list) -> dict:
+    """universeId -> data dict (same shape /log uses, plus "thumbs") for many games at once.
+    One request each for votes, icons and thumbnails covers every game."""
+    ids = ",".join(str(g["id"]) for g in games)
+    votes, icons, thumbs = await asyncio.gather(
+        _safe_json(session, f"https://games.roblox.com/v1/games/votes?universeIds={ids}", "votes"),
+        _safe_json(session, f"https://thumbnails.roblox.com/v1/games/icons?universeIds={ids}&size=512x512&format=Png", "icons"),
+        _safe_json(
+            session,
+            "https://thumbnails.roblox.com/v1/games/multiget/thumbnails"
+            f"?universeIds={ids}&countPerUniverse=4&defaults=true&size=768x432&format=Png&isCircular=false",
+            "thumbnails",
+        ),
+    )
+    vote_map = {v["id"]: v for v in votes.get("data", []) if "id" in v}
+    icon_map = {i["targetId"]: i["imageUrl"] for i in icons.get("data", []) if i.get("imageUrl") and "targetId" in i}
+    thumb_map = {}
+    for entry in thumbs.get("data", []):
+        urls = [
+            t["imageUrl"]
+            for t in entry.get("thumbnails", [])
+            if t.get("imageUrl") and t.get("state", "Completed") == "Completed"
+        ]
+        thumb_map[entry.get("universeId")] = urls[:4]
+
+    out = {}
+    for g in games:
+        uid = g["id"]
+        links = await _collect_links(session, g)  # group lookups are cached for an hour
+        up = vote_map.get(uid, {}).get("upVotes", 0)
+        down = vote_map.get(uid, {}).get("downVotes", 0)
+        total = up + down
+        out[uid] = {
+            "universe_id": uid,
+            "game": g,
+            "up": up,
+            "down": down,
+            "ratio": f"{up / total * 100:.1f}%" if total else "N/A",
+            "icon": icon_map.get(uid),
+            "socials": {"data": []},
+            "links": links,
+            "thumbs": thumb_map.get(uid, []),
+        }
+    return out
 
 
 # ------------------------------------------------------------------ /stats
