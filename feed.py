@@ -20,8 +20,8 @@ from utils import GameLogView, RateLimited, _safe_json, build_game_data_batch
 # ------------------------------------------------------------------ config
 # Each feed uses inclusive (min, max) ranges.
 FEEDS = [
-    {"channel_id": 1573326648265150634, "ccu": (10, 100),    "visits": (0, 100_000),   "days_old": (0, 30)},
-    {"channel_id": 1573326685388939274, "ccu": (100, 5000),  "visits": (0, 1_000_000), "days_old": (0, 60)},
+    {"channel_id": 1573326648265150634, "ccu": (20, 100),    "visits": (0, 100_000),   "days_old": (0, 30)},
+    {"channel_id": 1573326685388939274, "ccu": (100, 500),  "visits": (0, 500_000), "days_old": (0, 60)},
     {"channel_id": 1573326748303499294, "ccu": (500, 10000), "visits": (0, 2_500_000), "days_old": (0, 60)},
 ]
 
