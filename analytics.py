@@ -27,6 +27,7 @@ from utils import PLACE_RE, _get_json, _retry_after
 
 # ----------------------------------------------------------------- config
 ALLOWED_USER_IDS = [
+  1546479900377223240
     # 123456789012345678,   # <- your Discord user ID(s). Empty list = nobody can use the commands.
 ]
 KEY_ENV = "ANALYTICS_KEY"
