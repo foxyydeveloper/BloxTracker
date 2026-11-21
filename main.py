@@ -91,11 +91,11 @@ async def ping(interaction: discord.Interaction):
 async def stats(interaction: discord.Interaction, link: str):
     await interaction.response.defer()
     try:
-        embed, view = await get_game_stats(link)
+        embeds, view = await get_game_stats(link)
     except GameStatsError as e:
         await interaction.followup.send(str(e), ephemeral=True)
         return
-    await interaction.followup.send(embed=embed, view=view)
+    await interaction.followup.send(embeds=embeds, view=view)
 
 
 @bot.tree.command(name="feedscan", description="Run a game feed scan now (admins only)")

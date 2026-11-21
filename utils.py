@@ -11,6 +11,7 @@ import discord
 PLACE_RE = re.compile(r"roblox\.com/(?:[a-z]{2}/)?games/(\d+)")
 
 MAX_LOG_IMAGES = 20
+STATS_THUMBNAILS = 4  # game thumbnails shown on /stats: 0 = none, 1 = one big image, 2-4 = image grid
 GALLERY_LIMIT = 10  # Discord allows max 10 items per media gallery
 MAX_FILES_PER_MESSAGE = 10  # Discord allows max 10 attachments per message
 SEPARATOR_WIDTH = 120  # wide neon divider between joined images
@@ -504,6 +505,10 @@ async def fetch_game_data(link: str, with_socials: bool = False, with_links: boo
 
 async def fetch_thumbnails(universe_id, count: int = 4) -> list:
     """Game screenshots/thumbnails as image URLs (empty list if unavailable)."""
+    cache_key = ("thumbs", universe_id, count)
+    cached = _cache_get(cache_key)
+    if cached is not None:
+        return cached
     url = (
         "https://thumbnails.roblox.com/v1/games/multiget/thumbnails"
         f"?universeIds={universe_id}&countPerUniverse={count}&defaults=true"
@@ -519,6 +524,8 @@ async def fetch_thumbnails(universe_id, count: int = 4) -> list:
         for t in entry.get("thumbnails", []):
             if t.get("imageUrl") and t.get("state", "Completed") == "Completed":
                 urls.append(t["imageUrl"])
+    if urls:
+        _cache_put(cache_key, urls[:count])
     return urls[:count]
 
 
@@ -571,14 +578,16 @@ async def build_game_data_batch(session, games: list, links_map: dict = None) ->
 # ------------------------------------------------------------------ /stats
 
 async def get_game_stats(link: str):
-    """Returns (embed, view). The view is empty if the game has no social links."""
+    """Returns (embeds, view). The view is empty if the game has no social links."""
     data = await fetch_game_data(link, with_socials=True)
     game, up, down = data["game"], data["up"], data["down"]
+    thumbs = await fetch_thumbnails(data["universe_id"], STATS_THUMBNAILS) if STATS_THUMBNAILS > 0 else []
 
     price = game.get("price")
+    game_url = f"https://www.roblox.com/games/{game['rootPlaceId']}"
     embed = discord.Embed(
         title=game["name"],
-        url=f"https://www.roblox.com/games/{game['rootPlaceId']}",
+        url=game_url,
         color=discord.Color.blurple(),
     )
     if data["icon"]:
@@ -596,7 +605,14 @@ async def get_game_stats(link: str):
     embed.add_field(name="Created", value=_ts(game["created"]))
     embed.add_field(name="Updated", value=_ts(game["updated"]))
 
-    return embed, _build_view(data["socials"])
+    # Embeds that share the same url are shown by Discord as ONE embed with an image grid
+    embeds = [embed]
+    if thumbs:
+        embed.set_image(url=thumbs[0])
+        for t in thumbs[1:4]:
+            embeds.append(discord.Embed(url=game_url, color=discord.Color.blurple()).set_image(url=t))
+
+    return embeds, _build_view(data["socials"])
 
 
 # -------------------------------------------------------------------- /log
