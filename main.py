@@ -15,6 +15,7 @@ from utils import (
     fetch_game_data,
     get_game_stats,
     is_image,
+    check_cookie,
     load_emojis,
 )
 
@@ -62,7 +63,8 @@ async def setup_hook():
 @bot.event
 async def on_ready():
     print(f"Logged in as {bot.user}")
-    await load_emojis(bot)  # finds :DISCORD: / :ROBLOX: / :X: by name
+    await load_emojis(bot)  # finds :DISCORD: / :ROBLOX: by name
+    await check_cookie()  # prints if the Roblox cookie works
 
 
 @bot.tree.error

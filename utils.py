@@ -211,6 +211,29 @@ def recently_rate_limited(seconds: float = 20) -> bool:
     return time.monotonic() - LAST_429 < seconds
 
 
+async def check_cookie():
+    """Startup self-test: prints whether the Roblox cookie is loaded and accepted."""
+    cookie = _roblox_cookie()
+    if not cookie:
+        print("[cookie] NOT FOUND. Set ROBLOX_COOKIE or create roblox_cookie.txt next to main.py")
+        return
+    if not cookie.startswith("_|WARNING"):
+        print("[cookie] loaded, but it doesn't start with '_|WARNING' (incomplete copy?)")
+    try:
+        async with aiohttp.ClientSession(timeout=aiohttp.ClientTimeout(total=15)) as session:
+            async with session.get(
+                "https://users.roblox.com/v1/users/authenticated",
+                headers={"Cookie": f".ROBLOSECURITY={cookie}"},
+            ) as r:
+                if r.status == 200:
+                    me = await r.json()
+                    print(f"[cookie] OK, logged in as {me.get('name')}")
+                else:
+                    print(f"[cookie] REJECTED by Roblox (HTTP {r.status}). Get a fresh cookie, and don't log out of that account.")
+    except Exception as e:
+        print(f"[cookie] couldn't test it: {e}")
+
+
 def _ensure_scheme(url: str) -> str:
     url = (url or "").strip()
     return url if url.lower().startswith(("http://", "https://")) else f"https://{url}"
@@ -267,6 +290,7 @@ async def _social_entries(session, kind: str, ident) -> list:
     if not data:  # failed lookup: don't cache, try again next time
         return []
     entries = data.get("data") or []
+    print(f"[socials] {kind} {ident}: {[e.get('type') for e in entries] or 'no links set'}")
     if len(_SOCIAL_CACHE) >= 500:
         _SOCIAL_CACHE.clear()
     _SOCIAL_CACHE[key] = (time.monotonic(), entries)
