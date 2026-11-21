@@ -1,0 +1,230 @@
+"""Auto game feed: every few minutes the bot looks for Roblox games that match a
+channel's CCU / visits / age ranges and posts them (same layout as /log, no attachments)."""
+
+import asyncio
+import json
+import os
+import re
+import traceback
+import uuid
+from datetime import datetime, timezone
+from urllib.parse import quote
+
+import aiohttp
+import discord
+from discord.ext import tasks
+
+from utils import (
+    GameLogView,
+    RateLimited,
+    _safe_json,
+    fetch_game_data,
+    fetch_thumbnails,
+)
+
+# ------------------------------------------------------------------ config
+# Each feed uses inclusive (min, max) ranges.
+FEEDS = [
+    {"channel_id": 1573326648265150634, "ccu": (10, 100),    "visits": (0, 100_000),   "days_old": (0, 30)},
+    {"channel_id": 1573326685388939274, "ccu": (100, 5000),  "visits": (0, 1_000_000), "days_old": (0, 60)},
+    {"channel_id": 1573326748303499294, "ccu": (500, 10000), "visits": (0, 2_500_000), "days_old": (0, 60)},
+]
+
+SCAN_INTERVAL_MINUTES = 5   # how often it scans
+POSTS_PER_CYCLE = 1         # max new games posted per channel per scan
+MAX_SORTS = 12              # how many Roblox discover sorts to read per scan
+SEARCH_KEYWORDS = ["simulator", "tycoon", "obby", "rng", "tower defense", "idle", "anime", "survival"]
+KEYWORDS_PER_CYCLE = 3      # search keywords used per scan (rotates through the list)
+MAX_REMEMBERED = 2000       # posted games remembered per channel
+
+POSTED_FILE = os.path.join(os.path.dirname(os.path.abspath(__file__)), "posted_games.json")
+_keyword_cursor = 0
+
+
+# --------------------------------------------------------------- discovery
+
+def _walk_values(obj, key):
+    """Collect every value stored under `key` anywhere in a JSON structure."""
+    out = []
+
+    def walk(o):
+        if isinstance(o, dict):
+            if key in o and isinstance(o[key], (int, str)):
+                out.append(o[key])
+            for v in o.values():
+                walk(v)
+        elif isinstance(o, list):
+            for v in o:
+                walk(v)
+
+    walk(obj)
+    return out
+
+
+def _game_sort_ids(obj):
+    ids = []
+
+    def walk(o):
+        if isinstance(o, dict):
+            sid = o.get("sortId")
+            if isinstance(sid, str) and str(o.get("contentType", "Games")).lower() == "games":
+                ids.append(sid)
+            for v in o.values():
+                walk(v)
+        elif isinstance(o, list):
+            for v in o:
+                walk(v)
+
+    walk(obj)
+    return list(dict.fromkeys(ids))
+
+
+async def discover_universe_ids(session) -> list:
+    """Universe IDs from Roblox's discover sorts plus a few rotating keyword searches."""
+    global _keyword_cursor
+    sid = str(uuid.uuid4())
+    base = "https://apis.roblox.com"
+    found = []
+
+    sorts = await _safe_json(
+        session, f"{base}/explore-api/v1/get-sorts?sessionId={sid}&device=computer&country=all", "explore-sorts"
+    )
+    for sort_id in _game_sort_ids(sorts)[:MAX_SORTS]:
+        content = await _safe_json(
+            session,
+            f"{base}/explore-api/v1/get-sort-content?sessionId={sid}&sortId={quote(sort_id)}&device=computer&country=all",
+            f"sort:{sort_id}",
+        )
+        found += _walk_values(content, "universeId")
+        await asyncio.sleep(0.4)
+
+    for _ in range(min(KEYWORDS_PER_CYCLE, len(SEARCH_KEYWORDS))):
+        kw = SEARCH_KEYWORDS[_keyword_cursor % len(SEARCH_KEYWORDS)]
+        _keyword_cursor += 1
+        result = await _safe_json(
+            session, f"{base}/search-api/omni-search?searchQuery={quote(kw)}&sessionId={sid}&pageType=all", f"search:{kw}"
+        )
+        found += _walk_values(result, "universeId")
+        await asyncio.sleep(0.4)
+
+    ids = []
+    for v in found:
+        try:
+            ids.append(int(v))
+        except (TypeError, ValueError):
+            pass
+    return list(dict.fromkeys(ids))
+
+
+async def fetch_game_details(session, ids: list) -> list:
+    """Live CCU / visits / created date for many games at once (100 per request)."""
+    games = []
+    for i in range(0, len(ids), 100):
+        chunk = ",".join(str(x) for x in ids[i : i + 100])
+        data = await _safe_json(session, f"https://games.roblox.com/v1/games?universeIds={chunk}", "game-details")
+        games += data.get("data", [])
+        await asyncio.sleep(0.3)
+    return games
+
+
+# --------------------------------------------------------------- filtering
+
+def _age_days(created: str, now: datetime) -> float:
+    dt = datetime.fromisoformat(re.sub(r"\.\d+", "", created).replace("Z", "+00:00"))
+    return (now - dt).total_seconds() / 86400
+
+
+def _in_range(value, rng) -> bool:
+    return rng[0] <= value <= rng[1]
+
+
+def pick_games(games: list, feed: dict, seen: set, now: datetime) -> list:
+    """Games matching a feed's ranges that weren't posted there yet, highest CCU first."""
+    picks = []
+    for g in games:
+        uid = g.get("id")
+        if uid is None or str(uid) in seen:
+            continue
+        try:
+            age = _age_days(g["created"], now)
+        except Exception:
+            continue
+        if (
+            _in_range(g.get("playing", 0), feed["ccu"])
+            and _in_range(g.get("visits", 0), feed["visits"])
+            and _in_range(age, feed["days_old"])
+        ):
+            picks.append(g)
+    picks.sort(key=lambda g: g.get("playing", 0), reverse=True)
+    return picks
+
+
+# ----------------------------------------------------------- posted memory
+
+def _load_posted() -> dict:
+    try:
+        with open(POSTED_FILE) as f:
+            return json.load(f)
+    except Exception:
+        return {}
+
+
+def _save_posted(posted: dict):
+    try:
+        with open(POSTED_FILE, "w") as f:
+            json.dump(posted, f)
+    except Exception as e:
+        print(f"[feed] couldn't save {POSTED_FILE}: {e}")
+
+
+# ----------------------------------------------------------------- posting
+
+async def post_game(bot, channel_id: int, game: dict):
+    channel = bot.get_channel(channel_id) or await bot.fetch_channel(channel_id)
+    data = await fetch_game_data(f"https://www.roblox.com/games/{game['rootPlaceId']}", with_links=True)
+    thumbs = await fetch_thumbnails(data["universe_id"])
+    await channel.send(view=GameLogView(data, [], image_urls=thumbs))
+
+
+async def run_cycle(bot):
+    posted = _load_posted()
+    async with aiohttp.ClientSession(timeout=aiohttp.ClientTimeout(total=15)) as session:
+        ids = await discover_universe_ids(session)
+        games = await fetch_game_details(session, ids)
+    print(f"[feed] found {len(ids)} games, {len(games)} with details")
+
+    now = datetime.now(timezone.utc)
+    for feed in FEEDS:
+        key = str(feed["channel_id"])
+        seen = {str(x) for x in posted.get(key, [])}
+        matches = pick_games(games, feed, seen, now)
+        print(f"[feed] channel {key}: {len(matches)} new match(es)")
+
+        for game in matches[:POSTS_PER_CYCLE]:
+            try:
+                await post_game(bot, feed["channel_id"], game)
+            except RateLimited as e:
+                print(f"[feed] {e} Pausing until the next scan.")
+                return
+            except Exception as e:
+                print(f"[feed] failed to post {game.get('id')} to {key}: {e}")
+                continue
+            remembered = list(posted.get(key, [])) + [game["id"]]
+            posted[key] = remembered[-MAX_REMEMBERED:]
+            _save_posted(posted)
+            await asyncio.sleep(1)
+
+
+def start_feed(bot):
+    @tasks.loop(minutes=SCAN_INTERVAL_MINUTES)
+    async def feed_loop():
+        try:
+            await run_cycle(bot)
+        except Exception:
+            traceback.print_exc()
+
+    @feed_loop.before_loop
+    async def _wait_ready():
+        await bot.wait_until_ready()
+
+    feed_loop.start()

@@ -7,6 +7,7 @@ import discord
 from discord import app_commands
 from discord.ext import commands
 
+from feed import start_feed
 from utils import (
     MAX_LOG_IMAGES,
     GameStatsError,
@@ -54,6 +55,7 @@ async def collect_images(interaction: discord.Interaction) -> list:
 async def setup_hook():
     # Sync once at startup (on_ready can fire many times and syncing there is rate limited)
     await bot.tree.sync()
+    start_feed(bot)  # begins the auto game feed (see feed.py)
 
 
 @bot.event

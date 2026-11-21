@@ -1,6 +1,7 @@
 import asyncio
 import os
 import re
+import time
 from datetime import datetime, timezone
 from io import BytesIO
 
@@ -36,23 +37,67 @@ def is_image(att) -> bool:
 
 # ---------------------------------------------------------------- helpers
 
+CACHE_TTL = 60  # seconds: repeated lookups of the same game reuse the result
+_CACHE = {}
+
+
+class RateLimited(GameStatsError):
+    pass
+
+
+def _cache_get(key):
+    hit = _CACHE.get(key)
+    if hit and time.monotonic() - hit[0] < CACHE_TTL:
+        return hit[1]
+    return None
+
+
+def _cache_put(key, value):
+    now = time.monotonic()
+    if len(_CACHE) >= 200:
+        for k in [k for k, (t, _) in _CACHE.items() if now - t >= CACHE_TTL]:
+            del _CACHE[k]
+        if len(_CACHE) >= 200:
+            _CACHE.clear()
+    _CACHE[key] = (now, value)
+
+
+def _retry_after(resp) -> float:
+    try:
+        return max(1.0, float(resp.headers.get("Retry-After", 3)))
+    except (TypeError, ValueError):
+        return 3.0
+
+
+async def _request(session, url, params=None, headers=None):
+    """GET json. On HTTP 429 wait for Retry-After (up to 8s) and retry once."""
+    for attempt in (1, 2):
+        async with session.get(url, params=params, headers=headers) as r:
+            if r.status == 429:
+                wait = _retry_after(r)
+                if attempt == 1 and wait <= 8:
+                    await asyncio.sleep(wait)
+                    continue
+                raise RateLimited(f"Roblox is rate limiting me, try again in about {int(wait)}s.")
+            r.raise_for_status()
+            return await r.json()
+
+
 async def _get_json(session, url, **params):
-    async with session.get(url, params=params) as r:
-        r.raise_for_status()
-        return await r.json()
+    return await _request(session, url, params=params or None)
 
 
 async def _safe_json(session, url, label):
     """Optional lookups must never break a command: return {} on any failure."""
     try:
-        async with session.get(url) as r:
-            if r.status != 200:
-                print(f"[{label}] HTTP {r.status}")
-                return {}
-            return await r.json()
+        return await _request(session, url)
+    except RateLimited as e:
+        print(f"[{label}] {e}")
+    except aiohttp.ClientResponseError as e:
+        print(f"[{label}] HTTP {e.status}")
     except Exception as e:
         print(f"[{label}] failed: {e}")
-        return {}
+    return {}
 
 
 async def _get_social_links(session, universe_id):
@@ -62,14 +107,12 @@ async def _get_social_links(session, universe_id):
     headers = {"Cookie": f".ROBLOSECURITY={cookie}"} if cookie else {}
     url = f"https://games.roblox.com/v1/games/{universe_id}/social-links/list"
     try:
-        async with session.get(url, headers=headers) as r:
-            if r.status != 200:
-                print(f"[social-links] HTTP {r.status} (401 = needs ROBLOX_COOKIE)")
-                return {"data": []}
-            return await r.json()
+        return await _request(session, url, headers=headers)
+    except aiohttp.ClientResponseError as e:
+        print(f"[social-links] HTTP {e.status} (401 = needs ROBLOX_COOKIE)")
     except Exception as e:
         print(f"[social-links] failed: {e}")
-        return {"data": []}
+    return {"data": []}
 
 
 def _ts(iso: str) -> str:
@@ -146,6 +189,10 @@ async def fetch_game_data(link: str, with_socials: bool = False, with_links: boo
         raise GameStatsError("That doesn't look like a valid Roblox game link.")
     place_id = match.group(1)
     need_socials = with_socials
+    cache_key = (place_id, need_socials, with_links)
+    cached = _cache_get(cache_key)
+    if cached is not None:
+        return cached
 
     links = None
     try:
@@ -195,7 +242,7 @@ async def fetch_game_data(link: str, with_socials: bool = False, with_links: boo
     if icons.get("data") and icons["data"][0].get("imageUrl"):
         icon = icons["data"][0]["imageUrl"]
 
-    return {
+    result = {
         "universe_id": universe_id,
         "game": game,
         "up": up,
@@ -205,6 +252,28 @@ async def fetch_game_data(link: str, with_socials: bool = False, with_links: boo
         "socials": socials,
         "links": links,
     }
+    _cache_put(cache_key, result)
+    return result
+
+
+async def fetch_thumbnails(universe_id, count: int = 4) -> list:
+    """Game screenshots/thumbnails as image URLs (empty list if unavailable)."""
+    url = (
+        "https://thumbnails.roblox.com/v1/games/multiget/thumbnails"
+        f"?universeIds={universe_id}&countPerUniverse={count}&defaults=true"
+        "&size=768x432&format=Png&isCircular=false"
+    )
+    try:
+        async with aiohttp.ClientSession(timeout=aiohttp.ClientTimeout(total=15)) as session:
+            data = await _safe_json(session, url, "thumbnails")
+    except Exception:
+        return []
+    urls = []
+    for entry in data.get("data", []):
+        for t in entry.get("thumbnails", []):
+            if t.get("imageUrl") and t.get("state", "Completed") == "Completed":
+                urls.append(t["imageUrl"])
+    return urls[:count]
 
 
 # ------------------------------------------------------------------ /stats
@@ -243,7 +312,7 @@ async def get_game_stats(link: str):
 class GameLogView(discord.ui.LayoutView):
     """Components V2 layout: info container, stats container, images, Roblox links."""
 
-    def __init__(self, data: dict, image_names: list):
+    def __init__(self, data: dict, image_names: list, image_urls: list = None):
         super().__init__()
         game = data["game"]
         links = data.get("links") or {}
@@ -274,15 +343,12 @@ class GameLogView(discord.ui.LayoutView):
         self.add_item(discord.ui.Container(stats))
 
         # Container 3: images
-        if image_names:
+        media = [f"attachment://{n}" for n in image_names] + list(image_urls or [])
+        if media:
             images = discord.ui.Container()
-            for i in range(0, len(image_names), GALLERY_LIMIT):
-                chunk = image_names[i : i + GALLERY_LIMIT]
-                images.add_item(
-                    discord.ui.MediaGallery(
-                        *[discord.MediaGalleryItem(f"attachment://{n}") for n in chunk]
-                    )
-                )
+            for i in range(0, len(media), GALLERY_LIMIT):
+                chunk = media[i : i + GALLERY_LIMIT]
+                images.add_item(discord.ui.MediaGallery(*[discord.MediaGalleryItem(m) for m in chunk]))
             self.add_item(images)
 
         # Container 4: Roblox links -> [Game] [Group] [Owner]
