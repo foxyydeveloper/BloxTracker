@@ -37,12 +37,20 @@ def is_image(att) -> bool:
 
 # ---------------------------------------------------------------- helpers
 
+LAST_WARNINGS = []  # recent problems from optional lookups, shown by /feedscan
+
 CACHE_TTL = 60  # seconds: repeated lookups of the same game reuse the result
 _CACHE = {}
 
 
 class RateLimited(GameStatsError):
     pass
+
+
+def _warn(msg: str):
+    print(msg)
+    LAST_WARNINGS.append(msg)
+    del LAST_WARNINGS[:-50]
 
 
 def _cache_get(key):
@@ -92,11 +100,11 @@ async def _safe_json(session, url, label):
     try:
         return await _request(session, url)
     except RateLimited as e:
-        print(f"[{label}] {e}")
+        _warn(f"[{label}] {e}")
     except aiohttp.ClientResponseError as e:
-        print(f"[{label}] HTTP {e.status}")
+        _warn(f"[{label}] HTTP {e.status}")
     except Exception as e:
-        print(f"[{label}] failed: {e}")
+        _warn(f"[{label}] failed: {e}")
     return {}
 
 

@@ -11,9 +11,9 @@ from datetime import datetime, timezone
 from urllib.parse import quote
 
 import aiohttp
-import discord
 from discord.ext import tasks
 
+import utils
 from utils import (
     GameLogView,
     RateLimited,
@@ -36,9 +36,12 @@ MAX_SORTS = 12              # how many Roblox discover sorts to read per scan
 SEARCH_KEYWORDS = ["simulator", "tycoon", "obby", "rng", "tower defense", "idle", "anime", "survival"]
 KEYWORDS_PER_CYCLE = 3      # search keywords used per scan (rotates through the list)
 MAX_REMEMBERED = 2000       # posted games remembered per channel
+# Used even if Roblox's list of sorts can't be read
+FALLBACK_SORTS = ["top-trending", "up-and-coming", "top-playing-now", "top-revisited", "fun-with-friends"]
 
 POSTED_FILE = os.path.join(os.path.dirname(os.path.abspath(__file__)), "posted_games.json")
 _keyword_cursor = 0
+_lock = None
 
 
 # --------------------------------------------------------------- discovery
@@ -79,9 +82,12 @@ def _game_sort_ids(obj):
     return list(dict.fromkeys(ids))
 
 
-async def discover_universe_ids(session) -> list:
+async def discover_universe_ids(session, report: dict = None) -> list:
     """Universe IDs from Roblox's discover sorts plus a few rotating keyword searches."""
     global _keyword_cursor
+    report = report if report is not None else {}
+    report.setdefault("sorts", [])
+    report.setdefault("searches", [])
     sid = str(uuid.uuid4())
     base = "https://apis.roblox.com"
     found = []
@@ -89,13 +95,16 @@ async def discover_universe_ids(session) -> list:
     sorts = await _safe_json(
         session, f"{base}/explore-api/v1/get-sorts?sessionId={sid}&device=computer&country=all", "explore-sorts"
     )
-    for sort_id in _game_sort_ids(sorts)[:MAX_SORTS]:
+    sort_ids = list(dict.fromkeys(_game_sort_ids(sorts) + FALLBACK_SORTS))[:MAX_SORTS]
+    for sort_id in sort_ids:
         content = await _safe_json(
             session,
             f"{base}/explore-api/v1/get-sort-content?sessionId={sid}&sortId={quote(sort_id)}&device=computer&country=all",
             f"sort:{sort_id}",
         )
-        found += _walk_values(content, "universeId")
+        values = _walk_values(content, "universeId")
+        report["sorts"].append((sort_id, len(values)))
+        found += values
         await asyncio.sleep(0.4)
 
     for _ in range(min(KEYWORDS_PER_CYCLE, len(SEARCH_KEYWORDS))):
@@ -104,7 +113,9 @@ async def discover_universe_ids(session) -> list:
         result = await _safe_json(
             session, f"{base}/search-api/omni-search?searchQuery={quote(kw)}&sessionId={sid}&pageType=all", f"search:{kw}"
         )
-        found += _walk_values(result, "universeId")
+        values = _walk_values(result, "universeId")
+        report["searches"].append((kw, len(values)))
+        found += values
         await asyncio.sleep(0.4)
 
     ids = []
@@ -186,33 +197,84 @@ async def post_game(bot, channel_id: int, game: dict):
     await channel.send(view=GameLogView(data, [], image_urls=thumbs))
 
 
-async def run_cycle(bot):
+async def run_cycle(bot, post: bool = True) -> dict:
+    """One scan. With post=False nothing is posted or remembered (dry run). Returns a report."""
+    global _lock
+    if _lock is None:
+        _lock = asyncio.Lock()
+    async with _lock:  # a manual /feedscan never overlaps the timed scan
+        return await _run_cycle(bot, post)
+
+
+async def _run_cycle(bot, post: bool) -> dict:
+    report = {"posted_mode": post, "sorts": [], "searches": [], "found": 0, "details": 0, "feeds": []}
+    utils.LAST_WARNINGS.clear()
+
     posted = _load_posted()
     async with aiohttp.ClientSession(timeout=aiohttp.ClientTimeout(total=15)) as session:
-        ids = await discover_universe_ids(session)
+        ids = await discover_universe_ids(session, report)
         games = await fetch_game_details(session, ids)
+    report["found"], report["details"] = len(ids), len(games)
     print(f"[feed] found {len(ids)} games, {len(games)} with details")
 
     now = datetime.now(timezone.utc)
+    stop = False
     for feed in FEEDS:
         key = str(feed["channel_id"])
         seen = {str(x) for x in posted.get(key, [])}
         matches = pick_games(games, feed, seen, now)
         print(f"[feed] channel {key}: {len(matches)} new match(es)")
+        entry = {
+            "channel_id": feed["channel_id"],
+            "matches_total": len(matches),
+            "matches": [(g.get("name", "?"), g.get("playing", 0)) for g in matches[:5]],
+            "posted": [],
+            "errors": [],
+        }
+        report["feeds"].append(entry)
+        if not post or stop:
+            continue
 
         for game in matches[:POSTS_PER_CYCLE]:
             try:
                 await post_game(bot, feed["channel_id"], game)
             except RateLimited as e:
                 print(f"[feed] {e} Pausing until the next scan.")
-                return
+                entry["errors"].append("rate limited, paused")
+                stop = True
+                break
             except Exception as e:
                 print(f"[feed] failed to post {game.get('id')} to {key}: {e}")
+                entry["errors"].append(str(e)[:80])
                 continue
-            remembered = list(posted.get(key, [])) + [game["id"]]
-            posted[key] = remembered[-MAX_REMEMBERED:]
+            entry["posted"].append(game.get("name", "?"))
+            posted[key] = (list(posted.get(key, [])) + [game["id"]])[-MAX_REMEMBERED:]
             _save_posted(posted)
             await asyncio.sleep(1)
+
+    report["warnings"] = list(utils.LAST_WARNINGS)
+    return report
+
+
+def format_report(report: dict) -> str:
+    mode = "posted" if report["posted_mode"] else "dry run, nothing posted"
+    lines = [f"**Feed scan** ({mode})"]
+    lines.append("Sorts: " + (", ".join(f"{s} {n}" for s, n in report["sorts"]) or "none"))
+    if report["searches"]:
+        lines.append("Searches: " + ", ".join(f"{k} {n}" for k, n in report["searches"]))
+    lines.append(f"Games found: {report['found']} (details for {report['details']})")
+    for f in report["feeds"]:
+        line = f"#…{str(f['channel_id'])[-4:]}: {f['matches_total']} match(es)"
+        if f["matches"]:
+            line += " → " + ", ".join(f"{n} ({c} CCU)" for n, c in f["matches"][:3])
+        if f["posted"]:
+            line += " | posted: " + ", ".join(f["posted"])
+        if f["errors"]:
+            line += " | errors: " + "; ".join(f["errors"])
+        lines.append(line)
+    if report.get("warnings"):
+        lines.append("Warnings:\n" + "\n".join(report["warnings"][:8]))
+    return "\n".join(lines)[:1900]
 
 
 def start_feed(bot):

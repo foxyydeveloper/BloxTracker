@@ -7,7 +7,7 @@ import discord
 from discord import app_commands
 from discord.ext import commands
 
-from feed import start_feed
+from feed import format_report, run_cycle, start_feed
 from utils import (
     MAX_LOG_IMAGES,
     GameStatsError,
@@ -92,6 +92,20 @@ async def stats(interaction: discord.Interaction, link: str):
         await interaction.followup.send(str(e), ephemeral=True)
         return
     await interaction.followup.send(embed=embed, view=view)
+
+
+@bot.tree.command(name="feedscan", description="Run a game feed scan now (admins only)")
+@app_commands.describe(post="Actually post the matches (default: just show what it found)")
+@app_commands.default_permissions(administrator=True)
+async def feedscan(interaction: discord.Interaction, post: bool = False):
+    await interaction.response.defer(ephemeral=True)
+    try:
+        report = await run_cycle(bot, post=post)
+    except Exception as e:
+        traceback.print_exc()
+        await interaction.followup.send(f"Scan failed: {e}", ephemeral=True)
+        return
+    await interaction.followup.send(format_report(report), ephemeral=True)
 
 
 @bot.tree.command(name="log", description="Log a Roblox game's stats with images")
