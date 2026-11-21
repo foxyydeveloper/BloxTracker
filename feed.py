@@ -35,6 +35,8 @@ POSTS_PER_CYCLE = 1         # max new games posted per channel per scan
 MAX_SORTS = 12              # how many Roblox discover sorts to read per scan
 SEARCH_KEYWORDS = ["simulator", "tycoon", "obby", "rng", "tower defense", "idle", "anime", "survival"]
 KEYWORDS_PER_CYCLE = 3      # search keywords used per scan (rotates through the list)
+SEARCH_DELAY = 3            # seconds between searches (Roblox rate limits them quickly)
+DETAILS_CHUNK = 50          # Roblox rejects more than 50 universe IDs per request
 MAX_REMEMBERED = 2000       # posted games remembered per channel
 # Used even if Roblox's list of sorts can't be read
 FALLBACK_SORTS = ["top-trending", "up-and-coming", "top-playing-now", "top-revisited", "fun-with-friends"]
@@ -110,13 +112,21 @@ async def discover_universe_ids(session, report: dict = None) -> list:
     for _ in range(min(KEYWORDS_PER_CYCLE, len(SEARCH_KEYWORDS))):
         kw = SEARCH_KEYWORDS[_keyword_cursor % len(SEARCH_KEYWORDS)]
         _keyword_cursor += 1
-        result = await _safe_json(
-            session, f"{base}/search-api/omni-search?searchQuery={quote(kw)}&sessionId={sid}&pageType=all", f"search:{kw}"
-        )
+        url = f"{base}/search-api/omni-search?searchQuery={quote(kw)}&sessionId={sid}&pageType=all"
+        try:
+            result = await utils._request(session, url)
+        except RateLimited as e:
+            utils._warn(f"[search:{kw}] {e}")
+            report["searches"].append((kw, "rate limited"))
+            break  # skip the remaining searches this scan
+        except Exception as e:
+            utils._warn(f"[search:{kw}] failed: {e}")
+            report["searches"].append((kw, "failed"))
+            continue
         values = _walk_values(result, "universeId")
         report["searches"].append((kw, len(values)))
         found += values
-        await asyncio.sleep(0.4)
+        await asyncio.sleep(SEARCH_DELAY)
 
     ids = []
     for v in found:
@@ -127,13 +137,37 @@ async def discover_universe_ids(session, report: dict = None) -> list:
     return list(dict.fromkeys(ids))
 
 
+async def _details_batch(session, ids: list, budget: dict, depth: int = 0) -> list:
+    """One details request. If Roblox answers 400, split the batch in two and retry
+    (isolates a bad ID), within a small request budget."""
+    if budget["left"] <= 0:
+        return []
+    budget["left"] -= 1
+    url = f"https://games.roblox.com/v1/games?universeIds={','.join(str(x) for x in ids)}"
+    try:
+        return (await utils._request(session, url)).get("data", [])
+    except RateLimited as e:
+        utils._warn(f"[game-details] {e}")
+        budget["left"] = 0
+    except aiohttp.ClientResponseError as e:
+        if e.status == 400 and len(ids) > 1 and depth < 3:
+            mid = len(ids) // 2
+            return await _details_batch(session, ids[:mid], budget, depth + 1) + await _details_batch(
+                session, ids[mid:], budget, depth + 1
+            )
+        if len(ids) > 1:
+            utils._warn(f"[game-details] HTTP {e.status}")
+    except Exception as e:
+        utils._warn(f"[game-details] failed: {e}")
+    return []
+
+
 async def fetch_game_details(session, ids: list) -> list:
-    """Live CCU / visits / created date for many games at once (100 per request)."""
+    """Live CCU / visits / created date for many games (50 per request)."""
     games = []
-    for i in range(0, len(ids), 100):
-        chunk = ",".join(str(x) for x in ids[i : i + 100])
-        data = await _safe_json(session, f"https://games.roblox.com/v1/games?universeIds={chunk}", "game-details")
-        games += data.get("data", [])
+    budget = {"left": 40}
+    for i in range(0, len(ids), DETAILS_CHUNK):
+        games += await _details_batch(session, ids[i : i + DETAILS_CHUNK], budget)
         await asyncio.sleep(0.3)
     return games
 
