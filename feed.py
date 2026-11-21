@@ -26,20 +26,20 @@ FEEDS = [
     {"channel_id": 1573326748303499294, "ccu": (500, 10000), "visits": (0, 2_500_000), "days_old": (0, 60)},
 ]
 
-SCAN_INTERVAL_MINUTES = 1   # how often it scans
+SCAN_INTERVAL_MINUTES = 0.33   # how often it scans
 POSTS_PER_CYCLE = 10        # max new games posted per channel per scan
 MAX_SORTS = 12              # chart sorts read per scan
 KEYWORDS_PER_CYCLE = 4      # general keyword searches per scan (rotates through SEARCH_KEYWORDS)
 PRIORITY_PER_CYCLE = 2      # "new game" searches per scan (rotates through PRIORITY_KEYWORDS)
-SEARCH_DELAY = 1.5            # seconds between searches (Roblox rate limits them quickly)
-SORT_DELAY = 0.2            # seconds between chart reads
-RATE_LIMIT_COOLDOWN = 120   # after a 429, skip keyword searches this long; doubles each repeat (max 1 hour)
+SEARCH_DELAY = 0.5            # seconds between searches (Roblox rate limits them quickly)
+SORT_DELAY = 0.07            # seconds between chart reads
+RATE_LIMIT_COOLDOWN = 60   # after a 429, skip keyword searches this long; doubles each repeat (max 1 hour)
 REQUIRE_DISCORD = False     # True = ONLY post games that have a Discord link
 MIN_POSTS_PER_SCAN = 3      # aim for at least this many posts per scan (one scan per minute); see REQUIRE_DISCORD
 MAX_DISCORD_CHECKS = 80     # games checked for a Discord link per scan
-CHECK_WORKERS = 6           # Discord checks running at the same time
-STRIKE_LIMIT = 10           # this many rate-limited checks in a row ends the scan's checking
-CHECK_DELAY = 0.1           # seconds between those checks (keeps Roblox from rate limiting)
+CHECK_WORKERS = 18           # Discord checks running at the same time
+STRIKE_LIMIT = 5           # this many rate-limited checks in a row ends the scan's checking
+CHECK_DELAY = 0.03           # seconds between those checks (keeps Roblox from rate limiting)
 NO_DISCORD_TTL = 24 * 3600  # a game found without any Discord link is not re-checked for this long
 HAS_DISCORD_TTL = 24 * 3600  # a Discord link found for a game is reused for this long
 PENDING_TTL = 30 * 60       # matches that couldn't be checked yet (rate limit / check budget) are retried this long
