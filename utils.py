@@ -127,18 +127,35 @@ async def _safe_json(session, url, label, headers=None):
     return {}
 
 
+ROBLOX_WARNING_PREFIX = (
+    "_|WARNING:-DO-NOT-SHARE-THIS.--Sharing-this-will-allow-someone-to-log-in-as-you-"
+    "and-to-steal-your-ROBUX-and-items.|_"
+)
+
+
 def _roblox_cookie():
-    """ROBLOX_COOKIE env var, or else the first line of roblox_cookie.txt next to this file."""
+    """ROBLOX_COOKIE env var, or else the contents of roblox_cookie.txt next to this file.
+
+    Forgiving about pasting: strips quotes, spaces and line breaks, drops a leading
+    '.ROBLOSECURITY=' and adds Roblox's '_|WARNING...|_' prefix if it was left off.
+    """
     cookie = os.getenv("ROBLOX_COOKIE")
     if not cookie:
         try:
             path = os.path.join(os.path.dirname(os.path.abspath(__file__)), "roblox_cookie.txt")
             with open(path) as f:
-                cookie = f.readline()
+                cookie = f.read()
         except OSError:
             return None
-    cookie = (cookie or "").strip().strip('"').strip("'")
-    return cookie or None
+    cookie = re.sub(r"\s+", "", cookie or "").strip("\"'")
+    if cookie.upper().startswith(".ROBLOSECURITY="):
+        cookie = cookie.split("=", 1)[1]
+    cookie = cookie.rstrip(";")
+    if not cookie:
+        return None
+    if not cookie.startswith("_|WARNING") and "|_" not in cookie:
+        cookie = ROBLOX_WARNING_PREFIX + cookie
+    return cookie
 
 
 async def _get_social_links(session, universe_id):
@@ -217,8 +234,7 @@ async def check_cookie():
     if not cookie:
         print("[cookie] NOT FOUND. Set ROBLOX_COOKIE or create roblox_cookie.txt next to main.py")
         return
-    if not cookie.startswith("_|WARNING"):
-        print("[cookie] loaded, but it doesn't start with '_|WARNING' (incomplete copy?)")
+    print(f"[cookie] loaded ({len(cookie)} characters; a full cookie is roughly 750+)")
     try:
         async with aiohttp.ClientSession(timeout=aiohttp.ClientTimeout(total=15)) as session:
             async with session.get(
@@ -245,12 +261,13 @@ def _norm_discord(url: str):
     return f"https://discord.gg/{m.group(1)}" if m else None
 
 
-def _add_unique(bucket: list, url: str):
-    if url and url.lower() not in {u.lower() for u in bucket}:
-        bucket.append(url)
+def _add_unique(bucket: list, url: str, tag: str):
+    """bucket holds (url, tag) pairs, tag = Game / Group / Owner. First source wins."""
+    if url and url.lower() not in {u.lower() for u, _ in bucket}:
+        bucket.append((url, tag))
 
 
-def _add_socials(entries, discord_urls: list):
+def _add_socials(entries, discord_urls: list, tag: str):
     """Picks the Discord links out of Roblox social-link entries ({'type','url','title'})."""
     for link in entries or []:
         raw = (link.get("url") or "").strip()
@@ -259,9 +276,9 @@ def _add_socials(entries, discord_urls: list):
         kind = (link.get("type") or "").lower()
         invite = _norm_discord(raw)
         if invite:
-            _add_unique(discord_urls, invite)
+            _add_unique(discord_urls, invite, tag)
         elif kind == "discord":
-            _add_unique(discord_urls, _ensure_scheme(raw))
+            _add_unique(discord_urls, _ensure_scheme(raw), tag)
 
 
 async def _social_entries(session, kind: str, ident) -> list:
@@ -318,21 +335,40 @@ def _build_view(socials: dict) -> discord.ui.View:
 
 # ------------------------------------------------------ group / owner
 
+_BIO_CACHE = {}  # user id -> (time, bio)
+
+
+async def _user_bio(session, user_id) -> str:
+    hit = _BIO_CACHE.get(user_id)
+    if hit and time.monotonic() - hit[0] < GROUP_TTL:
+        return hit[1]
+    info = await _safe_json(session, f"https://users.roblox.com/v1/users/{user_id}", "user-bio")
+    bio = info.get("description") or ""
+    if info:
+        if len(_BIO_CACHE) >= 500:
+            _BIO_CACHE.clear()
+        _BIO_CACHE[user_id] = (time.monotonic(), bio)
+    return bio
+
+
 async def _collect_links(session, game: dict) -> dict:
     """Finds the Roblox group + owner for a game, plus any Discord links.
 
-    Discord links are gathered from (in order):
-      1. the game's own social links   (needs ROBLOX_COOKIE)
-      2. the group's social links      (needs ROBLOX_COOKIE)
-      3. discord invites written in the game / group descriptions
+    Discord links are (url, tag) pairs, tag = Game / Group / Owner, gathered from (in order):
+      1. the game's own social links          -> Game   (needs ROBLOX_COOKIE)
+      2. the group's social links             -> Group  (needs ROBLOX_COOKIE)
+      3. invites typed in the game description -> Game
+         invites typed in the group description -> Group
+         invites typed in the owner's profile bio -> Owner
     """
     creator = game.get("creator") or {}
     group = owner = None
     discord_urls = []
-    texts = [game.get("description") or ""]
+    texts = [(game.get("description") or "", "Game")]
+    owner_id = None
 
     if game.get("id"):
-        _add_socials(await _social_entries(session, "game", game["id"]), discord_urls)
+        _add_socials(await _social_entries(session, "game", game["id"]), discord_urls, "Game")
 
     creator_id = creator.get("id")
     if creator_id and creator.get("type") == "Group":
@@ -349,22 +385,27 @@ async def _collect_links(session, game: dict) -> dict:
         }
         owner_info = info.get("owner") or {}
         if owner_info.get("userId"):
+            owner_id = owner_info["userId"]
             owner = {
                 "name": owner_info.get("username") or owner_info.get("displayName") or "Owner",
                 "url": f"https://www.roblox.com/users/{owner_info['userId']}/profile",
             }
-        texts.append(info.get("description") or "")
-        _add_socials(await _social_entries(session, "group", creator_id), discord_urls)
+        texts.append((info.get("description") or "", "Group"))
+        _add_socials(await _social_entries(session, "group", creator_id), discord_urls, "Group")
     elif creator_id:
         # A user made the game, so they are the owner
+        owner_id = creator_id
         owner = {
             "name": creator.get("name") or "Owner",
             "url": f"https://www.roblox.com/users/{creator_id}/profile",
         }
 
-    for text in texts:  # last resort: invites typed into the descriptions
+    if owner_id:
+        texts.append((await _user_bio(session, owner_id), "Owner"))
+
+    for text, tag in texts:  # last resort: invites typed into descriptions / bios
         for m in DISCORD_RE.finditer(text):
-            _add_unique(discord_urls, f"https://discord.gg/{m.group(1)}")
+            _add_unique(discord_urls, f"https://discord.gg/{m.group(1)}", tag)
 
     return {"group": group, "owner": owner, "discord": discord_urls}
 
@@ -585,24 +626,23 @@ class GameLogView(discord.ui.LayoutView):
                 images.add_item(discord.ui.MediaGallery(*[discord.MediaGalleryItem(m) for m in chunk]))
             self.add_item(images)
 
-        # Container 4, row 1: Roblox links -> [Game link] [Group link] [<owner name> [Owner]]
-        # Row 2 (only if found): [Discord link]
+        # Container 4, row 1: ROBLOX [Game] | ROBLOX [Group] | ROBLOX [Owner] <name>
+        # Row 2 (only if found): DISCORD [Game] | DISCORD [Group] | DISCORD [Owner]
         def link_button(label, url, emoji_key):
             return discord.ui.Button(
                 style=discord.ButtonStyle.link, label=label, url=url, emoji=get_emoji(emoji_key)
             )
 
-        roblox_row = [link_button("Game link", game_url, "roblox")]
+        roblox_row = [link_button("ROBLOX [Game]", game_url, "roblox")]
         if links.get("group"):
-            roblox_row.append(link_button("Group link", links["group"]["url"], "roblox"))
+            roblox_row.append(link_button("ROBLOX [Group]", links["group"]["url"], "roblox"))
         if links.get("owner"):
-            roblox_row.append(link_button(f'{_short(links["owner"]["name"])} [Owner]', links["owner"]["url"], "roblox"))
+            roblox_row.append(link_button(f'ROBLOX [Owner] {_short(links["owner"]["name"], 15)}', links["owner"]["url"], "roblox"))
 
         social_row = []
         discords = links.get("discord") or []
-        for i, url in enumerate(discords[:2], 1):
-            label = "Discord link" if len(discords[:2]) == 1 else f"Discord link {i}"
-            social_row.append(link_button(label, url, "discord"))
+        for url, tag in discords[:5]:
+            social_row.append(link_button(f"DISCORD [{tag}]", url, "discord"))
 
         rows = [discord.ui.ActionRow(*roblox_row)]
         if social_row:
