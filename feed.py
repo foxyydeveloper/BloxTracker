@@ -23,7 +23,7 @@ from utils import GameLogView, RateLimited, _safe_json, build_game_data_batch
 FEEDS = [
     {"channel_id": 1573326648265150634, "ccu": (20, 100),    "visits": (0, 100_000),   "days_old": (0, 30)},
     {"channel_id": 1573326685388939274, "ccu": (100, 500),  "visits": (0, 500_000), "days_old": (0, 60)},
-    {"channel_id": 1573326748303499294, "ccu": (500, 10000), "visits": (0, 2_500_000), "days_old": (0, 60)},
+    {"channel_id": 1573326748303499294, "ccu": (500, 5000), "visits": (0, 2_500_000), "days_old": (0, 60)},
 ]
 
 SCAN_INTERVAL_MINUTES = 3   # how often it scans
