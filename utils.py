@@ -127,10 +127,24 @@ async def _safe_json(session, url, label, headers=None):
     return {}
 
 
+def _roblox_cookie():
+    """ROBLOX_COOKIE env var, or else the first line of roblox_cookie.txt next to this file."""
+    cookie = os.getenv("ROBLOX_COOKIE")
+    if not cookie:
+        try:
+            path = os.path.join(os.path.dirname(os.path.abspath(__file__)), "roblox_cookie.txt")
+            with open(path) as f:
+                cookie = f.readline()
+        except OSError:
+            return None
+    cookie = (cookie or "").strip().strip('"').strip("'")
+    return cookie or None
+
+
 async def _get_social_links(session, universe_id):
     # Social links are optional, so never let a failure here break a command.
     # Roblox may require a logged-in session for this endpoint (401 otherwise).
-    cookie = os.getenv("ROBLOX_COOKIE")
+    cookie = _roblox_cookie()
     headers = {"Cookie": f".ROBLOSECURITY={cookie}"} if cookie else {}
     url = f"https://games.roblox.com/v1/games/{universe_id}/social-links/list"
     try:
@@ -235,7 +249,7 @@ async def _social_entries(session, kind: str, ident) -> list:
     if hit and time.monotonic() - hit[0] < GROUP_TTL:
         return hit[1]
 
-    cookie = os.getenv("ROBLOX_COOKIE")
+    cookie = _roblox_cookie()
     headers = {"Cookie": f".ROBLOSECURITY={cookie}"} if cookie else None
     if not cookie:  # Roblox answers 401 to anonymous requests (games AND groups), so don't even try
         if not _warned_no_cookie:
@@ -547,7 +561,7 @@ class GameLogView(discord.ui.LayoutView):
                 images.add_item(discord.ui.MediaGallery(*[discord.MediaGalleryItem(m) for m in chunk]))
             self.add_item(images)
 
-        # Container 4, row 1: Roblox links -> [Game link] [Group link] [<owner name>]
+        # Container 4, row 1: Roblox links -> [Game link] [Group link] [<owner name> [Owner]]
         # Row 2 (only if found): [Discord link]
         def link_button(label, url, emoji_key):
             return discord.ui.Button(
@@ -558,7 +572,7 @@ class GameLogView(discord.ui.LayoutView):
         if links.get("group"):
             roblox_row.append(link_button("Group link", links["group"]["url"], "roblox"))
         if links.get("owner"):
-            roblox_row.append(link_button(_short(links["owner"]["name"]), links["owner"]["url"], "roblox"))
+            roblox_row.append(link_button(f'{_short(links["owner"]["name"])} [Owner]', links["owner"]["url"], "roblox"))
 
         social_row = []
         discords = links.get("discord") or []
