@@ -26,6 +26,22 @@ SOCIAL_EMOJIS = {
     "guilded": "🛡️",
 }
 
+# Custom emojis used on the /log + feed buttons. key -> (emoji name, fallback if not found).
+# The bot looks them up by name (case-insensitive) among the emojis of every server it is in
+# AND its own application emojis (Developer Portal > your app > Emojis).
+EMOJI_SPEC = {
+    "discord": ("DISCORD", "💬"),
+    "roblox": ("ROBLOX", "🎮"),
+    "x": ("X", "✖️"),
+}
+_EMOJIS = {}
+
+# discord.gg/abc, discord.com/invite/abc, discordapp.com/invite/abc (with or without https://)
+DISCORD_RE = re.compile(
+    r"(?:https?://)?(?:www\.)?(?:discord\.gg|discord(?:app)?\.com/invite)/([A-Za-z0-9-]{2,32})",
+    re.I,
+)
+
 
 class GameStatsError(Exception):
     pass
@@ -97,10 +113,10 @@ async def _get_json(session, url, **params):
     return await _request(session, url, params=params or None)
 
 
-async def _safe_json(session, url, label):
+async def _safe_json(session, url, label, headers=None):
     """Optional lookups must never break a command: return {} on any failure."""
     try:
-        return await _request(session, url)
+        return await _request(session, url, headers=headers)
     except RateLimited as e:
         _warn(f"[{label}] {e}")
     except aiohttp.ClientResponseError as e:
@@ -137,9 +153,106 @@ def _genre_text(game: dict) -> str:
     return f"{genre} / {subgenre}" if subgenre else genre
 
 
-def _label(name: str, tag: str) -> str:
-    """Button label like 'Runway Studios [Group]' (Discord max is 80 chars)."""
-    return f"{name[: 80 - len(tag) - 1]} {tag}"
+def _short(name: str, limit: int = 25) -> str:
+    """Keeps long owner names from blowing up a button."""
+    name = (name or "").strip()
+    return name if len(name) <= limit else name[: limit - 1].rstrip() + "…"
+
+
+# ----------------------------------------------------------------- emojis
+
+async def load_emojis(bot):
+    """Finds the DISCORD / ROBLOX / X emojis by name. Safe to call many times."""
+    pool = list(bot.emojis)  # emojis from the servers the bot is in
+    try:
+        pool += await bot.fetch_application_emojis()  # emojis uploaded to the bot itself
+    except Exception as e:
+        print(f"[emoji] couldn't read application emojis: {e}")
+    by_name = {}
+    for e in pool:
+        by_name.setdefault(e.name.lower(), e)
+    for key, (name, _fallback) in EMOJI_SPEC.items():
+        e = by_name.get(name.lower())
+        if e:
+            _EMOJIS[key] = discord.PartialEmoji(name=e.name, id=e.id, animated=getattr(e, "animated", False))
+    missing = [EMOJI_SPEC[k][0] for k in EMOJI_SPEC if k not in _EMOJIS]
+    if missing:
+        print(f"[emoji] not found: {', '.join(missing)} (using plain emojis instead)")
+
+
+def get_emoji(key: str):
+    """The custom emoji if the bot can see it, otherwise a normal unicode emoji."""
+    return _EMOJIS.get(key) or EMOJI_SPEC[key][1]
+
+
+# ------------------------------------------------------------ social links
+
+_SOCIAL_CACHE = {}  # ("game"|"group", id) -> (time, entries)
+_warned_no_cookie = False
+
+
+def _ensure_scheme(url: str) -> str:
+    url = (url or "").strip()
+    return url if url.lower().startswith(("http://", "https://")) else f"https://{url}"
+
+
+def _norm_discord(url: str):
+    """Any Discord invite form -> https://discord.gg/<code>, or None if it isn't an invite."""
+    m = DISCORD_RE.search(url or "")
+    return f"https://discord.gg/{m.group(1)}" if m else None
+
+
+def _add_unique(bucket: list, url: str):
+    if url and url.lower() not in {u.lower() for u in bucket}:
+        bucket.append(url)
+
+
+def _add_socials(entries, discord_urls: list, x_urls: list):
+    """Sorts Roblox social-link entries ({'type','url','title'}) into Discord / X lists."""
+    for link in entries or []:
+        raw = (link.get("url") or "").strip()
+        if not raw:
+            continue
+        kind = (link.get("type") or "").lower()
+        invite = _norm_discord(raw)
+        if invite:
+            _add_unique(discord_urls, invite)
+        elif kind == "discord":
+            _add_unique(discord_urls, _ensure_scheme(raw))
+        elif kind in ("twitter", "x") or re.search(r"(?:^|//|\.)(?:twitter|x)\.com/", raw, re.I):
+            _add_unique(x_urls, _ensure_scheme(raw))
+
+
+async def _social_entries(session, kind: str, ident) -> list:
+    """Social links of a game (needs ROBLOX_COOKIE) or a group (public). Cached for an hour."""
+    global _warned_no_cookie
+    key = (kind, ident)
+    hit = _SOCIAL_CACHE.get(key)
+    if hit and time.monotonic() - hit[0] < GROUP_TTL:
+        return hit[1]
+
+    cookie = os.getenv("ROBLOX_COOKIE")
+    headers = {"Cookie": f".ROBLOSECURITY={cookie}"} if cookie else None
+    if kind == "game":
+        if not cookie:  # Roblox answers 401 to anonymous requests, so don't even try
+            if not _warned_no_cookie:
+                _warned_no_cookie = True
+                _warn("[game-socials] skipped: set ROBLOX_COOKIE to read a game's own social links")
+            return []
+        url = f"https://games.roblox.com/v1/games/{ident}/social-links/list"
+        label = "game-socials (401 = bad/expired ROBLOX_COOKIE)"
+    else:
+        url = f"https://groups.roblox.com/v1/groups/{ident}/social-links"
+        label = "group-socials"
+
+    data = await _safe_json(session, url, label, headers=headers)
+    if not data:  # failed lookup: don't cache, try again next time
+        return []
+    entries = data.get("data") or []
+    if len(_SOCIAL_CACHE) >= 500:
+        _SOCIAL_CACHE.clear()
+    _SOCIAL_CACHE[key] = (time.monotonic(), entries)
+    return entries
 
 
 def _build_view(socials: dict) -> discord.ui.View:
@@ -164,9 +277,20 @@ def _build_view(socials: dict) -> discord.ui.View:
 # ------------------------------------------------------ group / owner
 
 async def _collect_links(session, game: dict) -> dict:
-    """Finds the Roblox group and owner for a game (Roblox links only)."""
+    """Finds the Roblox group + owner for a game, plus any Discord / X links.
+
+    Discord links are gathered from (in order):
+      1. the game's own social links   (needs ROBLOX_COOKIE)
+      2. the group's social links      (public)
+      3. discord invites written in the game / group descriptions
+    """
     creator = game.get("creator") or {}
     group = owner = None
+    discord_urls, x_urls = [], []
+    texts = [game.get("description") or ""]
+
+    if game.get("id"):
+        _add_socials(await _social_entries(session, "game", game["id"]), discord_urls, x_urls)
 
     creator_id = creator.get("id")
     if creator_id and creator.get("type") == "Group":
@@ -187,6 +311,8 @@ async def _collect_links(session, game: dict) -> dict:
                 "name": owner_info.get("username") or owner_info.get("displayName") or "Owner",
                 "url": f"https://www.roblox.com/users/{owner_info['userId']}/profile",
             }
+        texts.append(info.get("description") or "")
+        _add_socials(await _social_entries(session, "group", creator_id), discord_urls, x_urls)
     elif creator_id:
         # A user made the game, so they are the owner
         owner = {
@@ -194,7 +320,11 @@ async def _collect_links(session, game: dict) -> dict:
             "url": f"https://www.roblox.com/users/{creator_id}/profile",
         }
 
-    return {"group": group, "owner": owner}
+    for text in texts:  # last resort: invites typed into the descriptions
+        for m in DISCORD_RE.finditer(text):
+            _add_unique(discord_urls, f"https://discord.gg/{m.group(1)}")
+
+    return {"group": group, "owner": owner, "discord": discord_urls, "x": x_urls}
 
 
 # ------------------------------------------------------- shared fetching
@@ -413,18 +543,30 @@ class GameLogView(discord.ui.LayoutView):
                 images.add_item(discord.ui.MediaGallery(*[discord.MediaGalleryItem(m) for m in chunk]))
             self.add_item(images)
 
-        # Container 4: Roblox links -> [Game] [Group] [Owner]
-        def link_button(label, url):
-            return discord.ui.Button(style=discord.ButtonStyle.link, label=label, url=url)
+        # Container 4, row 1: Roblox links -> [Game link] [Group link] [<owner name>]
+        # Row 2 (only if found): [Discord link] [X link]
+        def link_button(label, url, emoji_key):
+            return discord.ui.Button(
+                style=discord.ButtonStyle.link, label=label, url=url, emoji=get_emoji(emoji_key)
+            )
 
-        buttons = [link_button(_label(game["name"], "[Game]"), game_url)]
+        roblox_row = [link_button("Game link", game_url, "roblox")]
         if links.get("group"):
-            buttons.append(link_button(_label(links["group"]["name"], "[Group]"), links["group"]["url"]))
+            roblox_row.append(link_button("Group link", links["group"]["url"], "roblox"))
         if links.get("owner"):
-            buttons.append(link_button(_label(links["owner"]["name"], "[Owner]"), links["owner"]["url"]))
+            roblox_row.append(link_button(_short(links["owner"]["name"]), links["owner"]["url"], "roblox"))
 
-        # An action row holds max 5 buttons
-        rows = [discord.ui.ActionRow(*buttons[i : i + 5]) for i in range(0, len(buttons), 5)]
+        social_row = []
+        discords = links.get("discord") or []
+        for i, url in enumerate(discords[:2], 1):
+            label = "Discord link" if len(discords[:2]) == 1 else f"Discord link {i}"
+            social_row.append(link_button(label, url, "discord"))
+        for url in (links.get("x") or [])[:1]:
+            social_row.append(link_button("X link", url, "x"))
+
+        rows = [discord.ui.ActionRow(*roblox_row)]
+        if social_row:
+            rows.append(discord.ui.ActionRow(*social_row))
         self.add_item(discord.ui.Container(*rows))
 
 

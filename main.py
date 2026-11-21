@@ -15,6 +15,7 @@ from utils import (
     fetch_game_data,
     get_game_stats,
     is_image,
+    load_emojis,
 )
 
 intents = discord.Intents.default()
@@ -61,6 +62,7 @@ async def setup_hook():
 @bot.event
 async def on_ready():
     print(f"Logged in as {bot.user}")
+    await load_emojis(bot)  # finds :DISCORD: / :ROBLOX: / :X: by name
 
 
 @bot.tree.error

@@ -399,5 +399,6 @@ def start_feed(bot):
     @feed_loop.before_loop
     async def _wait_ready():
         await bot.wait_until_ready()
+        await utils.load_emojis(bot)  # so the very first post already has the custom emojis
 
     feed_loop.start()
