@@ -95,14 +95,15 @@ def _retry_after(resp) -> float:
 
 
 async def _request(session, url, params=None, headers=None):
-    """GET json. On HTTP 429 wait for Retry-After (up to 8s) and retry once."""
-    for attempt in (1, 2):
+    """GET json. On HTTP 429 wait for Retry-After (up to 15s) and retry up to twice."""
+    for attempt in (1, 2, 3):
         async with session.get(url, params=params, headers=headers) as r:
             if r.status == 429:
-                global LAST_429
+                global LAST_429, RATE_LIMIT_COUNT
                 LAST_429 = time.monotonic()
+                RATE_LIMIT_COUNT += 1
                 wait = _retry_after(r)
-                if attempt == 1 and wait <= 8:
+                if attempt < 3 and wait <= 15:
                     await asyncio.sleep(wait)
                     continue
                 raise RateLimited(f"Roblox is rate limiting me, try again in about {int(wait)}s.")
@@ -222,6 +223,7 @@ def get_emoji(key: str):
 _SOCIAL_CACHE = {}  # ("game"|"group", id) -> (time, entries)
 _warned_no_cookie = False
 LAST_429 = 0.0  # monotonic time of the last "too many requests" answer from Roblox
+RATE_LIMIT_COUNT = 0  # how many 429s so far (lets callers tell if THEIR requests got limited)
 
 
 def recently_rate_limited(seconds: float = 20) -> bool:
@@ -351,27 +353,55 @@ async def _user_bio(session, user_id) -> str:
     return bio
 
 
-async def _collect_links(session, game: dict) -> dict:
-    """Finds the Roblox group + owner for a game, plus any Discord links.
+async def _collect_links(session, game: dict, quick: bool = False) -> dict:
+    """Finds the Roblox group, plus Discord links as (url, tag) pairs (tag = Game / Group / Owner).
 
-    Discord links are (url, tag) pairs, tag = Game / Group / Owner, gathered from (in order):
-      1. the game's own social links          -> Game   (needs ROBLOX_COOKIE)
-      2. the group's social links             -> Group  (needs ROBLOX_COOKIE)
-      3. invites typed in the game description -> Game
-         invites typed in the group description -> Group
-         invites typed in the owner's profile bio -> Owner
+    Sources, cheapest first:
+      game description (free) -> game social links (cookie) -> group social links (cookie)
+      -> group description -> owner's profile bio
+    quick=True stops at the first Discord found (used to decide if a game is worth posting);
+    quick=False collects them all (used for the post itself; everything is cached, so it is cheap).
     """
     creator = game.get("creator") or {}
-    group = owner = None
+    creator_id = creator.get("id")
+    is_group = bool(creator_id) and creator.get("type") == "Group"
     discord_urls = []
-    texts = [(game.get("description") or "", "Game")]
+    group = owner = None
     owner_id = None
+
+    if is_group:
+        group = {
+            "name": creator.get("name") or "Group",
+            "url": f"https://www.roblox.com/communities/{creator_id}",
+        }
+    elif creator_id:  # a user made the game, so they are the owner
+        owner_id = creator_id
+        owner = {
+            "name": creator.get("name") or "Owner",
+            "url": f"https://www.roblox.com/users/{creator_id}/profile",
+        }
+
+    def add_text(text, tag):
+        for m in DISCORD_RE.finditer(text or ""):
+            _add_unique(discord_urls, f"https://discord.gg/{m.group(1)}", tag)
+
+    def result():
+        return {"group": group, "owner": owner, "discord": discord_urls}
+
+    add_text(game.get("description"), "Game")
+    if quick and discord_urls:
+        return result()
 
     if game.get("id"):
         _add_socials(await _social_entries(session, "game", game["id"]), discord_urls, "Game")
+        if quick and discord_urls:
+            return result()
 
-    creator_id = creator.get("id")
-    if creator_id and creator.get("type") == "Group":
+    if is_group:
+        _add_socials(await _social_entries(session, "group", creator_id), discord_urls, "Group")
+        if quick and discord_urls:
+            return result()
+
         hit = _GROUP_CACHE.get(creator_id)
         if hit and time.monotonic() - hit[0] < GROUP_TTL:
             info = hit[1]
@@ -379,35 +409,22 @@ async def _collect_links(session, game: dict) -> dict:
             info = await _safe_json(session, f"https://groups.roblox.com/v1/groups/{creator_id}", "group")
             if info:
                 _GROUP_CACHE[creator_id] = (time.monotonic(), info)
-        group = {
-            "name": info.get("name") or creator.get("name") or "Group",
-            "url": f"https://www.roblox.com/communities/{creator_id}",
-        }
+        group["name"] = info.get("name") or group["name"]
         owner_info = info.get("owner") or {}
         if owner_info.get("userId"):
             owner_id = owner_info["userId"]
             owner = {
                 "name": owner_info.get("username") or owner_info.get("displayName") or "Owner",
-                "url": f"https://www.roblox.com/users/{owner_info['userId']}/profile",
+                "url": f"https://www.roblox.com/users/{owner_id}/profile",
             }
-        texts.append((info.get("description") or "", "Group"))
-        _add_socials(await _social_entries(session, "group", creator_id), discord_urls, "Group")
-    elif creator_id:
-        # A user made the game, so they are the owner
-        owner_id = creator_id
-        owner = {
-            "name": creator.get("name") or "Owner",
-            "url": f"https://www.roblox.com/users/{creator_id}/profile",
-        }
+        add_text(info.get("description"), "Group")
+        if quick and discord_urls:
+            return result()
 
     if owner_id:
-        texts.append((await _user_bio(session, owner_id), "Owner"))
+        add_text(await _user_bio(session, owner_id), "Owner")
 
-    for text, tag in texts:  # last resort: invites typed into descriptions / bios
-        for m in DISCORD_RE.finditer(text):
-            _add_unique(discord_urls, f"https://discord.gg/{m.group(1)}", tag)
-
-    return {"group": group, "owner": owner, "discord": discord_urls}
+    return result()
 
 
 # ------------------------------------------------------- shared fetching
