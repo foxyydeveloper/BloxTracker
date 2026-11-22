@@ -99,15 +99,33 @@ def ordinal(n: float) -> str:
     return f"{n}{suffix}"
 
 
+# Creator Hub colors the filled bar with a continuous red -> amber -> yellow-green -> green ramp.
+# Stops are (percentile, RGB) sampled from real Creator Hub screenshots; between stops it is linear.
+# Anything below the 22nd percentile is extrapolated (no reference yet).
+_RAMP = [
+    (0, (232, 86, 80)),
+    (10, (230, 134, 69)),
+    (22, (225, 181, 58)),
+    (26, (220, 198, 60)),
+    (36, (188, 197, 76)),
+    (47, (152, 196, 91)),
+    (64, (119, 196, 105)),
+    (67, (115, 196, 106)),
+    (83, (87, 195, 119)),
+    (91, (76, 194, 122)),
+    (97, (61, 195, 124)),
+    (100, (61, 195, 124)),
+]
+
+
 def percentile_color(p: float):
-    """Bar color for a percentile band."""
-    if p < 15:
-        return RED
-    if p < 45:
-        return YELLOW
-    if p < 75:
-        return LIGHT_GREEN
-    return GREEN
+    """Bar color for a percentile (continuous gradient, matches the Creator Hub)."""
+    p = max(0.0, min(100.0, p))
+    for (p0, c0), (p1, c1) in zip(_RAMP, _RAMP[1:]):
+        if p <= p1:
+            t = (p - p0) / (p1 - p0) if p1 > p0 else 0.0
+            return tuple(round(a + (b - a) * t) for a, b in zip(c0, c1))
+    return _RAMP[-1][1]
 
 
 # ----------------------------------------------------------------- fonts

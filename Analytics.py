@@ -50,7 +50,18 @@ PERIODS = [("daily", "Daily", 1), ("7d", "7 days", 7)]
 # the number and the change. Values are in the units shown on the card (minutes, % as 8.10, Robux).
 #   BENCHMARKS = {"daily": {"ForwardD1Retention": (8.10, 16.54), "AveragePlayTimeMinutesPerDAU": (11.7, 29.5)},
 #                 "7d":    {...}}
-BENCHMARKS = {"daily": {}, "7d": {}}
+# Optional 3rd number = Creator Hub's own percentile (e.g. 36), used instead of the estimate so the knob matches exactly.
+BENCHMARKS = {
+    "daily": {},  # copy these from Creator Hub with the dropdown set to "Daily"
+    "7d": {
+        "AveragePlayTimeMinutesPerDAU": (14.9, 40.1, 36),
+        "ForwardD1Retention":           (7.80, 14.03, 36),
+        "ForwardD7Retention":           (1.16, 3.29, 67),
+        "PayingUsersCVR":               (0.33, 1.56, 64),
+        "AverageRevenuePerPayingUser":  (120, 438, 90),
+        "RFYPlayThroughRate":           (1.48, 3.81, 47),
+    },
+}
 
 # ----------------------------------------------------------------- overview cards
 #   metric  = Open Cloud metric name      fmt   = how the number is written
@@ -214,9 +225,9 @@ def build_cards(series: dict, period_key: str, days: int) -> list:
                              info=spec.info, robux=spec.robux)
         bench = BENCHMARKS.get(period_key, {}).get(spec.metric)
         if bench and c is not None:
-            p50, p90 = bench
+            p50, p90 = bench[0], bench[1]
             card.p50, card.p90 = spec.fmt(p50), spec.fmt(p90)
-            card.percentile = estimate_percentile(c, p50, p90)
+            card.percentile = bench[2] if len(bench) > 2 else estimate_percentile(c, p50, p90)
         cards.append(card)
     return cards
 
