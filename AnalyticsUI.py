@@ -5,12 +5,12 @@ This file never talks to Roblox or Discord: data goes in, PNG bytes come out.
 
 Part 1 (this version): Overview Benchmarks
     render_benchmarks(cards, ...) -> bytes (PNG)
-    A pixel-matched replica of the Creator Hub "Benchmarks based on <genre> genre" panel.
+    A pixel-matched replica of the Creator Hub "Benchmarks based on ..." panel.
 
-Needs the font file  fonts/Figtree.ttf  next to this file (included, OFL licensed).
+Needs Figtree.ttf (in a fonts/ folder or right next to this file, OFL licensed).
 If it is missing the renderer falls back to Inter / DejaVu so it never crashes.
 
-Preview:  python AnalyticsUI.py   ->  writes benchmarks_preview.png
+Preview:  python AnalyticsUI.py   ->  writes benchmarks_preview_daily.png / benchmarks_preview_7d.png
 """
 from __future__ import annotations
 
@@ -24,7 +24,8 @@ from typing import Optional, Sequence
 from PIL import Image, ImageDraw, ImageFont
 
 _DIR = os.path.dirname(os.path.abspath(__file__))
-FONT_PATH = os.path.join(_DIR, "fonts", "Figtree.ttf")
+FONT_PATH = next((p for p in (os.path.join(_DIR, "fonts", "Figtree.ttf"), os.path.join(_DIR, "Figtree.ttf"))
+                  if os.path.exists(p)), os.path.join(_DIR, "fonts", "Figtree.ttf"))
 
 # ----------------------------------------------------------------- theme (Creator Hub dark)
 BG = (18, 18, 20)
@@ -41,6 +42,7 @@ RED = (232, 86, 80)
 PILL_UP_BG = (23, 46, 40)
 PILL_DOWN_BG = TOOLTIP
 ICON_GRAY = (190, 191, 194)
+PILL_BG = (40, 41, 45)          # "experiences with similar players" dropdown
 
 # ----------------------------------------------------------------- layout (1080 px wide reference)
 CANVAS_W = 1080
@@ -90,7 +92,9 @@ def fmt_percent(v: float, digits: int = 2) -> str:
 
 
 def fmt_robux(v: float) -> str:
-    return "0" if v == 0 else f"{v:,.1f}"   # Creator Hub writes a plain 0
+    """Up to one decimal, no trailing .0 (Creator Hub shows 440, 194, 569.6, 202.7)."""
+    s = f"{v:,.1f}"
+    return s[:-2] if s.endswith(".0") else s
 
 
 def ordinal(n: float) -> str:
@@ -200,6 +204,18 @@ class _Canvas:
         return _font(weight, size * self.k).getlength(s) / self.k + tracking * max(0, len(s) - 1)
 
 
+def _fit(c: "_Canvas", text: str, weight: int, size: float, max_w: float) -> str:
+    """Creator Hub clips long card titles at a word boundary: "Payer conversion rate (7 day…"."""
+    if c.width(text, weight, size) <= max_w:
+        return text
+    words = text.split(" ")
+    while len(words) > 1:
+        words.pop()
+        if c.width(" ".join(words) + "\u2026", weight, size) <= max_w:
+            break
+    return " ".join(words) + "\u2026"
+
+
 # ----------------------------------------------------------------- small pieces
 def _rounded_polygon(cx, cy, R, rc, sides=6, rot=-90, steps=8):
     """A regular polygon with rounded corners (pointy-top hexagon by default)."""
@@ -302,7 +318,7 @@ def _draw_card(c: _Canvas, card: BenchmarkCard, x, y):
     ix = x + PAD
     inner_w = CARD_W - 2 * PAD
 
-    c.text(ix, y + 39.5, card.title, 650, 15.9, TEXT)
+    c.text(ix, y + 39.5, _fit(c, card.title, 650, 15.9, inner_w - (30.0 if card.info else 0.0)), 650, 15.9, TEXT)
     if card.info:
         _info_icon(c, x + CARD_W - 33.5, y + 33.5)
 
@@ -333,8 +349,19 @@ def _draw_card(c: _Canvas, card: BenchmarkCard, x, y):
 
 
 # ----------------------------------------------------------------- header
-def _draw_header(c: _Canvas, title: str, subtitle_link: str, period: str):
-    c.text(MARGIN_X + 0.2, 36.0, title, 700, 22.7, WHITE)
+def _chevron(c: _Canvas, cx, cy):
+    c.line([(cx - 5.5, cy - 2.7), (cx, cy + 2.8), (cx + 5.5, cy - 2.7)], WHITE, 1.7)
+
+
+def _draw_header(c: _Canvas, basis: str, subtitle_link: str, period: str):
+    # "Benchmarks based on  [experiences with similar players v]"
+    c.text(MARGIN_X + 0.2, 29.0, "Benchmarks based on", 700, 22.7, WHITE)
+    px = MARGIN_X + c.width("Benchmarks based on", 700, 22.7) + 10.0
+    pw = 14.0 + c.width(basis, 400, 15.6) + 16.0 + 11.0 + 20.0
+    c.rrect(px, 5.0, px + pw, 40.0, 17.5, fill=PILL_BG)
+    c.text(px + 14.0, 27.6, basis, 400, 15.6, TEXT)
+    _chevron(c, px + pw - 22.0, 22.5)
+    # "For home recommendation signals, visit Acquisition."
     lead = "For home recommendation signals, visit"
     c.text(MARGIN_X - 0.2, 61.5, lead, 400, 15.6, TEXT)
     ax = MARGIN_X - 0.2 + c.width(lead + " ", 400, 15.6)
@@ -343,23 +370,21 @@ def _draw_header(c: _Canvas, title: str, subtitle_link: str, period: str):
     aw = c.width(subtitle_link, 700, 15.8, trk)
     c.rrect(ax, 65.8, ax + aw, 67.4, 0.4, fill=TEXT)
     c.text(ax + aw + 1.0, 61.5, ".", 400, 15.6, TEXT)
-    # period dropdown, right aligned
-    right = MARGIN_X + GRID_W
-    cx = right - 22.0
-    c.line([(cx - 5.5, 47.4), (cx, 52.9), (cx + 5.5, 47.4)], WHITE, 1.7)
-    c.text(cx - 17.6, 55.0, period, 700, 15.3, WHITE, "rs")
+    # period dropdown, right aligned ("Daily v" / "7 day average v")
+    cx = MARGIN_X + GRID_W - 22.0
+    _chevron(c, cx, 48.4)
+    c.text(cx - 17.6, 53.6, period, 700, 15.3, WHITE, "rs")
 
 
 # ----------------------------------------------------------------- public API
-def render_benchmarks(cards: Sequence[BenchmarkCard], *, genre: str = "simulation", period: str = "Daily",
-                      title: Optional[str] = None, subtitle_link: str = "Acquisition",
-                      scale: int = 2) -> bytes:
+def render_benchmarks(cards: Sequence[BenchmarkCard], *, basis: str = "experiences with similar players",
+                      period: str = "Daily", subtitle_link: str = "Acquisition", scale: int = 2) -> bytes:
     """PNG bytes of the benchmarks panel. scale=2 gives a crisp 2160 px wide image."""
     cards = list(cards)[:COLS * 3]
     rows = max(1, -(-len(cards) // COLS))
     height = CARDS_TOP + rows * CARD_H + (rows - 1) * ROW_GAP + BOTTOM_PAD
     c = _Canvas(CANVAS_W, height, scale * SS)
-    _draw_header(c, title or f"Benchmarks based on {genre} genre", subtitle_link, period)
+    _draw_header(c, basis, subtitle_link, period)
     for i, card in enumerate(cards):
         r, col = divmod(i, COLS)
         _draw_card(c, card, MARGIN_X + col * (CARD_W + COL_GAP), CARDS_TOP + r * (CARD_H + ROW_GAP))
@@ -369,19 +394,30 @@ def render_benchmarks(cards: Sequence[BenchmarkCard], *, genre: str = "simulatio
     return buf.getvalue()
 
 
-def demo_cards() -> list:
-    """The exact six cards from the Creator Hub reference."""
+def demo_cards(weekly: bool = False) -> list:
+    """The six cards from a real Creator Hub screenshot (Daily, or 7 day average with weekly=True)."""
+    if weekly:
+        sfx = " (7 day average)"
+        return [
+            BenchmarkCard("Average playtime" + sfx, "60.9 min", 9.0, 80, "34.1 min", "69.0 min"),
+            BenchmarkCard("Day 1 retention" + sfx, "17.07%", -8.6, 72, "11.81%", "19.99%"),
+            BenchmarkCard("Day 7 retention" + sfx, "4.90%", -20.5, 78, "2.41%", "6.77%"),
+            BenchmarkCard("Payer conversion rate" + sfx, "0.64%", -22.2, 26, "1.23%", "2.55%", info=True),
+            BenchmarkCard("Average revenue per paying user" + sfx, "569.6", -5.6, 90, "202.7", "563.5", robux=True),
+            BenchmarkCard("Play through rate (7 day moving average)", "0.47%", -44.7, 7, "0.83%", "1.47%", info=True),
+        ]
     return [
-        BenchmarkCard("Average playtime", "32.9 min", 77.4, 91, "11.7 min", "29.5 min"),
-        BenchmarkCard("Day 1 retention", "10.56%", 227.4, 64, "8.10%", "16.54%"),
-        BenchmarkCard("Day 7 retention", "0.00%", 0.0, 22, "0.62%", "2.49%", info=True),
-        BenchmarkCard("Payer conversion rate", "1.43%", -68.5, 83, "0.47%", "2.01%"),
-        BenchmarkCard("Average revenue per paying user", "665.1", 850.1, 97, "67.1", "306.4", robux=True),
-        BenchmarkCard("Play through rate", "0.99%", 82.9, 26, "1.94%", "4.69%", info=True),
+        BenchmarkCard("Average playtime", "49.7 min", -7.2, 78, "33.1 min", "72.6 min"),
+        BenchmarkCard("Day 1 retention", "17.85%", -4.4, 82, "12.51%", "19.83%"),
+        BenchmarkCard("Day 7 retention", "4.05%", -30.4, 70, "2.57%", "6.69%"),
+        BenchmarkCard("Payer conversion rate", "0.48%", -31.5, 22, "1.01%", "2.40%", info=True),
+        BenchmarkCard("Average revenue per paying user", "440", -24.9, 82, "194", "566", robux=True),
+        BenchmarkCard("Play through rate", "0.52%", -14.8, 11, "0.81%", "1.23%", info=True),
     ]
 
 
 if __name__ == "__main__":
-    with open("benchmarks_preview.png", "wb") as fh:
-        fh.write(render_benchmarks(demo_cards()))
-    print("wrote benchmarks_preview.png")
+    for name, weekly in (("benchmarks_preview_daily.png", False), ("benchmarks_preview_7d.png", True)):
+        with open(name, "wb") as fh:
+            fh.write(render_benchmarks(demo_cards(weekly), period="7 day average" if weekly else "Daily"))
+        print("wrote", name)

@@ -1,35 +1,38 @@
 """
 Analytics.py - /analytics: private Overview benchmarks for Roblox experiences you can view.
 
-Logic only. All drawing lives in AnalyticsUI.py (needs the fonts/ folder next to it).
+Logic only. All drawing lives in AnalyticsUI.py (needs Figtree.ttf next to it or in fonts/).
 
-Uses Roblox's Open Cloud Analytics Query API (beta):
-  POST https://apis.roblox.com/analytics-query-api/v1/universes/{id}/metrics
+Uses Roblox's Open Cloud APIs (same API key for both):
+  POST /analytics-query-api/v1/universes/{id}/metrics       your own numbers (daily series)
+  POST /analytics-benchmark/v1/universes/{id}/benchmarks    the 50th/90th values + percentile curve the
+                                                            Creator Hub compares you against
 
 Setup
-  1. Create an Open Cloud API key with  universe-analytics > universe.analytics:read
-     and add every experience you want under Access Permissions.
+  1. Open Cloud API key with  universe-analytics > universe.analytics:read  (add every experience you want).
   2. Put the key in the ANALYTICS_KEY environment variable (never in the code).
   3. Put your Discord user ID(s) in ALLOWED_USER_IDS below.
   4. main.py: `from Analytics import register`, then `register(bot)` right after the bot is created.
-  5. requirements.txt: Pillow (matplotlib is only needed once the line charts come back).
 
 /analytics link:<game link> [public:True]
-  -> 2 images: the Overview benchmarks for the latest day ("Daily") and for the latest 7 days ("7 days"),
-     each compared with the period right before it.
+  -> 2 images like the Creator Hub Overview: "Daily" (latest day) and "7 day average" (latest 7 days),
+     each compared with the period one week earlier.
+/analyticsdump link:<game link>
+  -> debug table: the 7 day numbers under every weighting, so you can check them against the Creator Hub.
 """
 import asyncio
-import math
 import os
 import re
-from collections import namedtuple
+from collections import Counter, namedtuple
 from datetime import datetime, timedelta, timezone
+from io import BytesIO
+from statistics import NormalDist
 
 import aiohttp
 import discord
 from discord import app_commands
 
-from AnalyticsUI import (BenchmarkCard, fmt_minutes, fmt_percent, fmt_robux, render_benchmarks)
+from AnalyticsUI import BenchmarkCard, fmt_minutes, fmt_percent, fmt_robux, render_benchmarks
 from utils import PLACE_RE, _get_json, _retry_after
 
 # ----------------------------------------------------------------- config
@@ -41,18 +44,37 @@ KEY_ENV = "ANALYTICS_KEY"
 INCLUDE_TODAY = False         # False = stop at the last full UTC day (today's numbers are still partial)
 MAX_PARALLEL = 4              # queries running at once (keeps Roblox from rate limiting)
 LOOKBACK_DAYS = 30            # history pulled per metric (retention lags up to ~8 days, plus 2 x 7 day windows)
-BASE = "https://apis.roblox.com/analytics-query-api"
+BASE = "https://apis.roblox.com"
+QUERY_URL = BASE + "/analytics-query-api/v1/universes/{uid}/metrics"
+BENCH_URL = BASE + "/analytics-benchmark/v1/universes/{uid}/benchmarks"
 
-# The two images: (key, header label, days in the window)
-PERIODS = [("daily", "Daily", 1), ("7d", "7 days", 7)]
+# The two images: (key, label in the dropdown, days in the window, benchmark variant).
+# "l7_average" asks Roblox for the 7 day rolling average benchmarks, which is what the Creator Hub's
+# "7 day average" dropdown compares you against.
+PERIODS = [("daily", "Daily", 1, None), ("7d", "7 day average", 7, "l7_average")]
 
-# Genre benchmark values are NOT in the Analytics Query API. Copy the 50th / 90th numbers from the Creator Hub
-# "Benchmarks based on <genre> genre" card (units as shown there: minutes, % as 8.10, Robux). They are per genre
-# and per period ("daily" = dropdown on Daily, "7d" = 7 day average). A genre or metric that's missing just
-# shows the number without a bar. Roblox refreshes these over time, so re-copy them now and then.
-# The bar position is estimated from these two numbers (log-normal fit, within a few points of Creator Hub).
-# Optional 3rd number = the percentile Creator Hub shows when the value is exactly 0 (default 0).
-BENCHMARKS = {
+# Percentiles requested from the benchmark API (max 10 per call). They draw the knob position; the 50th and
+# 90th are the two tooltips.
+BENCH_PERCENTILES = [5, 10, 20, 30, 40, 50, 60, 70, 80, 90]
+
+# How a 7 day number is averaged from the daily values (this is what made some cards differ from the Hub):
+#   "dau"    weight each day by its daily active users   (per-player metrics)
+#   "new"    weight each day by its NEW users             (retention: the cohort that day, and play through rate)
+#   "payers" weight each day by its paying users          (revenue per payer)
+#   "plain"  simple mean of the daily values
+# Not sure a card matches? Run /analyticsdump: it prints every option next to each other. Change it here.
+WEIGHT_MODE = {
+    "AveragePlayTimeMinutesPerDAU": "dau",
+    "ForwardD1Retention":           "new",
+    "ForwardD7Retention":           "new",
+    "PayingUsersCVR":               "dau",
+    "AverageRevenuePerPayingUser":  "payers",
+    "RFYPlayThroughRate":           "new",
+}
+
+# Fallback only: used when the benchmark API gives nothing for a metric. Genre values copied by hand from the
+# Creator Hub ("daily" / "7d" dropdown), as (50th, 90th[, percentile shown at exactly 0]).
+STATIC_BENCHMARKS = {
     "simulation": {
         "daily": {
             "AveragePlayTimeMinutesPerDAU": (11.7, 29.5),
@@ -72,7 +94,7 @@ BENCHMARKS = {
         },
     },
     "action": {
-        "daily": {},  # not copied yet
+        "daily": {},
         "7d": {
             "AveragePlayTimeMinutesPerDAU": (14.9, 40.1),
             "ForwardD1Retention":           (7.80, 14.03),
@@ -85,26 +107,23 @@ BENCHMARKS = {
 }
 
 # ----------------------------------------------------------------- overview cards
-#   metric  = Open Cloud metric name      fmt   = how the number is written
-#   pct     = a rate (0-1 values are scaled x100)
-#   robux   = Robux icon before the number   info = (i) icon on the card
-Spec = namedtuple("Spec", "title metric fmt pct robux info")
+#   metric = Open Cloud metric name   fmt = how the number is written   pct = a rate (0-1 values are scaled x100)
+#   robux  = Robux icon before the number   suffix = what the Creator Hub appends to the title in 7 day mode
+Spec = namedtuple("Spec", "title metric fmt pct robux suffix")
 OVERVIEW = [
-    Spec("Average playtime", "AveragePlayTimeMinutesPerDAU", fmt_minutes, False, False, False),
-    Spec("Day 1 retention", "ForwardD1Retention", fmt_percent, True, False, False),
-    Spec("Day 7 retention", "ForwardD7Retention", fmt_percent, True, False, True),
-    Spec("Payer conversion rate", "PayingUsersCVR", fmt_percent, True, False, False),
-    Spec("Average revenue per paying user", "AverageRevenuePerPayingUser", fmt_robux, False, True, False),
-    Spec("Play through rate", "RFYPlayThroughRate", fmt_percent, True, False, True),
+    Spec("Average playtime", "AveragePlayTimeMinutesPerDAU", fmt_minutes, False, False, "7 day average"),
+    Spec("Day 1 retention", "ForwardD1Retention", fmt_percent, True, False, "7 day average"),
+    Spec("Day 7 retention", "ForwardD7Retention", fmt_percent, True, False, "7 day average"),
+    Spec("Payer conversion rate", "PayingUsersCVR", fmt_percent, True, False, "7 day average"),
+    Spec("Average revenue per paying user", "AverageRevenuePerPayingUser", fmt_robux, False, True, "7 day average"),
+    Spec("Play through rate", "RFYPlayThroughRate", fmt_percent, True, False, "7 day moving average"),
 ]
+DAU, PAYERS, NEW_USERS = "DailyActiveUsers", "PayingUsers", "NewUsers"   # extra series used as weights
 
-
-DAU_SPEC = Spec("Daily active users", "DailyActiveUsers", str, False, False, False)  # used as the weight per day
-
-
-def _dau_weights(pts):
-    """[(datetime, dau)] -> {date: dau}, or None when we couldn't get it (then plain averages are used)."""
-    return {t.date(): v for t, v in pts} if pts else None
+# Retention is only known a day or more after the fact, so those metrics end on their own last day.
+LAGGING = {"ForwardD1Retention", "ForwardD7Retention"}
+# Days with no payers can be missing from the API instead of 0, Creator Hub shows them as 0.
+ZERO_IF_EMPTY = {"PayingUsersCVR", "AverageRevenuePerPayingUser", "ForwardD7Retention"}
 
 
 # ----------------------------------------------------------------- API client
@@ -139,6 +158,11 @@ def _err_code(data: dict):
     return err.get("code") if isinstance(err, dict) else data.get("code")
 
 
+def _err_msg(data: dict, status: int) -> str:
+    err = data.get("error") if isinstance(data.get("error"), dict) else data
+    return str(err.get("message") or f"HTTP {status}")
+
+
 async def _once(session, method, url, headers, body=None):
     async with session.request(method, url, headers=headers, json=body) as r:
         try:
@@ -148,38 +172,40 @@ async def _once(session, method, url, headers, body=None):
         return r.status, (data if isinstance(data, dict) else {}), _retry_after(r)
 
 
+async def _post(session, url, key, body, tries=4):
+    """POST with retries on 429 / 5xx. Returns (status, json)."""
+    status, data = 0, {}
+    for attempt in range(tries):
+        status, data, wait = await _once(session, "POST", url, {"x-api-key": key}, body)
+        if status == 429 and _err_code(data) != 3000 and attempt < tries - 1:
+            await asyncio.sleep(min(wait, 10))
+            continue
+        if status in (500, 503, 504) and attempt < tries - 1:
+            await asyncio.sleep(2 * (attempt + 1))
+            continue
+        break
+    return status, data
+
+
 async def _call(session, sem, key, uid, body) -> list:
-    """POST one metrics query (handles retries, 429s and the 202 'poll me' flow). Returns response.values."""
-    headers = {"x-api-key": key}
-    url = f"{BASE}/v1/universes/{uid}/metrics"
+    """One metrics query (handles retries, 429s and the 202 'poll me' flow). Returns response.values."""
     async with sem:
-        status, data = 0, {}
-        for attempt in range(4):
-            status, data, wait = await _once(session, "POST", url, headers, body)
-            if status == 429 and _err_code(data) != 3000 and attempt < 3:
-                await asyncio.sleep(min(wait, 10))
-                continue
-            if status in (500, 503, 504) and attempt < 3:
-                await asyncio.sleep(2 * (attempt + 1))
-                continue
-            break
+        status, data = await _post(session, QUERY_URL.format(uid=uid), key, body)
         if status in (401, 403):
             raise NoAccess("The key can't read this experience.")
         if status == 404:
             raise AnalyticsError("Roblox says that experience doesn't exist.")
         if status >= 400:
-            err = data.get("error") if isinstance(data.get("error"), dict) else data
-            code = err.get("code")
-            msg = err.get("message") or f"HTTP {status}"
-            if code == 3000 or status == 429:
-                msg = "Too much data for one query."
+            code = _err_code(data)
+            msg = "Too much data for one query." if (code == 3000 or status == 429) else _err_msg(data, status)
             raise MetricError(code, msg)
 
         for _ in range(25):  # long-running query: poll until it's done
             if data.get("done") or "response" in data or data.get("error"):
                 break
             await asyncio.sleep(1.5)
-            status, data, _w = await _once(session, "GET", f"{BASE}/{data.get('path', '')}", headers)
+            status, data, _w = await _once(session, "GET", f"{BASE}/analytics-query-api/{data.get('path', '')}",
+                                           {"x-api-key": key})
             if status in (401, 403):
                 raise NoAccess("The key can't read this experience.")
             if status >= 400:
@@ -192,12 +218,10 @@ async def _call(session, sem, key, uid, body) -> list:
         return (data.get("response") or {}).get("values") or []
 
 
-def _parse(values: list) -> list:
-    """-> [(datetime, value), ...] of the first series; text-valued points are ignored."""
-    if not values:
-        return []
+def _points(data_points) -> list:
+    """-> [(datetime, value), ...]; text-valued points are ignored."""
     pts = []
-    for p in values[0].get("dataPoints") or []:
+    for p in data_points or []:
         if p.get("stringValues") or p.get("value") is None or not p.get("time"):
             continue
         try:
@@ -208,27 +232,55 @@ def _parse(values: list) -> list:
     return pts
 
 
-async def fetch_series(session, sem, key, uid, spec: Spec, end: datetime) -> list:
-    """Daily points for one overview metric: [(datetime, value), ...] (rates shown as percentages)."""
-    body = {"metric": spec.metric, "granularity": "OneDay",
-            "startTime": _iso(end - timedelta(days=LOOKBACK_DAYS)), "endTime": _iso(end)}
-    pts = _parse(await _call(session, sem, key, uid, body))
-    if spec.pct and pts and 0 < max(abs(v) for _, v in pts) <= 1.0:  # Roblox may send rates as 0-1
-        pts = [(t, v * 100) for t, v in pts]
+def _query_body(metric: str, end: datetime, **extra) -> dict:
+    return {"metric": metric, "granularity": "OneDay", "startTime": _iso(end - timedelta(days=LOOKBACK_DAYS)),
+            "endTime": _iso(end), **extra}
+
+
+def _scale_rates(pts: list) -> list:
+    """Roblox may send rates as 0-1; the Creator Hub shows percentages."""
+    if pts and 0 < max(abs(v) for _, v in pts) <= 1.0:
+        return [(t, v * 100) for t, v in pts]
     return pts
 
 
+async def fetch_series(session, sem, key, uid, metric: str, pct: bool, end: datetime) -> list:
+    """Daily points for one metric: [(datetime, value), ...] (rates shown as percentages)."""
+    values = await _call(session, sem, key, uid, _query_body(metric, end))
+    pts = _points(values[0].get("dataPoints")) if values else []
+    return _scale_rates(pts) if pct else pts
+
+
+TRUE_WORDS = {"true", "1", "yes", "y", "new", "newuser", "new user", "new users"}
+
+
+async def fetch_new_users(session, sem, key, uid, end: datetime) -> list:
+    """New users per day = daily active users where IsNewUser is true. Retention is a share of that day's cohort."""
+    values = await _call(session, sem, key, uid, _query_body(DAU, end, breakdown=["IsNewUser"]))
+    for series in values:
+        for b in series.get("breakdowns") or []:
+            if str(b.get("dimension", "")).lower() == "isnewuser" and str(b.get("value", "")).strip().lower() in TRUE_WORDS:
+                return _points(series.get("dataPoints"))
+    return []
+
+
 # ----------------------------------------------------------------- numbers
-# Retention is only known a day or more after the fact, so those metrics end on their own last day.
-LAGGING = {"ForwardD1Retention", "ForwardD7Retention"}
-# Days with no payers can be missing from the API instead of 0, Creator Hub shows them as 0.
-ZERO_IF_EMPTY = {"PayingUsersCVR", "AverageRevenuePerPayingUser", "ForwardD7Retention"}
+def _dated(pts) -> dict:
+    return {t.date(): v for t, v in pts or []}
+
+
+def make_weights(series: dict, extra: dict) -> dict:
+    """mode -> {date: weight}. A missing mode falls back to 'dau', then to a plain mean (None)."""
+    dau = _dated(extra.get(DAU)) or None
+    payers = _dated(extra.get(PAYERS)) or None
+    if payers is None and dau:  # no PayingUsers series: daily active users x payer rate
+        cvr = _dated(series.get("PayingUsersCVR"))
+        payers = {d: n * cvr.get(d, 0.0) for d, n in dau.items()}
+    return {"dau": dau, "new": _dated(extra.get(NEW_USERS)) or dau, "payers": payers or dau, "plain": None}
 
 
 def _window(pts, end_day, days, zero_if_empty=False, weights=None):
-    """Average over the `days` calendar days ending at end_day (UTC).
-    With `weights` (date -> daily active users) each day counts by its player count, like Creator Hub's
-    "7 day average", so a launch day with 5 testers doesn't weigh as much as a day with 2,500 players."""
+    """Average over the `days` calendar days ending at end_day (UTC), each day counted by its weight."""
     lo = end_day - timedelta(days=days - 1)
     num = den = 0.0
     for t, v in pts:
@@ -250,6 +302,11 @@ def _end_days(series: dict) -> dict:
             for m, pts in series.items() if pts}
 
 
+def _card_end(spec: Spec, ends: dict):
+    shared = max(ends.values()) if ends else None
+    return ends.get(spec.metric) or (shared if spec.metric in ZERO_IF_EMPTY else None)
+
+
 def _change(cur, prev):
     """% change. Creator Hub shows 0.0% when there's nothing to compare with, so that's what we return."""
     if cur is None:
@@ -259,41 +316,162 @@ def _change(cur, prev):
     return (cur - prev) / abs(prev) * 100
 
 
-def estimate_percentile(v, p50, p90, zero_pct=0.0):
-    """Position among the genre from its 50th/90th values (log-normal fit; matches Creator Hub within a few points)."""
-    if v is None or p50 is None or p90 is None or p50 <= 0 or p90 <= p50:
+# ----------------------------------------------------------------- benchmarks
+class Bench:
+    """The genre / similar-player curve for one metric: [(percentile, value)] plus where it came from."""
+
+    def __init__(self, points, kind=None, genre=None, zero_pct=0.0):
+        self.points = sorted(points)
+        self.kind, self.genre, self.zero_pct = kind, genre, zero_pct
+
+    def at(self, pct):
+        return next((v for p, v in self.points if p == pct), None)
+
+
+_ND = NormalDist()
+
+
+def percentile_of(v, bench: Bench):
+    """Where `v` sits on the benchmark curve (0-100). Interpolates between the known percentiles in normal-score
+    space (so 50th/90th alone still gives a sensible log-normal estimate) and extrapolates past the ends."""
+    from math import log
+    if v is None:
         return None
     if v <= 0:
-        return float(zero_pct)
-    sigma = math.log(p90 / p50) / 1.2816  # z of the 90th percentile
-    z = math.log(v / p50) / sigma
-    return 100 * 0.5 * (1 + math.erf(z / math.sqrt(2)))
+        return float(bench.zero_pct)
+    pts, top = [], 0.0
+    for p, x in bench.points:           # positive values only, never decreasing
+        if x > 0 and 0 < p < 100:
+            top = max(top, x)
+            pts.append((_ND.inv_cdf(p / 100), log(top)))
+    if len(pts) < 2:
+        return None
+    lv = log(v)
+    if lv <= pts[0][1] or lv >= pts[-1][1]:                  # tails: continue the slope of the last two points
+        (z0, y0), (z1, y1) = (pts[0], pts[1]) if lv <= pts[0][1] else (pts[-1], pts[-2])
+        if y1 == y0:
+            z = z0
+        else:
+            z = z0 + (lv - y0) * (z1 - z0) / (y1 - y0)
+    else:
+        z = pts[-1][0]
+        for (za, ya), (zb, yb) in zip(pts, pts[1:]):
+            if ya <= lv <= yb:
+                z = za if yb == ya else za + (lv - ya) / (yb - ya) * (zb - za)
+                break
+    return max(0.0, min(100.0, 100 * _ND.cdf(max(-8.0, min(8.0, z)))))
 
 
-def build_cards(series: dict, bench: dict, days: int, weights=None) -> list:
+def _static_bench(genre, pkey, metric):
+    row = ((STATIC_BENCHMARKS.get(genre) or {}).get(pkey) or {}).get(metric)
+    if not row:
+        return None
+    return Bench([(50, row[0]), (90, row[1])], "static", genre, row[2] if len(row) > 2 else 0.0)
+
+
+def _parse_benchmark(data: dict, spec: Spec, day) -> "Bench | None":
+    """Benchmark response -> Bench for `day` (or the closest day Roblox has)."""
+    by_day, info = {}, {}
+    for series in (data.get("result") or {}).get("values") or []:
+        dims = series.get("breakdownValue") or series.get("breakdownValues") or series.get("breakdowns") or []
+        pct = next((b.get("value") for b in dims if str(b.get("dimension", "")).lower() == "percentile"), None)
+        try:
+            pct = float(pct)
+        except (TypeError, ValueError):
+            continue
+        for p in series.get("dataPoints") or []:
+            if p.get("value") is None or not p.get("time"):
+                continue
+            d = _ts(p["time"]).date()
+            by_day.setdefault(d, {})[pct] = float(p["value"])
+            md = p.get("metadata") or {}
+            info[d] = (str(md.get("benchmarkType") or md.get("benchmark_type") or "").upper(), md.get("genre"))
+    if not by_day:
+        return None
+    earlier = [d for d in by_day if d <= day]
+    d = max(earlier) if earlier else min(by_day)    # newest day up to the card's day, else the closest later one
+    vals = by_day[d]
+    if spec.pct and vals and max(abs(x) for x in vals.values()) <= 1.0:     # same 0-1 rule as the series
+        vals = {p: x * 100 for p, x in vals.items()}
+    btype, genre = info.get(d, ("", None))
+    kind = "similarity" if "SIMILAR" in btype else "genre" if "GENRE" in btype else "top" if "TOP" in btype else None
+    return Bench(list(vals.items()), kind, genre)
+
+
+async def fetch_benchmark(session, sem, key, uid, spec: Spec, day, variant):
+    body = {"metric": spec.metric, "startTime": _iso(datetime(day.year, day.month, day.day, tzinfo=timezone.utc)
+                                                     - timedelta(days=6)),
+            "endTime": _iso(datetime(day.year, day.month, day.day, 23, 59, 59, tzinfo=timezone.utc)),
+            "percentiles": BENCH_PERCENTILES}
+    if variant:
+        body["benchmarkVariantId"] = variant
+    async with sem:
+        status, data = await _post(session, BENCH_URL.format(uid=uid), key, body)
+    if status in (401, 403):
+        raise NoAccess("The key can't read benchmarks for this experience.")
+    if status >= 400:
+        raise AnalyticsError(f"{spec.title}: {_err_msg(data, status)[:90]}")
+    return _parse_benchmark(data, spec, day)
+
+
+async def load_benchmarks(session, sem, key, uid, series, genre):
+    """-> ({period key: {metric: Bench}}, [problems]). Falls back to the hand-copied genre table per metric."""
+    ends = _end_days(series)
+    jobs = [(pkey, variant, spec, _card_end(spec, ends))
+            for pkey, _l, _d, variant in PERIODS for spec in OVERVIEW if spec.metric in series]
+    outs = await asyncio.gather(*[fetch_benchmark(session, sem, key, uid, spec, day, variant)
+                                  for _p, variant, spec, day in jobs if day], return_exceptions=True)
+    out, problems = {p[0]: {} for p in PERIODS}, []
+    todo = iter(outs)
+    for pkey, variant, spec, day in jobs:
+        res = next(todo) if day else None
+        if isinstance(res, NoAccess):
+            problems.append(str(res))
+            res = None
+        elif isinstance(res, Exception):
+            problems.append(str(res))
+            res = None
+        res = res or _static_bench(genre, pkey, spec.metric)
+        if res:
+            out[pkey][spec.metric] = res
+    return out, sorted(set(problems))
+
+
+def _basis(benches: dict, genre) -> str:
+    """The text in the 'Benchmarks based on [...]' dropdown."""
+    kinds = Counter((b.kind, b.genre) for per in benches.values() for b in per.values())
+    (kind, bgenre), _n = kinds.most_common(1)[0] if kinds else (None, None)
+    if kind in (None, "similarity"):
+        return "experiences with similar players"
+    if kind == "top":
+        return "top experiences"
+    g = bgenre or genre
+    return "all experiences" if (g or "").lower() == "general" else f"{g} genre" if g else "genre"
+
+
+# ----------------------------------------------------------------- cards
+def build_cards(series: dict, benches: dict, days: int, weights: dict, weekly: bool = False) -> list:
     """One BenchmarkCard per overview metric: the latest `days` calendar days vs the same span a week earlier."""
     ends = _end_days(series)
-    shared = max(ends.values()) if ends else None
-    # ARPPU is an average per paying user, so each day counts by its number of payers (DAU x payer rate).
-    cvr = {t.date(): v for t, v in series.get("PayingUsersCVR", [])}
-    payer_w = {d: n * cvr.get(d, 0.0) for d, n in weights.items()} if weights is not None else None
     cards = []
     for spec in OVERVIEW:
         pts = series.get(spec.metric) or []
         zero = spec.metric in ZERO_IF_EMPTY
-        end = ends.get(spec.metric) or (shared if zero else None)
-        w = payer_w if spec.metric == "AverageRevenuePerPayingUser" else weights
+        end = _card_end(spec, ends)
+        w = weights.get(WEIGHT_MODE.get(spec.metric, "dau"))
         c = _window(pts, end, days, zero, w) if end else None
         # Creator Hub compares with the same span one week earlier (0.0% when that week has no data).
         p = _window(pts, end - timedelta(days=7), days, zero, w) if end else None
-        card = BenchmarkCard(spec.title, spec.fmt(c) if c is not None else "-", _change(c, p),
-                             info=False, robux=spec.robux)
-        b = bench.get(spec.metric)
+        title = f"{spec.title} ({spec.suffix})" if weekly else spec.title
+        card = BenchmarkCard(title, spec.fmt(c) if c is not None else "-", _change(c, p), robux=spec.robux)
+        b = benches.get(spec.metric)
         if b and c is not None:
-            card.p50, card.p90 = spec.fmt(b[0]), spec.fmt(b[1])
-            card.percentile = estimate_percentile(c, b[0], b[1], b[2] if len(b) > 2 else 0.0)
-            # The (i) icon shows up when the value is below the genre's 50th (never on revenue per payer).
-            card.info = c < b[0] and spec.metric != "AverageRevenuePerPayingUser"
+            card.percentile = percentile_of(c, b)
+            p50, p90 = b.at(50), b.at(90)
+            if p50 is not None and p90 is not None:
+                card.p50, card.p90 = spec.fmt(p50), spec.fmt(p90)
+                # The (i) icon shows up when the value is below the genre's 50th (never on revenue per payer).
+                card.info = c < p50 and spec.metric != "AverageRevenuePerPayingUser"
         cards.append(card)
     return cards
 
@@ -350,14 +528,42 @@ def _end_time() -> datetime:
 
 
 async def _probe(session, sem, key, uid, end):
-    """One tiny query first, so a key with no access fails fast instead of 6 times."""
+    """One tiny query first, so a key with no access fails fast instead of 9 times."""
     try:
-        await _call(session, sem, key, uid, {"metric": "DailyActiveUsers", "granularity": "OneDay",
+        await _call(session, sem, key, uid, {"metric": DAU, "granularity": "OneDay",
                                              "startTime": _iso(end - timedelta(days=2)), "endTime": _iso(end)})
     except NoAccess:
         raise
     except AnalyticsError:
         pass  # a data/metric problem, not an access one: the real queries will report it
+
+
+async def collect(session, sem, key, uid, end):
+    """All series for the overview + the weight series. -> (series, extra, skipped notes)."""
+    jobs = {s.metric: fetch_series(session, sem, key, uid, s.metric, s.pct, end) for s in OVERVIEW}
+    jobs[DAU] = fetch_series(session, sem, key, uid, DAU, False, end)
+    jobs[PAYERS] = fetch_series(session, sem, key, uid, PAYERS, False, end)
+    jobs[NEW_USERS] = fetch_new_users(session, sem, key, uid, end)
+    outs = dict(zip(jobs, await asyncio.gather(*jobs.values(), return_exceptions=True)))
+    for out in outs.values():
+        if isinstance(out, NoAccess):
+            raise out
+    series, extra, skipped = {}, {}, []
+    for spec in OVERVIEW:
+        out = outs[spec.metric]
+        if isinstance(out, Exception):
+            skipped.append(f"{spec.title}: {str(out)[:80]}")
+        elif not out:
+            skipped.append(f"{spec.title}: no data")
+        else:
+            series[spec.metric] = out
+    for name in (DAU, PAYERS, NEW_USERS):   # weights are optional: a miss just falls back to the next best
+        extra[name] = outs[name] if isinstance(outs[name], list) else None
+    return series, extra, skipped
+
+
+def _buf(data: bytes):
+    return BytesIO(data)
 
 
 # ----------------------------------------------------------------- commands
@@ -379,14 +585,16 @@ async def analytics(interaction: discord.Interaction, link: str, public: bool = 
     end = _end_time()
     sem = asyncio.Semaphore(MAX_PARALLEL)
     try:
-        async with aiohttp.ClientSession(timeout=aiohttp.ClientTimeout(total=60)) as session:
+        async with aiohttp.ClientSession(timeout=aiohttp.ClientTimeout(total=90)) as session:
             uid = await resolve_universe(session, link)
             (name, icon, genre), _ = await asyncio.gather(
-                game_info(session, uid),
-                _probe(session, sem, key, uid, end),
-            )
-            outcomes = await asyncio.gather(*[fetch_series(session, sem, key, uid, spec, end)
-                                              for spec in OVERVIEW + [DAU_SPEC]], return_exceptions=True)
+                game_info(session, uid), _probe(session, sem, key, uid, end))
+            series, extra, skipped = await collect(session, sem, key, uid, end)
+            if not series:
+                await interaction.followup.send("No data came back for that experience.\n" + "\n".join(skipped[:10]),
+                                                ephemeral=True)
+                return
+            benches, bench_problems = await load_benchmarks(session, sem, key, uid, series, genre)
     except NoAccess:
         await interaction.followup.send(
             "The API key can't read analytics for that experience.\n"
@@ -401,29 +609,13 @@ async def analytics(interaction: discord.Interaction, link: str, public: bool = 
         await interaction.followup.send("Couldn't reach Roblox right now, try again later.", ephemeral=True)
         return
 
-    weights = _dau_weights(outcomes[-1] if isinstance(outcomes[-1], list) else None)
-    series, skipped = {}, []
-    for spec, out in zip(OVERVIEW, outcomes):
-        if isinstance(out, NoAccess):
-            await interaction.followup.send("The API key lost access to that experience.", ephemeral=True)
-            return
-        if isinstance(out, Exception):
-            skipped.append(f"{spec.title}: {str(out)[:80]}")
-        elif not out:
-            skipped.append(f"{spec.title}: no data")
-        else:
-            series[spec.metric] = out
-    if not series:
-        await interaction.followup.send("No data came back for that experience.\n" + "\n".join(skipped[:10]),
-                                        ephemeral=True)
-        return
-
-    title = f"Benchmarks based on {genre} genre" if genre else "Benchmarks"
+    weights = make_weights(series, extra)
+    basis = _basis(benches, genre)
     embeds, files = [], []
-    for i, (pkey, label, days) in enumerate(PERIODS):
-        cards = build_cards(series, (BENCHMARKS.get(genre) or {}).get(pkey, {}), days, weights)
+    for i, (pkey, label, days, _variant) in enumerate(PERIODS):
+        cards = build_cards(series, benches.get(pkey, {}), days, weights, weekly=days > 1)
         try:
-            png = await asyncio.to_thread(render_benchmarks, cards, title=title, period=label)
+            png = await asyncio.to_thread(render_benchmarks, cards, basis=basis, period=label)
         except Exception as e:
             print(f"[analytics] render failed: {e!r}")
             await interaction.followup.send(f"Couldn't draw the {label} image: {str(e)[:200]}", ephemeral=True)
@@ -440,9 +632,11 @@ async def analytics(interaction: discord.Interaction, link: str, public: bool = 
         embeds.append(embed)
 
     notes = []
-    if not BENCHMARKS.get(genre):
-        notes.append(f"No benchmark values saved for the {genre or 'unknown'} genre yet, so no percentile bars "
-                     "(add them to BENCHMARKS in Analytics.py).")
+    if not any(benches.values()):
+        notes.append("No benchmarks available, so no percentile bars."
+                     + (f" ({bench_problems[0]})" if bench_problems else ""))
+    elif bench_problems:
+        notes.append("Some benchmarks are missing: " + "; ".join(bench_problems[:3]))
     if skipped:
         notes.append("Skipped: " + "; ".join(skipped))
     if notes:
@@ -453,11 +647,6 @@ async def analytics(interaction: discord.Interaction, link: str, public: bool = 
     except discord.HTTPException as e:
         print(f"[analytics] send failed: {e.status} {e.text}")
         await interaction.followup.send(f"Couldn't post the images (Discord error {e.status}).", ephemeral=True)
-
-
-def _buf(data: bytes):
-    from io import BytesIO
-    return BytesIO(data)
 
 
 @app_commands.command(name="analyticstest", description="Debug: show the raw Roblox analytics response")
@@ -479,8 +668,7 @@ async def analyticstest(interaction: discord.Interaction, link: str,
     try:
         async with aiohttp.ClientSession(timeout=aiohttp.ClientTimeout(total=60)) as session:
             uid = await resolve_universe(session, link)
-            status, data, _w = await _once(session, "POST", f"{BASE}/v1/universes/{uid}/metrics",
-                                           {"x-api-key": key}, body)
+            status, data, _w = await _once(session, "POST", QUERY_URL.format(uid=uid), {"x-api-key": key}, body)
     except AnalyticsError as e:
         await interaction.followup.send(str(e), ephemeral=True)
         return
@@ -494,7 +682,7 @@ async def analyticstest(interaction: discord.Interaction, link: str,
     await interaction.followup.send(f"universe `{uid}` · HTTP {status}\n```json\n{text}\n```", ephemeral=True)
 
 
-@app_commands.command(name="analyticsdump", description="Debug: per-day values the overview is built from")
+@app_commands.command(name="analyticsdump", description="Debug: the 7 day numbers under every weighting + benchmarks")
 @app_commands.describe(link="Roblox game link, Creator Dashboard link or universe ID")
 async def analyticsdump(interaction: discord.Interaction, link: str):
     if not _allowed(interaction):
@@ -507,33 +695,38 @@ async def analyticsdump(interaction: discord.Interaction, link: str):
     await interaction.response.defer(ephemeral=True)
     end, sem = _end_time(), asyncio.Semaphore(MAX_PARALLEL)
     try:
-        async with aiohttp.ClientSession(timeout=aiohttp.ClientTimeout(total=60)) as session:
+        async with aiohttp.ClientSession(timeout=aiohttp.ClientTimeout(total=90)) as session:
             uid = await resolve_universe(session, link)
-            outs = await asyncio.gather(*[fetch_series(session, sem, key, uid, sp, end)
-                                          for sp in OVERVIEW + [DAU_SPEC]], return_exceptions=True)
+            (_n, _i, genre), series_extra = await asyncio.gather(game_info(session, uid),
+                                                                 collect(session, sem, key, uid, end))
+            series, extra, _skipped = series_extra
+            benches, problems = await load_benchmarks(session, sem, key, uid, series, genre)
     except AnalyticsError as e:
         await interaction.followup.send(str(e), ephemeral=True)
         return
-    allspecs = OVERVIEW + [DAU_SPEC]
-    series = {sp.metric: o for sp, o in zip(allspecs, outs) if isinstance(o, list) and o}
-    weights = _dau_weights(series.get("DailyActiveUsers"))
-    days = sorted({t.date() for pts in series.values() for t, _ in pts})[-10:]
-    names = ["Play", "D1", "D7", "Pay", "ARPPU", "PTR", "DAU"]
-    lines = ["date  " + "".join(f"{n:>7}" for n in names)]
-    for d in days:
-        row = []
-        for sp in allspecs:
-            v = next((v for t, v in series.get(sp.metric, []) if t.date() == d), None)
-            row.append(f"{v:7.2f}" if v is not None else "      -")
-        lines.append(f"{d:%m-%d} " + "".join(row))
-    ends = _end_days({m: p for m, p in series.items() if m != "DailyActiveUsers"})
+    weights = make_weights(series, extra)
+    ends = _end_days(series)
+    names = ["Play", "D1", "D7", "Pay", "ARPPU", "PTR"]
 
-    def agg(w):
-        cards = build_cards(series, {}, 7, w)
-        return "".join(f"{c.value.split()[0].rstrip('%'):>7}" for c in cards)
-    lines.append("7d    " + agg(None) + "   <- plain mean")
-    lines.append("7d    " + agg(weights) + "   <- weighted (used)")
-    lines.append("ends: " + " ".join(f"{ends[sp.metric]:%m-%d}" for sp in OVERVIEW if sp.metric in ends))
+    def row(label, mode, days=7):
+        cells = []
+        for spec in OVERVIEW:
+            e = _card_end(spec, ends)
+            v = _window(series.get(spec.metric) or [], e, days, spec.metric in ZERO_IF_EMPTY,
+                        weights.get(mode) if mode else None) if e else None
+            cells.append(f"{v:7.2f}" if v is not None else "      -")
+        return f"{label:<7}" + "".join(cells)
+
+    lines = [" " * 7 + "".join(f"{n:>7}" for n in names)]
+    lines += [row("1 day", "plain", 1), row("plain", "plain"), row("dau", "dau"), row("new", "new"),
+              row("payers", "payers"), f"{'USED':<7}" + "".join(f"{WEIGHT_MODE[s.metric]:>7}" for s in OVERVIEW)]
+    b7 = benches.get("7d", {})
+    lines.append("p50/90 " + " ".join(f"{b.at(50):.4g}/{b.at(90):.4g}" if b and b.at(50) is not None else "-"
+                                       for b in (b7.get(s.metric) for s in OVERVIEW)))
+    lines.append("kind   " + ",".join(sorted({str(b.kind) for b in b7.values()})) + f"  new_users={'ok' if extra.get(NEW_USERS) else 'MISSING'}")
+    lines.append("ends   " + " ".join(f"{ends[s.metric]:%m-%d}" for s in OVERVIEW if s.metric in ends))
+    if problems:
+        lines.append("bench: " + problems[0][:90])
     await interaction.followup.send(f"universe `{uid}`\n```\n" + "\n".join(lines)[:1850] + "\n```", ephemeral=True)
 
 
