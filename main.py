@@ -7,7 +7,7 @@ import discord
 from discord import app_commands
 from discord.ext import commands
 
-from analytics import register as register_analytics
+from Analytics import register as register_analytics
 from feed import format_report, run_cycle, start_feed
 from utils import (
     MAX_LOG_IMAGES,
