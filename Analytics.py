@@ -98,6 +98,14 @@ OVERVIEW = [
 ]
 
 
+DAU_SPEC = Spec("Daily active users", "DailyActiveUsers", str, False, False, False)  # used as the weight per day
+
+
+def _dau_weights(pts):
+    """[(datetime, dau)] -> {date: dau}, or None when we couldn't get it (then plain averages are used)."""
+    return {t.date(): v for t, v in pts} if pts else None
+
+
 # ----------------------------------------------------------------- API client
 class AnalyticsError(Exception):
     pass
@@ -216,12 +224,20 @@ LAGGING = {"ForwardD1Retention", "ForwardD7Retention"}
 ZERO_IF_EMPTY = {"PayingUsersCVR", "AverageRevenuePerPayingUser"}
 
 
-def _window(pts, end_day, days, zero_if_empty=False):
-    """Average of the points that fall on the `days` calendar days ending at end_day (UTC)."""
+def _window(pts, end_day, days, zero_if_empty=False, weights=None):
+    """Average over the `days` calendar days ending at end_day (UTC).
+    With `weights` (date -> daily active users) each day counts by its player count, like Creator Hub's
+    "7 day average", so a launch day with 5 testers doesn't weigh as much as a day with 2,500 players."""
     lo = end_day - timedelta(days=days - 1)
-    vals = [v for t, v in pts if lo <= t.date() <= end_day]
-    if vals:
-        return sum(vals) / len(vals)
+    num = den = 0.0
+    for t, v in pts:
+        d = t.date()
+        if lo <= d <= end_day:
+            w = 1.0 if weights is None else weights.get(d, 0.0)
+            num += w * v
+            den += w
+    if den > 0:
+        return num / den
     return 0.0 if zero_if_empty else None
 
 
@@ -253,7 +269,7 @@ def estimate_percentile(v, p50, p90):
     return 100 * 0.5 * (1 + math.erf(z / math.sqrt(2)))
 
 
-def build_cards(series: dict, bench: dict, days: int) -> list:
+def build_cards(series: dict, bench: dict, days: int, weights=None) -> list:
     """One BenchmarkCard per overview metric: the latest `days` calendar days vs the `days` before."""
     ends = _end_days(series)
     cards = []
@@ -261,8 +277,8 @@ def build_cards(series: dict, bench: dict, days: int) -> list:
         pts = series.get(spec.metric) or []
         end = ends.get(spec.metric)
         zero = spec.metric in ZERO_IF_EMPTY
-        c = _window(pts, end, days, zero) if end else None
-        p = _window(pts, end - timedelta(days=days), days, zero) if end else None
+        c = _window(pts, end, days, zero, weights) if end else None
+        p = _window(pts, end - timedelta(days=days), days, zero, weights) if end else None
         card = BenchmarkCard(spec.title, spec.fmt(c) if c is not None else "-", _change(c, p),
                              info=spec.info, robux=spec.robux)
         b = bench.get(spec.metric)
@@ -361,7 +377,7 @@ async def analytics(interaction: discord.Interaction, link: str, public: bool = 
                 _probe(session, sem, key, uid, end),
             )
             outcomes = await asyncio.gather(*[fetch_series(session, sem, key, uid, spec, end)
-                                              for spec in OVERVIEW], return_exceptions=True)
+                                              for spec in OVERVIEW + [DAU_SPEC]], return_exceptions=True)
     except NoAccess:
         await interaction.followup.send(
             "The API key can't read analytics for that experience.\n"
@@ -376,6 +392,7 @@ async def analytics(interaction: discord.Interaction, link: str, public: bool = 
         await interaction.followup.send("Couldn't reach Roblox right now, try again later.", ephemeral=True)
         return
 
+    weights = _dau_weights(outcomes[-1] if isinstance(outcomes[-1], list) else None)
     series, skipped = {}, []
     for spec, out in zip(OVERVIEW, outcomes):
         if isinstance(out, NoAccess):
@@ -395,7 +412,7 @@ async def analytics(interaction: discord.Interaction, link: str, public: bool = 
     title = f"Benchmarks based on {genre} genre" if genre else "Benchmarks"
     embeds, files = [], []
     for i, (pkey, label, days) in enumerate(PERIODS):
-        cards = build_cards(series, (BENCHMARKS.get(genre) or {}).get(pkey, {}), days)
+        cards = build_cards(series, (BENCHMARKS.get(genre) or {}).get(pkey, {}), days, weights)
         try:
             png = await asyncio.to_thread(render_benchmarks, cards, title=title, period=label)
         except Exception as e:
@@ -483,24 +500,35 @@ async def analyticsdump(interaction: discord.Interaction, link: str):
     try:
         async with aiohttp.ClientSession(timeout=aiohttp.ClientTimeout(total=60)) as session:
             uid = await resolve_universe(session, link)
-            outs = await asyncio.gather(*[fetch_series(session, sem, key, uid, sp, end) for sp in OVERVIEW],
-                                        return_exceptions=True)
+            outs = await asyncio.gather(*[fetch_series(session, sem, key, uid, sp, end)
+                                          for sp in OVERVIEW + [DAU_SPEC]], return_exceptions=True)
     except AnalyticsError as e:
         await interaction.followup.send(str(e), ephemeral=True)
         return
-    series = {sp.metric: o for sp, o in zip(OVERVIEW, outs) if isinstance(o, list) and o}
-    days = sorted({t.date() for pts in series.values() for t, _ in pts})[-12:]
-    names = ["Play", "D1", "D7", "Pay", "ARPPU", "PTR"]
-    lines = ["date   " + " ".join(f"{n:>7}" for n in names)]
+    allspecs = OVERVIEW + [DAU_SPEC]
+    series = {sp.metric: o for sp, o in zip(allspecs, outs) if isinstance(o, list) and o}
+    weights = _dau_weights(series.get("DailyActiveUsers"))
+    days = sorted({t.date() for pts in series.values() for t, _ in pts})[-10:]
+    names = ["Play", "D1", "D7", "Pay", "ARPPU", "PTR", "DAU"]
+    lines = ["date  " + "".join(f"{n:>7}" for n in names)]
     for d in days:
         row = []
-        for sp in OVERVIEW:
+        for sp in allspecs:
             v = next((v for t, v in series.get(sp.metric, []) if t.date() == d), None)
             row.append(f"{v:7.2f}" if v is not None else "      -")
-        lines.append(f"{d:%m-%d}  " + " ".join(row))
-    ends = _end_days(series)
-    lines.append("end days: " + ", ".join(f"{sp.title.split()[0]} {ends[sp.metric]:%m-%d}"
-                                         for sp in OVERVIEW if sp.metric in ends))
+        lines.append(f"{d:%m-%d} " + "".join(row))
+    ends = _end_days({m: p for m, p in series.items() if m != "DailyActiveUsers"})
+
+    def agg(w):
+        out = []
+        for sp in OVERVIEW:
+            e = ends.get(sp.metric)
+            v = _window(series.get(sp.metric, []), e, 7, True, w) if e else None
+            out.append("      -" if v is None else f"{v:7.2f}")
+        return "".join(out)
+    lines.append("7d avg " + agg(None).lstrip() + "   <- plain mean")
+    lines.append("7d avg " + agg(weights).lstrip() + "   <- by DAU (used)")
+    lines.append("ends: " + " ".join(f"{ends[sp.metric]:%m-%d}" for sp in OVERVIEW if sp.metric in ends))
     await interaction.followup.send(f"universe `{uid}`\n```\n" + "\n".join(lines)[:1850] + "\n```", ephemeral=True)
 
 
