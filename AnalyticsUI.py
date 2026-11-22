@@ -26,7 +26,7 @@ from __future__ import annotations
 import math
 import os
 from dataclasses import dataclass, field
-from datetime import date
+from datetime import date, timedelta
 from functools import lru_cache
 from io import BytesIO
 from typing import Optional, Sequence
@@ -506,9 +506,9 @@ def _nice_axis(vmax: float):
     for exp in range(-4, 8):
         for f in (1, 2, 2.5, 5):
             step = f * 10.0 ** exp
-            n = math.ceil(vmax / step - 1e-9)
+            n = math.floor(vmax / step + 1e-9) + 1        # always one tick above the data (100% -> 125%)
             if n <= 5:
-                return step * max(n, 1), step
+                return step * n, step
     return vmax, vmax
 
 
@@ -791,6 +791,162 @@ def demo_snapshot(weekly: bool = False) -> SnapshotData:
                         [SnapSeries(k, v) for k, v in vals.items()])
 
 
+
+
+# ================================================================= Part 3: Retention page
+# Three stacked cards (Day 1 / Day 7 / Day 30 retention), each with the average, a smooth daily line and the
+# benchmark band. Like the reference screenshot the page starts 25 px above the first card and shows a sliver of
+# the next card at the bottom.
+RET_W = 1080
+RET_CARD_X0, RET_CARD_X1, RET_CARD_R = 35.0, 1045.0, 16.0
+RET_TOP, RET_PITCH, RET_H = 25.0, 615.0, 589.0       # first card's top border, card-to-card distance, card height
+RET_BORDER = (30, 30, 35)
+RET_GRID = (40, 40, 43)
+RET_AXIS = (128, 128, 132)
+RET_BAND = (37, 37, 40)
+RET_SUB = (209, 211, 217)
+RET_LEGEND_TEXT = (198, 198, 200)
+RET_WHITE = (243, 243, 244)
+NOTE_BOX = (39, 41, 48)
+RET_X0, RET_DX, RET_SLOTS = 113.07, 16.4286, 56          # day slot 0 at x0; 56 slots, the last one is still empty
+RET_X1 = 1016.5
+RET_Y_TOP, RET_Y_BASE = 176.2, 481.5                      # 125% line / 0% line, relative to the card top
+RET_LINE = (60, 99, 254)
+
+
+@dataclass
+class RetentionCard:
+    title: str                                   # "Day 1 retention"
+    average: str                                 # "17.28%"
+    start: date                                  # the day of slot 0 (the chart starts one day before the first tick)
+    values: list                                 # one number per day from `start`; None = no data (yet)
+    bench_low: Optional[list] = None             # benchmark band, per day (None = no band, no legend entry)
+    bench_high: Optional[list] = None
+    notes: list = field(default_factory=list)    # day slots (floats) that carry an (i) box at the top of the chart
+    subtitle: str = "Average over selected period"
+
+
+def _info_glyph(c: _Canvas, cx, cy, color, r=9.6, stroke=1.5):
+    c.circle(cx, cy, r, outline=color, width=stroke)
+    c.circle(cx, cy - 4.6, 1.15, fill=color)
+    c.rrect(cx - 0.8, cy - 2.2, cx + 0.8, cy + 4.6, 0.3, fill=color)
+    c.rrect(cx - 2.2, cy - 2.2, cx + 0.8, cy - 1.3, 0.3, fill=color)
+    c.rrect(cx - 2.6, cy + 3.8, cx + 2.6, cy + 4.7, 0.3, fill=color)
+
+
+def _tilted_box(c: _Canvas, cx, cy, size=32.0, r=6.0, deg=-3.5, fill=NOTE_BOX):
+    """The (i) box on the chart sits very slightly tilted in the Hub."""
+    a, pts, h = math.radians(deg), [], size / 2
+    for (ox, oy, start) in ((h - r, -h + r, -90), (h - r, h - r, 0), (-h + r, h - r, 90), (-h + r, -h + r, 180)):
+        for s in range(0, 91, 15):
+            t = math.radians(start + s)
+            x, y = ox + r * math.cos(t), oy + r * math.sin(t)
+            pts.append((cx + x * math.cos(a) - y * math.sin(a), cy + x * math.sin(a) + y * math.cos(a)))
+    c.poly(pts, fill)
+
+
+def _draw_retention_card(c: _Canvas, card: RetentionCard, T: float):
+    c.rrect(RET_CARD_X0, T, RET_CARD_X1, T + RET_H, RET_CARD_R, outline=RET_BORDER, width=1.0)
+
+    # header
+    c.text(63.5, T + 58.2, card.title, 700, 22.1, RET_WHITE)
+    tw = c.width(card.title, 700, 22.1)
+    _info_glyph(c, 63.5 + tw + 25.0, T + 51.5, (213, 213, 215), 9.4, 1.4)
+    c.rrect(862.0, T + 27.0, 973.2, T + 62.0, 9.0, fill=BTN_BG)
+    c.text(917.6, T + 49.0, "View in Explore", 700, 13.05, WHITE, "ms")
+    c.rrect(982.3, T + 27.0, 1017.6, T + 62.0, 9.0, fill=BTN_BG)
+    for dy in (T + 39.5, T + 44.5, T + 49.5):
+        c.circle(999.7, dy, 1.65, fill=WHITE)
+    c.text(63.5, T + 104.3, card.subtitle, 400, 15.4, RET_SUB)
+    c.text(63.5, T + 137.0, card.average, 700, 25.6, RET_WHITE)
+
+    # axis
+    ytop, ybase = T + RET_Y_TOP, T + RET_Y_BASE
+    bh = card.bench_high or []
+    vmax = max([v for v in card.values if v is not None] + [v for v in bh if v is not None] + [0.0])
+    top, step = _nice_axis(vmax)
+    yv = lambda v: ybase - v * (ybase - ytop) / top
+    xv = lambda i: RET_X0 + RET_DX * i
+    for i in range(int(round(top / step)) + 1):
+        v, y = i * step, yv(i * step)
+        if i > 0:
+            x = RET_X0 - 0.6
+            while x < RET_X1 - 0.5:
+                _rect(c, x, y - 0.7, min(x + 3.0, RET_X1 - 0.5), y + 0.7, RET_GRID)
+                x += 4.0
+        c.text(95.7, y + 3.7, f"{v:g}%", 430, AXIS_Y_PX, TEXT, "rs")
+    for i in range(1, RET_SLOTS, 7):
+        d = card.start + timedelta(days=i)
+        lab = f"{d:%b} {d.day}"
+        c.text(xv(i) - c.width(lab, 450, AXIS_X_PX) / 2 - 0.5, T + 510.5, lab, 450, AXIS_X_PX, TEXT)
+
+    # benchmark band, then the baseline and the line on top
+    lo, hi = card.bench_low or [], card.bench_high or []
+    if lo and hi:
+        for run in _runs([(xv(i), (yv(h), yv(l)) if h is not None and l is not None else None)
+                          for i, (l, h) in enumerate(zip(lo, hi))]):
+            if len(run) > 1:
+                up = _monotone([(x, y[0]) for x, y in run])
+                dn = _monotone([(x, y[1]) for x, y in run])
+                c.poly(up + dn[::-1], RET_BAND)
+    _rect(c, RET_X0, ybase - 0.8, RET_X1, ybase + 0.8, RET_AXIS)
+    line_color = tuple(round(a * LINE_ALPHA + b * (1 - LINE_ALPHA)) for a, b in zip(RET_LINE, BG))
+    for run in _runs([(xv(i), yv(v) if v is not None else None) for i, v in enumerate(card.values)]):
+        if len(run) > 1:
+            c.line(_monotone(run), line_color, LINE_W)
+    for n in card.notes:
+        _tilted_box(c, xv(n), T + 190.5)
+        c.circle(xv(n), T + 190.5, 9.6, outline=(247, 247, 248), width=1.5)
+        _info_glyph(c, xv(n), T + 190.5, (247, 247, 248), 9.6, 1.5)
+
+    # legend, centred on the card
+    items = [("Total", RET_LINE, True)] + ([("Benchmark", RET_BAND, False)] if lo and hi else [])
+    widths = [c.width(nm, 380, LEGEND_PX) for nm, _c, _l in items]
+    x = (RET_CARD_X0 + RET_CARD_X1) / 2 - (sum(18 + 6 + w for w in widths) + 22 * (len(items) - 1)) / 2
+    for (nm, color, is_line), w in zip(items, widths):
+        if is_line:
+            _rect(c, x, T + 545.5, x + 18, T + 547.5, color)
+            c.circle(x + 9, T + 546.5, 4.5, fill=color)
+        else:
+            _rect(c, x, T + 545.0, x + 18, T + 550.0, color)
+        c.text(x + 24, T + 550.0, nm, 380, LEGEND_PX, RET_LEGEND_TEXT)
+        x += 24 + w + 22
+
+
+def retention_image(cards, scale: int = 2, top: float = RET_TOP, bottom: float = 3.0, next_card: bool = True) -> Image.Image:
+    """The cards stacked like the Creator Hub page (RET_PITCH apart)."""
+    height = round(top + RET_PITCH * len(cards) + bottom)
+    c = _Canvas(RET_W, height, scale * SS)
+    for i, card in enumerate(cards):
+        _draw_retention_card(c, card, top + RET_PITCH * i)
+    if next_card:      # the top edge of the next card peeks in at the bottom, like the screenshot
+        c.rrect(RET_CARD_X0, top + RET_PITCH * len(cards), RET_CARD_X1, top + RET_PITCH * len(cards) + RET_H, RET_CARD_R,
+                outline=RET_BORDER, width=1.0)
+    return c.img.resize((RET_W * scale, height * scale), Image.LANCZOS)
+
+
+def render_retention(cards, *, scale: int = 2, neon: bool = False) -> bytes:
+    """PNG of the retention page. neon=True renders every card on its own and stacks them with the neon divider."""
+    if not neon:
+        return _png(retention_image(cards, scale))
+    parts = [_png(retention_image([cd], scale, top=25.0, bottom=24.0, next_card=False)) for cd in cards]
+    return merge_vertical(parts, scale=scale)
+
+
+def demo_retention() -> list:
+    """The numbers from the real Creator Hub screenshot (Sep 27 - Nov 20)."""
+    start = date(2026, 9, 27)
+    names = [("Day 1 retention", "17.28%", [53.04]), ("Day 7 retention", "4.84%", [47.0, 51.5]),
+             ("Day 30 retention", "3.93%", [24.0, 40.0])]
+    out = []
+    for k, (title, avg, notes) in zip("012", names):
+        hi, lo = RET_DEMO["band"][k]
+        out.append(RetentionCard(title, avg, start, RET_DEMO["total"][k], lo, hi, notes))
+    return out
+
+
+RET_DEMO = {'total': {'0': [None, None, None, None, None, None, 0, 100, 100, 100, 0, 0.0, 0.0, 0, 100, 0, 100, 0, 1.8, 57.9, 20.7, 25.4, 27.4, 17.8, 9.4, 8.8, 7.6, 10.0, 13.9, 9.8, 10.6, 11.5, 9.6, 6.8, 7.0, 10.6, 15.3, 17.4, 19.4, 19.4, 20.1, 21.7, 17.0, 18.8, 18.8, 18.0, 18.8, 19.2, 17.8, 14.3, 15.6, 17.2, 17.8, 18.0, 17.0], '1': [None, None, None, None, None, None, 0, 100, 100, 0, 0.0, 0.0, 0.0, 0.0, 0.0, 0, 100, 0, 0.0, 34.0, 4.5, 9.8, 8.6, 5.3, 4.1, 3.7, 3.7, 4.9, 4.9, 1.6, 2.5, 2.2, 2.5, 1.6, 2.7, 7.8, 6.5, 7.8, 7.6, 7.4, 6.1, 8.2, 8.0, 4.5, 4.3, 4.1, 3.7, 4.1, 4.7, None, None, None, None, None, None], '2': [None, None, None, None, None, None, 0, 100, 0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0, 100, 0, 100, 35.6, 4.9, 5.9, 4.5, 3.9, 3.5, 3.5, None, None, None, None, None, None, None, None, None, None, None, None, None, None, None, None, None, None, None, None, None, None, None, None, None, None, None, None, None]}, 'band': {'0': [[12.5, 14.5, 14.9, 15.3, 15.8, 15.8, 14.5, 14.5, 14.9, 15.3, 15.3, 17.8, 17.8, 17.0, 15.3, 15.3, 16.6, 16.6, 17.0, 17.0, 16.2, 15.8, 15.8, 16.2, 16.2, 16.2, 16.6, 16.6, 14.9, 14.9, 15.8, 15.8, 16.6, 16.6, 16.2, 14.1, 14.1, 16.2, 16.2, 16.6, 16.6, 16.6, 14.9, 14.9, 15.3, 15.8, 16.2, 15.8, 15.8, 14.5, 14.5, 16.2, 16.2, 17.0, 20.7], [7.2, 8.4, 8.8, 8.8, 8.8, 8.8, 8.2, 8.2, 8.4, 8.8, 9.2, 9.2, 9.6, 9.6, 8.4, 8.4, 9.2, 9.2, 9.6, 9.6, 8.8, 8.8, 8.8, 8.8, 9.6, 9.6, 9.6, 9.2, 10.4, 10.4, 11.2, 11.2, 10.4, 8.4, 8.4, 8.4, 8.4, 8.4, 8.4, 8.4, 8.4, 8.4, 8.0, 8.0, 8.0, 8.0, 8.4, 8.4, 7.6, 7.6, 7.6, 8.0, 8.0, 12.5, 17.4]], '1': [[4.3, 3.5, 3.5, 3.9, 3.9, 3.9, 4.3, 4.3, 3.9, 3.9, 3.9, 4.3, 4.3, 5.1, 5.1, 3.9, 3.9, 3.9, 3.9, 3.9, 4.3, 3.9, 3.9, 3.9, 3.1, 3.1, 3.1, 3.9, 3.9, 3.9, 1.4, 1.4, 1.4, 3.9, 4.1, 4.1, 3.9, 3.9, 3.9, 3.9, 4.3, 4.7, 4.7, 3.5, 3.5, 3.1, 3.1, 6.8], [1.8, 1.0, 1.0, 1.0, 1.0, 1.0, 0.4, 0.0, 0.0, 1.0, 1.0, 1.0, 1.4, 1.4, 1.4, 1.4, 0.4, 0.4, 0.4, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.8, 0.8, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 5.1]], '2': [[1.8, 1.8, 1.8, 1.8, 1.8, 1.8, 1.8, 1.8, 1.8, 1.8, 1.8, 1.8, 1.8, 1.8, 1.8, 1.8, 1.8, 2.0, 2.2, 2.2, 1.8, 1.8, 1.8, 1.8, 14.9], [0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 4.3]]}}
+
 if __name__ == "__main__":
     ov = [render_benchmarks(demo_cards(w), period="7 day average" if w else "Daily") for w in (False, True)]
     with open("overview_preview.png", "wb") as fh:
@@ -800,4 +956,8 @@ if __name__ == "__main__":
         fh.write(merge_vertical(sn))
     with open("snapshot_single_preview.png", "wb") as fh:
         fh.write(sn[0])
-    print("wrote overview_preview.png, snapshot_preview.png, snapshot_single_preview.png")
+    with open("retention_preview.png", "wb") as fh:
+        fh.write(render_retention(demo_retention()))
+    with open("retention_neon_preview.png", "wb") as fh:
+        fh.write(render_retention(demo_retention(), neon=True))
+    print("wrote overview_preview.png, snapshot_preview.png, retention_preview.png (+ neon variant)")

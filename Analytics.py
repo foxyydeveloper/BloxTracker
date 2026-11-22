@@ -21,6 +21,9 @@ Setup
        2. Snapshots             "Daily snapshot" and "7 day snapshot": Day 1 retention per acquisition source
                                 (Total, Home Recommendation, Friends, Other, Search, Sponsored Ads).
      Set SINGLE_IMAGE = True below to get all four panels in one single image instead.
+/retention link:<game link> [public:True]
+  -> ONE image like the Creator Hub Retention page: Day 1, Day 7 and Day 30 retention cards stacked (average over the
+     period + the daily line). The grey Benchmark band is only drawn when a benchmark series is passed in.
 /analyticsdump link:<game link>
   -> debug table: the 7 day numbers under every weighting, so you can check them against the Creator Hub.
 """
@@ -36,8 +39,9 @@ import aiohttp
 import discord
 from discord import app_commands
 
-from AnalyticsUI import (SERIES_ORDER, BenchmarkCard, SnapSeries, SnapshotData, SnapTab, fmt_count, fmt_minutes,
-                         fmt_percent, fmt_robux, merge_vertical, render_benchmarks, render_snapshot)
+from AnalyticsUI import (SERIES_ORDER, BenchmarkCard, RetentionCard, SnapSeries, SnapshotData, SnapTab, fmt_count,
+                         fmt_minutes, fmt_percent, fmt_robux, merge_vertical, render_benchmarks, render_retention,
+                         render_snapshot)
 from utils import PLACE_RE, _get_json, _retry_after
 
 # ----------------------------------------------------------------- config
@@ -64,6 +68,11 @@ SINGLE_IMAGE = False          # False = 2 merged images (Overview, Snapshots). T
 # this order (the first one that returns data wins). Not sure about yours? /analyticstest metric:ForwardD1Retention
 # breakdown:<name> prints the raw answer.
 SOURCE_DIMENSIONS = ("AcquisitionSource", "Source", "TrafficSource")
+# Retention page: 3 cards, the last 55 days of Day 1 / Day 7 / Day 30 retention (the metric names are Roblox's).
+RETENTION_METRICS = (("Day 1 retention", "ForwardD1Retention"), ("Day 7 retention", "ForwardD7Retention"),
+                     ("Day 30 retention", "ForwardD30Retention"))
+RETENTION_DAYS = 72           # history pulled for the retention page (55 chart days + the lag of the slowest metric)
+RETENTION_NEON = False        # True = every retention card as its own panel, split by the neon border
 SNAP_POINTS = 6               # points drawn per line (the x axis shows 7 days, the 7th has no point yet)
 
 # Percentiles requested from the benchmark API (max 10 per call). They draw the knob position; the 50th and
@@ -245,8 +254,8 @@ def _points(data_points) -> list:
     return pts
 
 
-def _query_body(metric: str, end: datetime, **extra) -> dict:
-    return {"metric": metric, "granularity": "OneDay", "startTime": _iso(end - timedelta(days=LOOKBACK_DAYS)),
+def _query_body(metric: str, end: datetime, days: int = None, **extra) -> dict:
+    return {"metric": metric, "granularity": "OneDay", "startTime": _iso(end - timedelta(days=days or LOOKBACK_DAYS)),
             "endTime": _iso(end), **extra}
 
 
@@ -257,9 +266,9 @@ def _scale_rates(pts: list) -> list:
     return pts
 
 
-async def fetch_series(session, sem, key, uid, metric: str, pct: bool, end: datetime) -> list:
+async def fetch_series(session, sem, key, uid, metric: str, pct: bool, end: datetime, days: int = None) -> list:
     """Daily points for one metric: [(datetime, value), ...] (rates shown as percentages)."""
-    values = await _call(session, sem, key, uid, _query_body(metric, end))
+    values = await _call(session, sem, key, uid, _query_body(metric, end, days))
     pts = _points(values[0].get("dataPoints")) if values else []
     return _scale_rates(pts) if pct else pts
 
@@ -267,9 +276,9 @@ async def fetch_series(session, sem, key, uid, metric: str, pct: bool, end: date
 TRUE_WORDS = {"true", "1", "yes", "y", "new", "newuser", "new user", "new users"}
 
 
-async def fetch_new_users(session, sem, key, uid, end: datetime) -> list:
+async def fetch_new_users(session, sem, key, uid, end: datetime, days: int = None) -> list:
     """New users per day = daily active users where IsNewUser is true. Retention is a share of that day's cohort."""
-    values = await _call(session, sem, key, uid, _query_body(DAU, end, breakdown=["IsNewUser"]))
+    values = await _call(session, sem, key, uid, _query_body(DAU, end, days, breakdown=["IsNewUser"]))
     for series in values:
         for b in series.get("breakdowns") or []:
             if str(b.get("dimension", "")).lower() == "isnewuser" and str(b.get("value", "")).strip().lower() in TRUE_WORDS:
@@ -600,6 +609,30 @@ def build_snapshot(series: dict, extra: dict, sources: dict, weights: dict, days
     return SnapshotData(title, tabs, ticks, lines)
 
 
+# ----------------------------------------------------------------- retention page
+RET_POINTS = 55               # days drawn on the chart (the x axis has one more, still empty, slot)
+
+
+def build_retention(series: dict, new_users: list) -> list:
+    """3 RetentionCards. The chart ends on the newest Day 1 day; Day 7 / Day 30 end later by their own lag."""
+    d1 = series.get("ForwardD1Retention")
+    last = d1[-1][0].date() if d1 else max((p[-1][0].date() for p in series.values() if p), default=None)
+    if last is None:
+        return []
+    start = last - timedelta(days=RET_POINTS - 1)
+    weights = _dated(new_users) or None
+    cards = []
+    for title, metric in RETENTION_METRICS:
+        pts = series.get(metric) or []
+        have = _dated(pts)
+        values = [have.get(start + timedelta(days=i)) for i in range(RET_POINTS)]
+        end = pts[-1][0].date() if pts else None
+        # Average over the period = every cohort's retention, weighted by how many new users that day had.
+        avg = _window(pts, end, (end - start).days + 1, False, weights) if end and end >= start else None
+        cards.append(RetentionCard(title, fmt_percent(avg) if avg is not None else "-", start, values))
+    return cards
+
+
 # ----------------------------------------------------------------- helpers
 def _allowed(interaction) -> bool:
     return interaction.user.id in ALLOWED_USER_IDS
@@ -796,6 +829,83 @@ async def analytics(interaction: discord.Interaction, link: str, public: bool = 
         await interaction.followup.send(f"Couldn't post the images (Discord error {e.status}).", ephemeral=True)
 
 
+@app_commands.command(name="retention", description="Day 1 / Day 7 / Day 30 retention for a Roblox experience you can view")
+@app_commands.describe(
+    link="Roblox game link (a Creator Dashboard link or universe ID also works)",
+    public="Post it in the channel for everyone (default: only you see it)",
+)
+async def retention(interaction: discord.Interaction, link: str, public: bool = False):
+    if not _allowed(interaction):
+        await interaction.response.send_message("You're not allowed to use this command.", ephemeral=True)
+        return
+    key = _key()
+    if not key:
+        await interaction.response.send_message(f"`{KEY_ENV}` isn't set on the bot.", ephemeral=True)
+        return
+    await interaction.response.defer(ephemeral=not public)
+
+    end = _end_time()
+    sem = asyncio.Semaphore(MAX_PARALLEL)
+    try:
+        async with aiohttp.ClientSession(timeout=aiohttp.ClientTimeout(total=90)) as session:
+            uid = await resolve_universe(session, link)
+            (name, icon, _genre), _ = await asyncio.gather(
+                game_info(session, uid), _probe(session, sem, key, uid, end))
+            jobs = [fetch_series(session, sem, key, uid, m, True, end, RETENTION_DAYS) for _t, m in RETENTION_METRICS]
+            jobs.append(fetch_new_users(session, sem, key, uid, end, RETENTION_DAYS))
+            outs = await asyncio.gather(*jobs, return_exceptions=True)
+    except NoAccess:
+        await interaction.followup.send(
+            "The API key can't read analytics for that experience.\n"
+            "Open the key on the Creator Hub, add the experience under **Access Permissions**, "
+            "enable `universe.analytics:read`, and save.", ephemeral=True)
+        return
+    except AnalyticsError as e:
+        await interaction.followup.send(str(e), ephemeral=True)
+        return
+    except (aiohttp.ClientError, asyncio.TimeoutError):
+        await interaction.followup.send("Couldn't reach Roblox right now, try again later.", ephemeral=True)
+        return
+
+    series, notes = {}, []
+    for (title, metric), out in zip(RETENTION_METRICS, outs):
+        if isinstance(out, NoAccess):
+            await interaction.followup.send(str(out), ephemeral=True)
+            return
+        if isinstance(out, Exception):
+            notes.append(f"{title}: {str(out)[:80]}")
+        elif not out:
+            notes.append(f"{title}: no data")
+        else:
+            series[metric] = out
+    new_users = outs[-1] if isinstance(outs[-1], list) else []
+    cards = build_retention(series, new_users)
+    if not cards or not series:
+        await interaction.followup.send("No retention data came back for that experience.\n" + "\n".join(notes[:5]),
+                                        ephemeral=True)
+        return
+    if not new_users:
+        notes.append("No new-user numbers, so the averages are plain (unweighted).")
+    try:
+        png = await asyncio.to_thread(render_retention, cards, neon=RETENTION_NEON)
+    except Exception as e:
+        print(f"[retention] render failed: {e!r}")
+        await interaction.followup.send(f"Couldn't draw the retention page: {str(e)[:200]}", ephemeral=True)
+        return
+    embed = discord.Embed(title=f"{name} \u00b7 Retention", description=f"**Universe ID:** ``{uid}``", color=0x5865F2)
+    if icon:
+        embed.set_thumbnail(url=icon)
+    embed.set_image(url="attachment://retention.png")
+    if notes:
+        embed.set_footer(text="\n".join(notes)[:2000])
+    try:
+        await interaction.followup.send(embed=embed, file=discord.File(fp=_buf(png), filename="retention.png"),
+                                        ephemeral=not public)
+    except discord.HTTPException as e:
+        print(f"[retention] send failed: {e.status} {e.text}")
+        await interaction.followup.send(f"Couldn't post the image (Discord error {e.status}).", ephemeral=True)
+
+
 @app_commands.command(name="analyticstest", description="Debug: show the raw Roblox analytics response")
 @app_commands.describe(link="Roblox game link, Creator Dashboard link or universe ID",
                        metric="Metric name (default DailyActiveUsers)", days="Days to ask for (default 7)",
@@ -884,6 +994,7 @@ async def analyticsdump(interaction: discord.Interaction, link: str):
 def register(bot):
     """Call once from main.py, before the bot starts (commands are synced in setup_hook)."""
     bot.tree.add_command(analytics)
+    bot.tree.add_command(retention)
     bot.tree.add_command(analyticstest)
     bot.tree.add_command(analyticsdump)
     if not ALLOWED_USER_IDS:
