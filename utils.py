@@ -95,20 +95,86 @@ def _retry_after(resp) -> float:
         return 3.0
 
 
+class _Gate:
+    """Adaptive pacing for one Roblox API: speeds up while requests succeed, backs off after a 429.
+    This replaces fixed sleeps, so the bot runs as fast as Roblox currently allows."""
+
+    def __init__(self, base: float, floor: float, ceiling: float):
+        self.interval = base
+        self.floor = floor
+        self.ceiling = ceiling
+        self._next = 0.0
+        self._streak = 0
+        self._last_limited = 0.0
+
+    async def wait(self):
+        now = time.monotonic()
+        start = max(now, self._next)  # reserve a slot (no await between read and write, so no race)
+        self._next = start + self.interval
+        if start > now:
+            await asyncio.sleep(start - now)
+
+    def ok(self):
+        self._streak += 1
+        if self._streak >= 15:  # 15 good requests in a row: go a bit faster
+            self._streak = 0
+            self.interval = max(self.floor, self.interval * 0.85)
+
+    def limited(self, wait: float):
+        self._streak = 0
+        now = time.monotonic()
+        if now - self._last_limited > 3:  # parallel requests share one 429; slow down once, not N times
+            self.interval = min(self.ceiling, self.interval * 1.7)
+        self._last_limited = now
+        self._next = max(self._next, now + wait)
+
+
+# name -> (start interval, fastest, slowest) in seconds between requests
+_GATES = {
+    "explore": _Gate(0.25, 0.12, 6),
+    "search": _Gate(0.8, 0.5, 20),
+    "games": _Gate(0.15, 0.06, 4),
+    "thumbs": _Gate(0.2, 0.1, 4),
+    "groups": _Gate(0.3, 0.15, 6),
+    "users": _Gate(0.3, 0.15, 6),
+    "other": _Gate(0.3, 0.15, 6),
+}
+
+
+def _gate_for(url: str) -> _Gate:
+    if "explore-api" in url:
+        return _GATES["explore"]
+    if "search-api" in url:
+        return _GATES["search"]
+    for name in ("games", "thumbnails", "groups", "users"):
+        if f"//{name}.roblox.com" in url:
+            return _GATES["thumbs" if name == "thumbnails" else name]
+    return _GATES["other"]
+
+
+def gate_report() -> str:
+    """Current pacing per API, shown by /feedscan."""
+    return ", ".join(f"{k} {g.interval:.2f}s" for k, g in _GATES.items() if k != "other")
+
+
 async def _request(session, url, params=None, headers=None):
-    """GET json. On HTTP 429 wait for Retry-After (up to 15s) and retry up to twice."""
+    """GET json, paced per API by an adaptive gate. On HTTP 429 the gate slows down, honours
+    Retry-After (up to 15s) and the request is retried up to twice."""
+    global LAST_429, RATE_LIMIT_COUNT
+    gate = _gate_for(url)
     for attempt in (1, 2, 3):
+        await gate.wait()
         async with session.get(url, params=params, headers=headers) as r:
             if r.status == 429:
-                global LAST_429, RATE_LIMIT_COUNT
                 LAST_429 = time.monotonic()
                 RATE_LIMIT_COUNT += 1
                 wait = _retry_after(r)
+                gate.limited(wait)  # the next gate.wait() sleeps through the Retry-After
                 if attempt < 3 and wait <= 15:
-                    await asyncio.sleep(wait)
                     continue
                 raise RateLimited(f"Roblox is rate limiting me, try again in about {int(wait)}s.")
             r.raise_for_status()
+            gate.ok()
             return await r.json()
 
 
