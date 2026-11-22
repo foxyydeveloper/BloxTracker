@@ -3,25 +3,35 @@ AnalyticsUI.py - everything visual for the analytics commands (Pillow + matplotl
 
 This file never talks to Roblox or Discord: data goes in, PNG bytes come out.
 
-Part 1 (this version): Overview Benchmarks
+Part 1: Overview Benchmarks
     render_benchmarks(cards, ...) -> bytes (PNG)
     A pixel-matched replica of the Creator Hub "Benchmarks based on ..." panel.
+
+Part 2: Snapshots (Day 1 retention by acquisition source)
+    render_snapshot(data, ...) -> bytes (PNG)
+    A pixel-matched replica of the Creator Hub "Daily snapshot" panel (tabs, Date range box, smooth multi-line
+    chart with markers, legend).
+
+Merging
+    merge_vertical([png, png, ...]) -> bytes (PNG)
+    Stacks images top to bottom with a white / black / white neon divider between them.
 
 Needs Figtree.ttf (in a fonts/ folder or right next to this file, OFL licensed).
 If it is missing the renderer falls back to Inter / DejaVu so it never crashes.
 
-Preview:  python AnalyticsUI.py   ->  writes benchmarks_preview_daily.png / benchmarks_preview_7d.png
+Preview:  python AnalyticsUI.py   ->  writes overview_preview.png and snapshot_preview.png (each merged up/low)
 """
 from __future__ import annotations
 
 import math
 import os
-from dataclasses import dataclass
+from dataclasses import dataclass, field
+from datetime import date
 from functools import lru_cache
 from io import BytesIO
 from typing import Optional, Sequence
 
-from PIL import Image, ImageDraw, ImageFont
+from PIL import Image, ImageChops, ImageDraw, ImageFilter, ImageFont
 
 _DIR = os.path.dirname(os.path.abspath(__file__))
 FONT_PATH = next((p for p in (os.path.join(_DIR, "fonts", "Figtree.ttf"), os.path.join(_DIR, "Figtree.ttf"))
@@ -95,6 +105,11 @@ def fmt_robux(v: float) -> str:
     """Up to one decimal, no trailing .0 (Creator Hub shows 440, 194, 569.6, 202.7)."""
     s = f"{v:,.1f}"
     return s[:-2] if s.endswith(".0") else s
+
+
+def fmt_count(v: float) -> str:
+    """30734 -> '30,734' (users)."""
+    return f"{v:,.0f}"
 
 
 def ordinal(n: float) -> str:
@@ -416,8 +431,373 @@ def demo_cards(weekly: bool = False) -> list:
     ]
 
 
+
+
+# ================================================================= Part 2: Snapshots
+# A replica of the Creator Hub "Daily snapshot" card. Like the reference screenshot it is cropped at the top
+# (no top border), so it stacks cleanly under another image.
+SNAP_W, SNAP_H = 1080, 559
+SNAP_BORDER = (33, 33, 35)
+SNAP_CARD_X0, SNAP_CARD_X1, SNAP_CARD_R = 35.1, 1043.9, 20.0
+BTN_BG = (42, 42, 50)
+FIELD_BORDER = (37, 37, 39)
+GRID_COLOR = (54, 54, 56)
+AXIS_COLOR = (150, 150, 154)
+INFO_BG = (26, 26, 32)
+SNAP_PILL_UP = (26, 52, 43)
+SNAP_PILL_DOWN = (34, 35, 40)
+LABEL_GRAY = (194, 194, 196)
+
+TITLE_PX, TAB_LABEL_PX, TAB_VALUE_PX, SNAP_PILL_PX = 22.2, 15.0, 25.9, 13.2
+AXIS_Y_PX, AXIS_X_PX, LEGEND_PX = 13.9, 13.2, 12.5
+
+TAB_X0, TAB_PAD, TAB_CLIP_X = 63.0, 18.0, 758.0
+LINE_W, LINE_ALPHA = 1.9, 0.92
+PLOT_X0, PLOT_DX, PLOT_TICKS = 105.0, 152.0, 7        # Nov 14 ... Nov 20 (the last day has no point yet)
+PLOT_X1 = PLOT_X0 + PLOT_DX * (PLOT_TICKS - 1)
+Y_BASE, Y_TOP = 456.85, 151.5                         # the 0 line and the top gridline
+
+# name -> (color, marker). Unknown sources get the extra colors below.
+SERIES_STYLE = {
+    "Total":               ((60, 99, 254), "circle"),
+    "Home Recommendation": ((59, 213, 127), "diamond"),
+    "Friends":             ((223, 54, 255), "square"),
+    "Other":               ((245, 213, 112), "triangle"),
+    "Search":              ((1, 195, 230), "triangle_down"),
+    "Sponsored Ads":       ((245, 88, 79), "circle"),
+}
+EXTRA_STYLES = [((255, 160, 60), "diamond"), ((170, 130, 255), "square"), ((120, 220, 220), "circle")]
+SERIES_ORDER = list(SERIES_STYLE)
+
+
+@dataclass
+class SnapTab:
+    label: str                          # "Day 1 retention"
+    value: str                          # already formatted: "16.51%", "30,734"
+    delta: Optional[float] = None       # % change vs the period before (None = no pill)
+
+
+@dataclass
+class SnapSeries:
+    name: str                           # "Total", "Home Recommendation", ...
+    values: list = field(default_factory=list)   # one number per day from days[0]; None = no data (gap)
+
+
+@dataclass
+class SnapshotData:
+    title: str                          # "Daily snapshot"
+    tabs: list                          # list[SnapTab]; the first one is the selected tab (underlined, charted)
+    days: list                          # the 7 x axis days (date objects); points cover the first len(values)
+    series: list                        # list[SnapSeries]
+    date_range: str = "Last 7 days"
+
+
+def _series_style(name: str, used: int):
+    if name in SERIES_STYLE:
+        return SERIES_STYLE[name]
+    return EXTRA_STYLES[used % len(EXTRA_STYLES)]
+
+
+# ----------------------------------------------------------------- chart maths
+def _nice_axis(vmax: float):
+    """-> (top, step): at most 5 intervals, step 1/2/2.5/5 x 10^n (20.66 -> 25 in steps of 5, like the Hub)."""
+    if not vmax or vmax <= 0:
+        return 5.0, 1.0
+    for exp in range(-4, 8):
+        for f in (1, 2, 2.5, 5):
+            step = f * 10.0 ** exp
+            n = math.ceil(vmax / step - 1e-9)
+            if n <= 5:
+                return step * max(n, 1), step
+    return vmax, vmax
+
+
+def _monotone(points, steps: int = 28):
+    """Smooth curve through the points that never overshoots (same idea as d3's curveMonotoneX)."""
+    n = len(points)
+    if n < 3:
+        return list(points)
+    xs, ys = [p[0] for p in points], [p[1] for p in points]
+    h = [xs[i + 1] - xs[i] for i in range(n - 1)]
+    s = [(ys[i + 1] - ys[i]) / h[i] for i in range(n - 1)]
+    sign = lambda v: (v > 0) - (v < 0)
+    t = [0.0] * n
+    for i in range(1, n - 1):
+        p = (s[i - 1] * h[i] + s[i] * h[i - 1]) / (h[i - 1] + h[i])
+        t[i] = (sign(s[i - 1]) + sign(s[i])) * min(abs(s[i - 1]), abs(s[i]), 0.5 * abs(p))
+    t[0] = (3 * s[0] - t[1]) / 2
+    t[-1] = (3 * s[-1] - t[-2]) / 2
+    out = []
+    for i in range(n - 1):
+        for j in range(steps):
+            u = j / steps
+            h00, h10, h01, h11 = 2 * u ** 3 - 3 * u ** 2 + 1, u ** 3 - 2 * u ** 2 + u, -2 * u ** 3 + 3 * u ** 2, u ** 3 - u ** 2
+            out.append((xs[i] + u * h[i], h00 * ys[i] + h10 * h[i] * t[i] + h01 * ys[i + 1] + h11 * h[i] * t[i + 1]))
+    out.append(points[-1])
+    return out
+
+
+def _runs(pts):
+    """Splits [(x, y|None)] into runs of consecutive real points (a gap breaks the line)."""
+    run, runs = [], []
+    for p in pts:
+        if p[1] is None:
+            if run:
+                runs.append(run)
+            run = []
+        else:
+            run.append(p)
+    if run:
+        runs.append(run)
+    return runs
+
+
+# ----------------------------------------------------------------- snapshot pieces
+def _rect(c: _Canvas, x0, y0, x1, y1, fill):
+    k = c.k
+    ax0, ay0, ax1, ay1 = x0 * k, y0 * k, x1 * k - 1, y1 * k - 1
+    if ax1 >= ax0 and ay1 >= ay0:
+        c.d.rectangle([ax0, ay0, ax1, ay1], fill=fill)
+
+
+def _marker(c: _Canvas, shape: str, cx, cy, color):
+    if shape == "circle":
+        c.circle(cx, cy, 4.5, fill=color)
+    elif shape == "square":
+        c.rrect(cx - 4.0, cy - 4.0, cx + 4.0, cy + 4.0, 0.4, fill=color)
+    elif shape == "diamond":
+        c.poly([(cx, cy - 5.1), (cx + 5.1, cy), (cx, cy + 5.1), (cx - 5.1, cy)], color)
+    elif shape == "triangle":       # centred on its centroid, like the Hub's markers
+        c.poly([(cx, cy - 5.1), (cx + 4.9, cy + 2.55), (cx - 4.9, cy + 2.55)], color)
+    else:
+        c.poly([(cx - 4.9, cy - 2.55), (cx + 4.9, cy - 2.55), (cx, cy + 5.1)], color)
+
+
+def _snap_arrow(c: _Canvas, cx, cy, up: bool, color):
+    h, head, half, w = 11.6, 3.4, 3.0, 1.15
+    top, bot = cy - h / 2, cy + h / 2
+    c.line([(cx, top), (cx, bot)], color, w)
+    if up:
+        c.line([(cx - half, top + head), (cx, top), (cx + half, top + head)], color, w)
+    else:
+        c.line([(cx - half, bot - head), (cx, bot), (cx + half, bot - head)], color, w)
+
+
+def _snap_pill_width(c: _Canvas, delta: float) -> float:
+    return 28.9 + c.width(f"{abs(delta):,.1f}%", 600, SNAP_PILL_PX) + 10.9
+
+
+def _snap_pill(c: _Canvas, x, delta: float):
+    up = delta > 0
+    w = _snap_pill_width(c, delta)
+    c.rrect(x, 90.8, x + w, 116.6, 6.0, fill=SNAP_PILL_UP if up else SNAP_PILL_DOWN)
+    _snap_arrow(c, x + 15.2, 104.0, up, GREEN if up else WHITE)
+    c.text(x + 28.9, 108.0, f"{abs(delta):,.1f}%", 600, SNAP_PILL_PX, WHITE)
+
+
+def _draw_tabs(c: _Canvas, tabs):
+    x = TAB_X0
+    for i, tab in enumerate(tabs):
+        vw = c.width(tab.value, 700, TAB_VALUE_PX)
+        pw = _snap_pill_width(c, tab.delta) if tab.delta is not None else 0.0
+        gw = vw + (10.3 + pw if tab.delta is not None else 0.0)
+        lw = c.width(tab.label, 400, TAB_LABEL_PX)
+        cw = max(gw, lw)
+        cx = x + TAB_PAD + cw / 2
+        c.text(cx, 79.4, tab.label, 450, TAB_LABEL_PX, TEXT, "ms")
+        gx = cx - gw / 2
+        c.text(gx, 112.0, tab.value, 700, TAB_VALUE_PX, WHITE)
+        if tab.delta is not None:
+            _snap_pill(c, gx + vw + 10.3, tab.delta)
+        if i == 0:
+            _rect(c, x, 124.6, x + cw + 2 * TAB_PAD, 126.4, WHITE)     # selected tab underline
+        x += cw + 2 * TAB_PAD
+        if x > TAB_CLIP_X:
+            break
+    # the Date range field sits on top of the tab row and hides whatever runs under it
+    _rect(c, TAB_CLIP_X, 60, SNAP_W, 134, BG)
+
+
+def _draw_header_controls(c: _Canvas, title: str, date_range: str):
+    c.text(63.0, 39.5, title, 700, TITLE_PX, WHITE)
+    # "View in Explore" + the three dots button
+    c.rrect(862.0, 14.0, 973.2, 49.0, 9.0, fill=BTN_BG)
+    c.text(917.6, 36.0, "View in Explore", 700, 13.05, WHITE, "ms")
+    c.rrect(982.3, 14.0, 1017.6, 49.0, 9.0, fill=BTN_BG)
+    for dy in (26.5, 31.5, 36.5):
+        c.circle(999.7, dy, 1.65, fill=WHITE)
+
+
+def _draw_date_range(c: _Canvas, text: str):
+    c.rrect(775.0, 76.0, 1017.6, 123.6, 10.0, outline=FIELD_BORDER, width=1.0)
+    _rect(c, 786.0, 74.0, 859.5, 78.5, BG)                           # notch in the border for the floating label
+    c.text(791.0, 79.4, "Date range", 400, 13.3, LABEL_GRAY)
+    c.text(791.0, 105.0, text, 400, 17.45, WHITE)
+    c.poly([(995.0, 97.9), (1002.0, 97.9), (998.5, 102.2)], WHITE)
+
+
+def _info_button(c: _Canvas):
+    c.rrect(925.0, 150.4, 957.0, 181.8, 6.0, fill=INFO_BG)
+    cx, cy = 941.5, 166.5
+    c.circle(cx, cy, 9.6, outline=WHITE, width=1.5)
+    c.circle(cx, cy - 4.6, 1.15, fill=WHITE)
+    c.rrect(cx - 0.8, cy - 2.2, cx + 0.8, cy + 4.6, 0.3, fill=WHITE)
+    c.rrect(cx - 2.2, cy - 2.2, cx + 0.8, cy - 1.3, 0.3, fill=WHITE)
+    c.rrect(cx - 2.6, cy + 3.8, cx + 2.6, cy + 4.7, 0.3, fill=WHITE)
+
+
+def _draw_chart(c: _Canvas, data: SnapshotData):
+    vmax = max([v for s in data.series for v in s.values if v is not None] or [0.0])
+    top, step = _nice_axis(vmax)
+    yv = lambda v: Y_BASE - v * (Y_BASE - Y_TOP) / top
+    xv = lambda i: PLOT_X0 + PLOT_DX * i
+
+    # gridlines (dashed) + y labels
+    n = int(round(top / step))
+    for i in range(n + 1):
+        v = i * step
+        y = yv(v)
+        if i > 0:
+            x = PLOT_X0 - 0.6
+            while x < PLOT_X1 - 0.5:
+                _rect(c, x, y - 0.5, min(x + 3.0, PLOT_X1 - 0.5), y + 0.5, GRID_COLOR)
+                x += 4.0
+        c.text(87.7, y + 3.7, f"{v:g}%", 430, AXIS_Y_PX, TEXT, "rs")
+    _rect(c, PLOT_X0 - 0.6, Y_BASE - 0.8, PLOT_X1 - 0.2, Y_BASE + 0.8, AXIS_COLOR)   # the 0 line
+
+    # x labels ("Nov 14"); the last one is pushed back inside the plot like the Hub does
+    for i, d in enumerate(data.days[:PLOT_TICKS]):
+        lab = f"{d:%b} {d.day}"
+        w = c.width(lab, 450, AXIS_X_PX)
+        x0 = min(xv(i) - w / 2 - 0.5, PLOT_X1 + 0.5 - w)
+        c.text(x0, 486.0, lab, 450, AXIS_X_PX, TEXT)
+
+    _info_button(c)
+
+    # lines + markers (later series are drawn on top)
+    legend, styled, used = [], [], 0
+    for s in data.series:
+        color, shape = _series_style(s.name, used)
+        used += s.name not in SERIES_STYLE
+        styled.append((s, color, shape))
+        legend.append((s.name, color, shape))
+    for s, color, shape in reversed(styled):       # Total is on top, Sponsored Ads at the bottom (like the Hub)
+        pts = [(xv(i), yv(v) if v is not None else None) for i, v in enumerate(s.values)]
+        line_color = tuple(round(a * LINE_ALPHA + b * (1 - LINE_ALPHA)) for a, b in zip(color, BG))
+        for run in _runs(pts):
+            if len(run) > 1:
+                c.line(_monotone(run), line_color, LINE_W)
+        for x, y in pts:
+            if y is not None:
+                _marker(c, shape, x, y, color)
+
+    # legend, centred on the card
+    icon_w, icon_gap, item_gap = 18.0, 6.0, 22.0
+    widths = [c.width(nm, 380, LEGEND_PX) for nm, _c, _s in legend]
+    x = (SNAP_CARD_X0 + SNAP_CARD_X1) / 2 - (sum(icon_w + icon_gap + w for w in widths) + item_gap * (len(legend) - 1)) / 2
+    for (nm, color, shape), w in zip(legend, widths):
+        _rect(c, x, 520.5, x + icon_w, 522.5, color)
+        _marker(c, shape, x + icon_w / 2, 521.5, color)
+        c.text(x + icon_w + icon_gap, 525.0, nm, 380, LEGEND_PX, TEXT)
+        x += icon_w + icon_gap + w + item_gap
+
+
+def snapshot_image(data: SnapshotData, scale: int = 2) -> Image.Image:
+    c = _Canvas(SNAP_W, SNAP_H, scale * SS)
+    c.rrect(SNAP_CARD_X0, -80.0, SNAP_CARD_X1, SNAP_H + 10.0, SNAP_CARD_R, outline=SNAP_BORDER, width=1.0)
+    _draw_header_controls(c, data.title, data.date_range)
+    _draw_tabs(c, data.tabs)
+    _draw_date_range(c, data.date_range)
+    _draw_chart(c, data)
+    return c.img.resize((SNAP_W * scale, SNAP_H * scale), Image.LANCZOS)
+
+
+def render_snapshot(data: SnapshotData, *, scale: int = 2) -> bytes:
+    """PNG bytes of one snapshot card (1080 x 559 reference px, x scale)."""
+    return _png(snapshot_image(data, scale))
+
+
+def _png(img: Image.Image) -> bytes:
+    buf = BytesIO()
+    img.save(buf, format="PNG", optimize=True)
+    return buf.getvalue()
+
+
+# ================================================================= merging (up / low) with a neon divider
+SEP_H = 40.0                    # divider band height (reference px)
+SEP_WHITE, SEP_BLACK = 3.0, 4.0  # stripe thickness: white / black / white
+SEP_GLOW = 7.0                  # neon glow blur radius
+
+
+def _separator(width: int, scale: int) -> Image.Image:
+    """White / black / white neon divider on the panel background."""
+    h = round(SEP_H * scale)
+    band = Image.new("RGB", (width, h), BG)
+    total = SEP_WHITE * 2 + SEP_BLACK
+    y0 = (SEP_H - total) / 2
+    x0, x1 = MARGIN_X * scale, (MARGIN_X + GRID_W) * scale
+    stripes = [(y0, y0 + SEP_WHITE, 255), (y0 + SEP_WHITE, y0 + SEP_WHITE + SEP_BLACK, 0),
+               (y0 + SEP_WHITE + SEP_BLACK, y0 + total, 255)]
+    # glow comes from the two white stripes only, blurred twice (tight + wide) for a neon look
+    mask = Image.new("L", (width, h), 0)
+    md = ImageDraw.Draw(mask)
+    for a, b, v in stripes:
+        if v:
+            md.rectangle([x0, a * scale, x1, b * scale - 1], fill=255)
+    tight = mask.filter(ImageFilter.GaussianBlur(SEP_GLOW * scale * 0.35))
+    wide = mask.filter(ImageFilter.GaussianBlur(SEP_GLOW * scale))
+    glow = ImageChops.add(tight.point(lambda p: int(p * 0.75)), wide.point(lambda p: int(p * 0.9)))
+    band.paste((255, 255, 255), (0, 0), glow)
+    d = ImageDraw.Draw(band)
+    for a, b, v in stripes:
+        d.rectangle([x0, a * scale, x1, b * scale - 1], fill=(v, v, v))
+    return band
+
+
+def merge_vertical(pngs: Sequence[bytes], *, scale: int = 2) -> bytes:
+    """Stacks PNGs top to bottom, each pair split by the white / black / white neon divider."""
+    imgs = [Image.open(BytesIO(p)).convert("RGB") for p in pngs]
+    if len(imgs) == 1:
+        return pngs[0]
+    width = max(i.width for i in imgs)
+    sep = _separator(width, scale)
+    height = sum(i.height for i in imgs) + sep.height * (len(imgs) - 1)
+    out = Image.new("RGB", (width, height), BG)
+    y = 0
+    for n, im in enumerate(imgs):
+        out.paste(im, ((width - im.width) // 2, y))
+        y += im.height
+        if n < len(imgs) - 1:
+            out.paste(sep, (0, y))
+            y += sep.height
+    return _png(out)
+
+
+# ================================================================= demo / preview
+def demo_snapshot(weekly: bool = False) -> SnapshotData:
+    """The numbers from the real Creator Hub screenshot (Day 1 retention by acquisition source)."""
+    days = [date(2026, 11, 14 + i) for i in range(7)]
+    vals = {
+        "Total":               [17.68, 14.03, 15.51, 17.14, 17.64, 17.88],
+        "Home Recommendation": [17.60, 14.77, 16.49, 18.21, 18.45, 19.35],
+        "Friends":             [20.66, 14.44, 15.92, 16.41, 16.90, 17.55],
+        "Other":               [17.31, 14.93, 16.00, 17.80, 17.80, 19.11],
+        "Search":              [14.57, 11.99, 13.34, 14.69, 14.61, 10.76],
+        "Sponsored Ads":       [7.65, 4.79, 5.85, 6.26, 0.0, 14.20],
+    }
+    tabs = [SnapTab("Day 1 retention", "16.51%", -11.7), SnapTab("New users", "30,734", -21.5),
+            SnapTab("Average playtime", "60.9 min", 9.0), SnapTab("Daily active users", "60,343", 3.2)]
+    return SnapshotData("7 day snapshot" if weekly else "Daily snapshot", tabs, days,
+                        [SnapSeries(k, v) for k, v in vals.items()])
+
+
 if __name__ == "__main__":
-    for name, weekly in (("benchmarks_preview_daily.png", False), ("benchmarks_preview_7d.png", True)):
-        with open(name, "wb") as fh:
-            fh.write(render_benchmarks(demo_cards(weekly), period="7 day average" if weekly else "Daily"))
-        print("wrote", name)
+    ov = [render_benchmarks(demo_cards(w), period="7 day average" if w else "Daily") for w in (False, True)]
+    with open("overview_preview.png", "wb") as fh:
+        fh.write(merge_vertical(ov))
+    sn = [render_snapshot(demo_snapshot(w)) for w in (False, True)]
+    with open("snapshot_preview.png", "wb") as fh:
+        fh.write(merge_vertical(sn))
+    with open("snapshot_single_preview.png", "wb") as fh:
+        fh.write(sn[0])
+    print("wrote overview_preview.png, snapshot_preview.png, snapshot_single_preview.png")

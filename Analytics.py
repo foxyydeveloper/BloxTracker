@@ -15,8 +15,12 @@ Setup
   4. main.py: `from Analytics import register`, then `register(bot)` right after the bot is created.
 
 /analytics link:<game link> [public:True]
-  -> 2 images like the Creator Hub Overview: "Daily" (latest day) and "7 day average" (latest 7 days),
-     each compared with the period one week earlier.
+  -> 2 merged images (each one image, Daily on top and 7 day below, split by a white/black/white neon border):
+       1. Overview benchmarks   "Daily" (latest day) and "7 day average" (latest 7 days), each compared with the
+                                period one week earlier.
+       2. Snapshots             "Daily snapshot" and "7 day snapshot": Day 1 retention per acquisition source
+                                (Total, Home Recommendation, Friends, Other, Search, Sponsored Ads).
+     Set SINGLE_IMAGE = True below to get all four panels in one single image instead.
 /analyticsdump link:<game link>
   -> debug table: the 7 day numbers under every weighting, so you can check them against the Creator Hub.
 """
@@ -24,7 +28,7 @@ import asyncio
 import os
 import re
 from collections import Counter, namedtuple
-from datetime import datetime, timedelta, timezone
+from datetime import date, datetime, timedelta, timezone
 from io import BytesIO
 from statistics import NormalDist
 
@@ -32,7 +36,8 @@ import aiohttp
 import discord
 from discord import app_commands
 
-from AnalyticsUI import BenchmarkCard, fmt_minutes, fmt_percent, fmt_robux, render_benchmarks
+from AnalyticsUI import (SERIES_ORDER, BenchmarkCard, SnapSeries, SnapshotData, SnapTab, fmt_count, fmt_minutes,
+                         fmt_percent, fmt_robux, merge_vertical, render_benchmarks, render_snapshot)
 from utils import PLACE_RE, _get_json, _retry_after
 
 # ----------------------------------------------------------------- config
@@ -52,6 +57,14 @@ BENCH_URL = BASE + "/analytics-benchmark/v1/universes/{uid}/benchmarks"
 # "l7_average" asks Roblox for the 7 day rolling average benchmarks, which is what the Creator Hub's
 # "7 day average" dropdown compares you against.
 PERIODS = [("daily", "Daily", 1, None), ("7d", "7 day average", 7, "l7_average")]
+
+SINGLE_IMAGE = False          # False = 2 merged images (Overview, Snapshots). True = all 4 panels in ONE image.
+
+# Snapshots: Day 1 retention split by where the players came from. Roblox's name for that breakdown is tried in
+# this order (the first one that returns data wins). Not sure about yours? /analyticstest metric:ForwardD1Retention
+# breakdown:<name> prints the raw answer.
+SOURCE_DIMENSIONS = ("AcquisitionSource", "Source", "TrafficSource")
+SNAP_POINTS = 6               # points drawn per line (the x axis shows 7 days, the 7th has no point yet)
 
 # Percentiles requested from the benchmark API (max 10 per call). They draw the knob position; the 50th and
 # 90th are the two tooltips.
@@ -476,6 +489,117 @@ def build_cards(series: dict, benches: dict, days: int, weights: dict, weekly: b
     return cards
 
 
+# ----------------------------------------------------------------- snapshots
+SOURCE_NAMES = {
+    "homerecommendation": "Home Recommendation", "homerecommendations": "Home Recommendation",
+    "recommendation": "Home Recommendation", "recommendations": "Home Recommendation",
+    "friends": "Friends", "friend": "Friends",
+    "other": "Other", "others": "Other",
+    "search": "Search",
+    "sponsoredads": "Sponsored Ads", "sponsored": "Sponsored Ads", "ads": "Sponsored Ads",
+    "sponsoredad": "Sponsored Ads", "advertising": "Sponsored Ads",
+}
+D1 = "ForwardD1Retention"
+
+
+def _source_name(raw: str) -> str:
+    key = re.sub(r"[^a-z0-9]", "", raw.lower())
+    if key in SOURCE_NAMES:
+        return SOURCE_NAMES[key]
+    return re.sub(r"(?<=[a-z])(?=[A-Z])|[_\-]+", " ", raw).strip().title()
+
+
+async def fetch_sources(session, sem, key, uid, end: datetime):
+    """Day 1 retention per acquisition source -> ({name: [(datetime, value)]}, problem or None)."""
+    problem = "no data"
+    for dim in SOURCE_DIMENSIONS:
+        try:
+            values = await _call(session, sem, key, uid, _query_body(D1, end, breakdown=[dim]))
+        except NoAccess:
+            raise
+        except AnalyticsError as e:
+            problem = f"{dim}: {str(e)[:70]}"
+            continue
+        out = {}
+        for series in values:
+            dims = series.get("breakdowns") or []
+            raw = next((str(b.get("value")) for b in dims if str(b.get("dimension", "")).lower() == dim.lower()), None)
+            if raw is None and len(dims) == 1:
+                raw = str(dims[0].get("value"))
+            pts = _points(series.get("dataPoints"))
+            if raw and pts:
+                out.setdefault(_source_name(raw), pts)
+        if out:
+            top = max(abs(v) for pts in out.values() for _t, v in pts)
+            if 0 < top <= 1.0:     # same 0-1 -> percent rule as the other rates
+                out = {n: [(t, v * 100) for t, v in pts] for n, pts in out.items()}
+            return out, None
+    return {}, problem
+
+
+def _count(pts, end, days, weights=None):
+    return _window(pts, end, days, False, weights)
+
+
+def _snap_tab(label, pts, end, days, fmt, weights=None) -> SnapTab:
+    if not pts or end is None:
+        return SnapTab(label, "-", None)
+    c = _count(pts, end, days, weights)
+    p = _count(pts, end - timedelta(days=7), days, weights)
+    return SnapTab(label, fmt(c) if c is not None else "-", _change(c, p))
+
+
+def build_snapshot(series: dict, extra: dict, sources: dict, weights: dict, days: int, title: str):
+    """One SnapshotData: Day 1 retention per source over the last 6 days (daily values, or rolling 7 day averages)."""
+    d1 = series.get(D1)
+    ends = _end_days(series)
+    end = ends.get(D1)
+    if not d1 or end is None:
+        return None
+    ticks = [end - timedelta(days=SNAP_POINTS - 1 - i) for i in range(SNAP_POINTS + 1)]   # 6 days + the empty 7th
+    shown = ticks[:SNAP_POINTS]
+    wnew = weights.get("new")
+
+    def total(d):
+        if days == 1:
+            return _dated(d1).get(d)
+        return _window(d1, d, days, False, wnew)
+
+    lines = [SnapSeries("Total", [total(d) for d in shown])]
+
+    # Roblox leaves out days a source had nobody to measure; the Creator Hub plots those as 0.
+    span = [end - timedelta(days=SNAP_POINTS + days - 2 - i) for i in range(SNAP_POINTS + days - 1)]
+    for name, pts in sources.items():
+        have = _dated(pts)
+        if not any(d in have for d in span):
+            continue
+        filled = {d: have.get(d, 0.0) for d in span}
+        if days == 1:
+            vals = [filled.get(d) for d in shown]
+        else:
+            vals = []
+            for d in shown:
+                win = [filled[x] for x in (d - timedelta(days=k) for k in range(days)) if x in filled]
+                vals.append(sum(win) / len(win) if win else None)
+        lines.append(SnapSeries(name, vals))
+    order = lambda s: (SERIES_ORDER.index(s.name) if s.name in SERIES_ORDER else len(SERIES_ORDER), s.name)
+    lines.sort(key=order)
+
+    shared = max((e for m, e in ends.items() if m not in LAGGING), default=None)
+
+    def last_day(pts):
+        return pts[-1][0].date() if pts else None
+
+    tabs = [
+        _snap_tab("Day 1 retention", d1, end, days, fmt_percent, weights.get(WEIGHT_MODE[D1])),
+        _snap_tab("New users", extra.get(NEW_USERS), last_day(extra.get(NEW_USERS)), days, fmt_count),
+        _snap_tab("Average playtime", series.get("AveragePlayTimeMinutesPerDAU"), shared, days, fmt_minutes,
+                  weights.get(WEIGHT_MODE["AveragePlayTimeMinutesPerDAU"])),
+        _snap_tab("Daily active users", extra.get(DAU), last_day(extra.get(DAU)), days, fmt_count),
+    ]
+    return SnapshotData(title, tabs, ticks, lines)
+
+
 # ----------------------------------------------------------------- helpers
 def _allowed(interaction) -> bool:
     return interaction.user.id in ALLOWED_USER_IDS
@@ -595,6 +719,10 @@ async def analytics(interaction: discord.Interaction, link: str, public: bool = 
                                                 ephemeral=True)
                 return
             benches, bench_problems = await load_benchmarks(session, sem, key, uid, series, genre)
+            try:
+                sources, source_problem = await fetch_sources(session, sem, key, uid, end)
+            except AnalyticsError as e:
+                sources, source_problem = {}, str(e)[:80]
     except NoAccess:
         await interaction.followup.send(
             "The API key can't read analytics for that experience.\n"
@@ -611,20 +739,35 @@ async def analytics(interaction: discord.Interaction, link: str, public: bool = 
 
     weights = make_weights(series, extra)
     basis = _basis(benches, genre)
-    embeds, files = [], []
-    for i, (pkey, label, days, _variant) in enumerate(PERIODS):
+    overview, snapshots = [], []
+    for pkey, label, days, _variant in PERIODS:
         cards = build_cards(series, benches.get(pkey, {}), days, weights, weekly=days > 1)
         try:
-            png = await asyncio.to_thread(render_benchmarks, cards, basis=basis, period=label)
+            overview.append(await asyncio.to_thread(render_benchmarks, cards, basis=basis, period=label))
         except Exception as e:
             print(f"[analytics] render failed: {e!r}")
             await interaction.followup.send(f"Couldn't draw the {label} image: {str(e)[:200]}", ephemeral=True)
             return
-        fname = f"overview_{pkey}.png"
-        files.append(discord.File(fp=_buf(png), filename=fname))
+        snap = build_snapshot(series, extra, sources, weights, days,
+                              "Daily snapshot" if days == 1 else f"{days} day snapshot")
+        if snap:
+            try:
+                snapshots.append(await asyncio.to_thread(render_snapshot, snap))
+            except Exception as e:
+                print(f"[analytics] snapshot render failed: {e!r}")
+                await interaction.followup.send(f"Couldn't draw the {label} snapshot: {str(e)[:200]}", ephemeral=True)
+                return
+
+    # Each group is ONE image: Daily on top, 7 day below, split by the white / black / white neon border.
+    groups = [overview + snapshots] if SINGLE_IMAGE else [overview, snapshots]
+    embeds, files = [], []
+    for i, pngs in enumerate([g for g in groups if g]):
+        merged = await asyncio.to_thread(merge_vertical, pngs)
+        fname = f"analytics_{i + 1}.png"
+        files.append(discord.File(fp=_buf(merged), filename=fname))
         embed = discord.Embed(color=0x5865F2)
         if i == 0:
-            embed.title = f"{name} · Overview"
+            embed.title = f"{name} \u00b7 Overview"
             embed.description = f"**Universe ID:** ``{uid}``"
             if icon:
                 embed.set_thumbnail(url=icon)
@@ -637,6 +780,10 @@ async def analytics(interaction: discord.Interaction, link: str, public: bool = 
                      + (f" ({bench_problems[0]})" if bench_problems else ""))
     elif bench_problems:
         notes.append("Some benchmarks are missing: " + "; ".join(bench_problems[:3]))
+    if not snapshots:
+        notes.append("No Day 1 retention data, so no snapshots.")
+    elif not sources:
+        notes.append(f"Snapshots show Total only, no acquisition source breakdown ({source_problem}).")
     if skipped:
         notes.append("Skipped: " + "; ".join(skipped))
     if notes:
@@ -651,9 +798,11 @@ async def analytics(interaction: discord.Interaction, link: str, public: bool = 
 
 @app_commands.command(name="analyticstest", description="Debug: show the raw Roblox analytics response")
 @app_commands.describe(link="Roblox game link, Creator Dashboard link or universe ID",
-                       metric="Metric name (default DailyActiveUsers)", days="Days to ask for (default 7)")
+                       metric="Metric name (default DailyActiveUsers)", days="Days to ask for (default 7)",
+                       breakdown="Optional breakdown dimension, e.g. AcquisitionSource (for the snapshot lines)")
 async def analyticstest(interaction: discord.Interaction, link: str,
-                        metric: str = "DailyActiveUsers", days: app_commands.Range[int, 1, 1460] = 7):
+                        metric: str = "DailyActiveUsers", days: app_commands.Range[int, 1, 1460] = 7,
+                        breakdown: str = ""):
     if not _allowed(interaction):
         await interaction.response.send_message("You're not allowed to use this command.", ephemeral=True)
         return
@@ -665,6 +814,8 @@ async def analyticstest(interaction: discord.Interaction, link: str,
     end = _end_time()
     body = {"metric": metric, "granularity": "OneDay",
             "startTime": _iso(end - timedelta(days=days)), "endTime": _iso(end)}
+    if breakdown.strip():
+        body["breakdown"] = [breakdown.strip()]
     try:
         async with aiohttp.ClientSession(timeout=aiohttp.ClientTimeout(total=60)) as session:
             uid = await resolve_universe(session, link)
