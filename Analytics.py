@@ -51,12 +51,13 @@ PERIODS = [("daily", "Daily", 1), ("7d", "7 days", 7)]
 # and per period ("daily" = dropdown on Daily, "7d" = 7 day average). A genre or metric that's missing just
 # shows the number without a bar. Roblox refreshes these over time, so re-copy them now and then.
 # The bar position is estimated from these two numbers (log-normal fit, within a few points of Creator Hub).
+# Optional 3rd number = the percentile Creator Hub shows when the value is exactly 0 (default 0).
 BENCHMARKS = {
     "simulation": {
         "daily": {
             "AveragePlayTimeMinutesPerDAU": (11.7, 29.5),
             "ForwardD1Retention":           (8.10, 16.54),
-            "ForwardD7Retention":           (0.62, 2.49),
+            "ForwardD7Retention":           (0.62, 2.49, 22),
             "PayingUsersCVR":               (0.47, 2.01),
             "AverageRevenuePerPayingUser":  (67.1, 306.4),
             "RFYPlayThroughRate":           (1.94, 4.69),
@@ -64,9 +65,9 @@ BENCHMARKS = {
         "7d": {
             "AveragePlayTimeMinutesPerDAU": (12.0, 30.4),
             "ForwardD1Retention":           (7.58, 14.92),
-            "ForwardD7Retention":           (0.69, 2.50),
+            "ForwardD7Retention":           (0.69, 2.50, 5),
             "PayingUsersCVR":               (0.36, 1.74),
-            "AverageRevenuePerPayingUser":  (59.1, 249.9),
+            "AverageRevenuePerPayingUser":  (59.1, 249.9, 2),
             "RFYPlayThroughRate":           (2.12, 4.26),
         },
     },
@@ -221,7 +222,7 @@ async def fetch_series(session, sem, key, uid, spec: Spec, end: datetime) -> lis
 # Retention is only known a day or more after the fact, so those metrics end on their own last day.
 LAGGING = {"ForwardD1Retention", "ForwardD7Retention"}
 # Days with no payers can be missing from the API instead of 0, Creator Hub shows them as 0.
-ZERO_IF_EMPTY = {"PayingUsersCVR", "AverageRevenuePerPayingUser"}
+ZERO_IF_EMPTY = {"PayingUsersCVR", "AverageRevenuePerPayingUser", "ForwardD7Retention"}
 
 
 def _window(pts, end_day, days, zero_if_empty=False, weights=None):
@@ -258,33 +259,41 @@ def _change(cur, prev):
     return (cur - prev) / abs(prev) * 100
 
 
-def estimate_percentile(v, p50, p90):
+def estimate_percentile(v, p50, p90, zero_pct=0.0):
     """Position among the genre from its 50th/90th values (log-normal fit; matches Creator Hub within a few points)."""
     if v is None or p50 is None or p90 is None or p50 <= 0 or p90 <= p50:
         return None
     if v <= 0:
-        return 0.0
+        return float(zero_pct)
     sigma = math.log(p90 / p50) / 1.2816  # z of the 90th percentile
     z = math.log(v / p50) / sigma
     return 100 * 0.5 * (1 + math.erf(z / math.sqrt(2)))
 
 
 def build_cards(series: dict, bench: dict, days: int, weights=None) -> list:
-    """One BenchmarkCard per overview metric: the latest `days` calendar days vs the `days` before."""
+    """One BenchmarkCard per overview metric: the latest `days` calendar days vs the same span a week earlier."""
     ends = _end_days(series)
+    shared = max(ends.values()) if ends else None
+    # ARPPU is an average per paying user, so each day counts by its number of payers (DAU x payer rate).
+    cvr = {t.date(): v for t, v in series.get("PayingUsersCVR", [])}
+    payer_w = {d: n * cvr.get(d, 0.0) for d, n in weights.items()} if weights is not None else None
     cards = []
     for spec in OVERVIEW:
         pts = series.get(spec.metric) or []
-        end = ends.get(spec.metric)
         zero = spec.metric in ZERO_IF_EMPTY
-        c = _window(pts, end, days, zero, weights) if end else None
-        p = _window(pts, end - timedelta(days=days), days, zero, weights) if end else None
+        end = ends.get(spec.metric) or (shared if zero else None)
+        w = payer_w if spec.metric == "AverageRevenuePerPayingUser" else weights
+        c = _window(pts, end, days, zero, w) if end else None
+        # Creator Hub compares with the same span one week earlier (0.0% when that week has no data).
+        p = _window(pts, end - timedelta(days=7), days, zero, w) if end else None
         card = BenchmarkCard(spec.title, spec.fmt(c) if c is not None else "-", _change(c, p),
-                             info=spec.info, robux=spec.robux)
+                             info=False, robux=spec.robux)
         b = bench.get(spec.metric)
         if b and c is not None:
             card.p50, card.p90 = spec.fmt(b[0]), spec.fmt(b[1])
-            card.percentile = estimate_percentile(c, b[0], b[1])
+            card.percentile = estimate_percentile(c, b[0], b[1], b[2] if len(b) > 2 else 0.0)
+            # The (i) icon shows up when the value is below the genre's 50th (never on revenue per payer).
+            card.info = c < b[0] and spec.metric != "AverageRevenuePerPayingUser"
         cards.append(card)
     return cards
 
@@ -520,14 +529,10 @@ async def analyticsdump(interaction: discord.Interaction, link: str):
     ends = _end_days({m: p for m, p in series.items() if m != "DailyActiveUsers"})
 
     def agg(w):
-        out = []
-        for sp in OVERVIEW:
-            e = ends.get(sp.metric)
-            v = _window(series.get(sp.metric, []), e, 7, True, w) if e else None
-            out.append("      -" if v is None else f"{v:7.2f}")
-        return "".join(out)
-    lines.append("7d avg " + agg(None).lstrip() + "   <- plain mean")
-    lines.append("7d avg " + agg(weights).lstrip() + "   <- by DAU (used)")
+        cards = build_cards(series, {}, 7, w)
+        return "".join(f"{c.value.split()[0].rstrip('%'):>7}" for c in cards)
+    lines.append("7d    " + agg(None) + "   <- plain mean")
+    lines.append("7d    " + agg(weights) + "   <- weighted (used)")
     lines.append("ends: " + " ".join(f"{ends[sp.metric]:%m-%d}" for sp in OVERVIEW if sp.metric in ends))
     await interaction.followup.send(f"universe `{uid}`\n```\n" + "\n".join(lines)[:1850] + "\n```", ephemeral=True)
 
