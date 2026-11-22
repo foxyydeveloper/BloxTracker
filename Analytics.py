@@ -51,9 +51,12 @@ ALLOWED_USER_IDS = [
 ]
 KEY_ENV = "ANALYTICS_KEY"
 INCLUDE_TODAY = False         # False = stop at the last full UTC day (today's numbers are still partial)
-# The Creator Hub's Overview cards (and their 50th/90th benchmarks) end ONE DAY BEFORE the newest day on its charts:
-# the newest day (and for retention, the newest cohort) is still incomplete. 1 = match the Hub. 0 = old behaviour.
-CARD_LAG_DAYS = 1
+# Days to step back from the newest day Roblox has when picking the Overview cards' day. 0 matches the Creator Hub
+# once its page has refreshed (a Hub page loaded early in the UTC day can still show the day before: use 1 then).
+CARD_LAG_DAYS = 0
+# How the "Day 1 retention" snapshot header is averaged. The Hub's header (15.93%) is NOT the same number as its
+# 7 day card (16.52%), so it is not the new-user weighting. Check /analyticsdump (D1 column) and pick the matching mode.
+SNAP_D1_MODE = "plain"
 SNAP_RANGE = 7                # the Hub's "Last 7 days" range: snapshot header numbers cover this many days
 MAX_PARALLEL = 4              # queries running at once (keeps Roblox from rate limiting)
 LOOKBACK_DAYS = 30            # history pulled per metric (retention lags up to ~8 days, plus 2 x 7 day windows)
@@ -626,7 +629,7 @@ def build_snapshot(series: dict, extra: dict, sources: dict, weights: dict, days
     # Ratios (retention, playtime) are one weighted 7 day number, identical in both snapshots; the counts are the
     # mean of the plotted line (daily line / rolling 7 day line).
     tabs = [
-        _snap_tab("Day 1 retention", d1, end, SNAP_RANGE, fmt_percent, weights.get(WEIGHT_MODE[D1])),
+        _snap_tab("Day 1 retention", d1, end, SNAP_RANGE, fmt_percent, weights.get(SNAP_D1_MODE)),
         _snap_tab_line("New users", extra.get(NEW_USERS), last_day(extra.get(NEW_USERS)), days, fmt_count),
         _snap_tab("Average playtime", series.get("AveragePlayTimeMinutesPerDAU"), shared, SNAP_RANGE, fmt_minutes,
                   weights.get(WEIGHT_MODE["AveragePlayTimeMinutesPerDAU"])),
@@ -1017,6 +1020,9 @@ async def analyticsdump(interaction: discord.Interaction, link: str):
     lines.append("card day " + " ".join(f"{_card_end(s, ends):%m-%d}" for s in OVERVIEW if _card_end(s, ends)))
     lines.append("bench day " + " ".join(f"{b.day:%m-%d}" if b and b.day else "static" for b in
                                          (b1.get(s.metric) for s in OVERVIEW)))
+    lines.append("curve   " + " ".join(f"{len(b.points)}" if b else "-" for b in (b1.get(s.metric) for s in OVERVIEW))
+                 + " | " + " ".join(f"{len(b.points)}" if b else "-" for b in (b7.get(s.metric) for s in OVERVIEW))
+                 + "  (points per benchmark: daily | 7d)")
     lines.append("kind   " + ",".join(sorted({str(b.kind) for b in b7.values()})) + f"  new_users={'ok' if extra.get(NEW_USERS) else 'MISSING'}")
     lines.append("newest " + " ".join(f"{ends[s.metric]:%m-%d}" for s in OVERVIEW if s.metric in ends))
     if problems:
