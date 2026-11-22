@@ -90,7 +90,7 @@ def fmt_percent(v: float, digits: int = 2) -> str:
 
 
 def fmt_robux(v: float) -> str:
-    return f"{v:,.1f}"
+    return "0" if v == 0 else f"{v:,.1f}"   # Creator Hub writes a plain 0
 
 
 def ordinal(n: float) -> str:
@@ -101,14 +101,17 @@ def ordinal(n: float) -> str:
 
 # Creator Hub colors the filled bar with a continuous red -> amber -> yellow-green -> green ramp.
 # Stops are (percentile, RGB) sampled from real Creator Hub screenshots; between stops it is linear.
-# Anything below the 22nd percentile is extrapolated (no reference yet).
+# 0th is extrapolated (Creator Hub draws no fill there anyway).
 _RAMP = [
-    (0, (232, 86, 80)),
-    (10, (230, 134, 69)),
-    (22, (225, 181, 58)),
+    (0, (218, 80, 78)),
+    (5, (210, 102, 68)),
+    (15, (223, 143, 56)),
+    (22, (225, 181, 59)),
     (26, (220, 198, 60)),
     (36, (188, 197, 76)),
     (47, (152, 196, 91)),
+    (53, (137, 196, 97)),
+    (57, (131, 196, 99)),
     (64, (119, 196, 105)),
     (67, (115, 196, 106)),
     (83, (87, 195, 119)),
@@ -316,7 +319,7 @@ def _draw_card(c: _Canvas, card: BenchmarkCard, x, y):
     if card.percentile is not None:
         p = max(0.0, min(100.0, card.percentile))
         kx = ix + inner_w * p / 100
-        lab = ordinal(min(99, max(1, card.percentile)))  # never "0th" / "100th"
+        lab = ordinal(min(99, max(0, card.percentile)))  # Creator Hub does show "0th", never "100th"
         half = c.width(lab, 700, 15.6) / 2
         lx = min(max(kx, x + 10 + half), x + CARD_W - 10 - half)  # keep the label inside the card
         c.text(lx, y + 115.0, lab, 700, 15.6, WHITE, "ms")

@@ -19,6 +19,7 @@ Setup
      each compared with the period right before it.
 """
 import asyncio
+import math
 import os
 import re
 from collections import namedtuple
@@ -45,21 +46,40 @@ BASE = "https://apis.roblox.com/analytics-query-api"
 # The two images: (key, header label, days in the window)
 PERIODS = [("daily", "Daily", 1), ("7d", "7 days", 7)]
 
-# Genre benchmark values are NOT in the Analytics Query API. Copy them from the Creator Hub benchmarks card
-# (50th / 90th percentile) and the bars + tooltips light up; leave a metric out and its card just shows
-# the number and the change. Values are in the units shown on the card (minutes, % as 8.10, Robux).
-#   BENCHMARKS = {"daily": {"ForwardD1Retention": (8.10, 16.54), "AveragePlayTimeMinutesPerDAU": (11.7, 29.5)},
-#                 "7d":    {...}}
-# Optional 3rd number = Creator Hub's own percentile (e.g. 36), used instead of the estimate so the knob matches exactly.
+# Genre benchmark values are NOT in the Analytics Query API. Copy the 50th / 90th numbers from the Creator Hub
+# "Benchmarks based on <genre> genre" card (units as shown there: minutes, % as 8.10, Robux). They are per genre
+# and per period ("daily" = dropdown on Daily, "7d" = 7 day average). A genre or metric that's missing just
+# shows the number without a bar. Roblox refreshes these over time, so re-copy them now and then.
+# The bar position is estimated from these two numbers (log-normal fit, within a few points of Creator Hub).
 BENCHMARKS = {
-    "daily": {},  # copy these from Creator Hub with the dropdown set to "Daily"
-    "7d": {
-        "AveragePlayTimeMinutesPerDAU": (14.9, 40.1, 36),
-        "ForwardD1Retention":           (7.80, 14.03, 36),
-        "ForwardD7Retention":           (1.16, 3.29, 67),
-        "PayingUsersCVR":               (0.33, 1.56, 64),
-        "AverageRevenuePerPayingUser":  (120, 438, 90),
-        "RFYPlayThroughRate":           (1.48, 3.81, 47),
+    "simulation": {
+        "daily": {
+            "AveragePlayTimeMinutesPerDAU": (11.7, 29.5),
+            "ForwardD1Retention":           (8.10, 16.54),
+            "ForwardD7Retention":           (0.62, 2.49),
+            "PayingUsersCVR":               (0.47, 2.01),
+            "AverageRevenuePerPayingUser":  (67.1, 306.4),
+            "RFYPlayThroughRate":           (1.94, 4.69),
+        },
+        "7d": {
+            "AveragePlayTimeMinutesPerDAU": (12.0, 30.4),
+            "ForwardD1Retention":           (7.58, 14.92),
+            "ForwardD7Retention":           (0.69, 2.50),
+            "PayingUsersCVR":               (0.36, 1.74),
+            "AverageRevenuePerPayingUser":  (59.1, 249.9),
+            "RFYPlayThroughRate":           (2.12, 4.26),
+        },
+    },
+    "action": {
+        "daily": {},  # not copied yet
+        "7d": {
+            "AveragePlayTimeMinutesPerDAU": (14.9, 40.1),
+            "ForwardD1Retention":           (7.80, 14.03),
+            "ForwardD7Retention":           (1.16, 3.29),
+            "PayingUsersCVR":               (0.33, 1.56),
+            "AverageRevenuePerPayingUser":  (120, 438),
+            "RFYPlayThroughRate":           (1.48, 3.81),
+        },
     },
 }
 
@@ -190,44 +210,65 @@ async def fetch_series(session, sem, key, uid, spec: Spec, end: datetime) -> lis
 
 
 # ----------------------------------------------------------------- numbers
-def _avg(vals):
-    return sum(vals) / len(vals) if vals else None
+# Retention is only known a day or more after the fact, so those metrics end on their own last day.
+LAGGING = {"ForwardD1Retention", "ForwardD7Retention"}
+# Days with no payers can be missing from the API instead of 0, Creator Hub shows them as 0.
+ZERO_IF_EMPTY = {"PayingUsersCVR", "AverageRevenuePerPayingUser"}
+
+
+def _window(pts, end_day, days, zero_if_empty=False):
+    """Average of the points that fall on the `days` calendar days ending at end_day (UTC)."""
+    lo = end_day - timedelta(days=days - 1)
+    vals = [v for t, v in pts if lo <= t.date() <= end_day]
+    if vals:
+        return sum(vals) / len(vals)
+    return 0.0 if zero_if_empty else None
+
+
+def _end_days(series: dict) -> dict:
+    """metric -> last calendar day to use. Normal metrics share the newest day Roblox has data for."""
+    fresh = [pts[-1][0].date() for m, pts in series.items() if pts and m not in LAGGING]
+    shared = max(fresh) if fresh else None
+    return {m: (pts[-1][0].date() if (m in LAGGING or shared is None) else shared)
+            for m, pts in series.items() if pts}
 
 
 def _change(cur, prev):
-    """% change, or None when there's nothing sensible to compare with."""
-    if cur is None or prev is None:
+    """% change. Creator Hub shows 0.0% when there's nothing to compare with, so that's what we return."""
+    if cur is None:
         return None
-    if prev == 0:
-        return 0.0 if cur == 0 else None
+    if prev is None or prev == 0:
+        return 0.0
     return (cur - prev) / abs(prev) * 100
 
 
 def estimate_percentile(v, p50, p90):
-    """Rough position among the genre from its 50th/90th values (the bar is drawn in 3 parts)."""
-    if p50 is None or p90 is None or v is None:
+    """Position among the genre from its 50th/90th values (log-normal fit; matches Creator Hub within a few points)."""
+    if v is None or p50 is None or p90 is None or p50 <= 0 or p90 <= p50:
         return None
-    if v <= p50:
-        return 50 * max(v, 0) / p50 if p50 > 0 else 0.0
-    if v <= p90:
-        return 50 + 40 * (v - p50) / (p90 - p50) if p90 > p50 else 50.0
-    return 90 + 10 * (1 - p90 / v) if v > 0 else 90.0
+    if v <= 0:
+        return 0.0
+    sigma = math.log(p90 / p50) / 1.2816  # z of the 90th percentile
+    z = math.log(v / p50) / sigma
+    return 100 * 0.5 * (1 + math.erf(z / math.sqrt(2)))
 
 
-def build_cards(series: dict, period_key: str, days: int) -> list:
-    """One BenchmarkCard per overview metric for the latest `days` available days vs the `days` before."""
+def build_cards(series: dict, bench: dict, days: int) -> list:
+    """One BenchmarkCard per overview metric: the latest `days` calendar days vs the `days` before."""
+    ends = _end_days(series)
     cards = []
     for spec in OVERVIEW:
-        vals = [v for _, v in series.get(spec.metric) or []]
-        cur, prev = vals[-days:], vals[-2 * days:-days]
-        c, p = _avg(cur), _avg(prev)
+        pts = series.get(spec.metric) or []
+        end = ends.get(spec.metric)
+        zero = spec.metric in ZERO_IF_EMPTY
+        c = _window(pts, end, days, zero) if end else None
+        p = _window(pts, end - timedelta(days=days), days, zero) if end else None
         card = BenchmarkCard(spec.title, spec.fmt(c) if c is not None else "-", _change(c, p),
                              info=spec.info, robux=spec.robux)
-        bench = BENCHMARKS.get(period_key, {}).get(spec.metric)
-        if bench and c is not None:
-            p50, p90 = bench[0], bench[1]
-            card.p50, card.p90 = spec.fmt(p50), spec.fmt(p90)
-            card.percentile = bench[2] if len(bench) > 2 else estimate_percentile(c, p50, p90)
+        b = bench.get(spec.metric)
+        if b and c is not None:
+            card.p50, card.p90 = spec.fmt(b[0]), spec.fmt(b[1])
+            card.percentile = estimate_percentile(c, b[0], b[1])
         cards.append(card)
     return cards
 
@@ -354,7 +395,7 @@ async def analytics(interaction: discord.Interaction, link: str, public: bool = 
     title = f"Benchmarks based on {genre} genre" if genre else "Benchmarks"
     embeds, files = [], []
     for i, (pkey, label, days) in enumerate(PERIODS):
-        cards = build_cards(series, pkey, days)
+        cards = build_cards(series, (BENCHMARKS.get(genre) or {}).get(pkey, {}), days)
         try:
             png = await asyncio.to_thread(render_benchmarks, cards, title=title, period=label)
         except Exception as e:
@@ -366,21 +407,20 @@ async def analytics(interaction: discord.Interaction, link: str, public: bool = 
         embed = discord.Embed(color=0x5865F2)
         if i == 0:
             embed.title = f"{name} · Overview"
-            embed.description = ("**Daily** = latest day vs the day before · "
-                                 "**7 days** = latest 7 days vs the 7 before (UTC, latest data Roblox has)")
+            embed.description = f"**Universe ID:** ``{uid}``"
             if icon:
                 embed.set_thumbnail(url=icon)
         embed.set_image(url=f"attachment://{fname}")
         embeds.append(embed)
 
     notes = []
-    if not any(BENCHMARKS.values()):
-        notes.append("Percentile bars need the genre 50th/90th values in BENCHMARKS (see Analytics.py).")
-    else:
-        notes.append("Percentiles are estimated from the 50th/90th values in BENCHMARKS.")
+    if not BENCHMARKS.get(genre):
+        notes.append(f"No benchmark values saved for the {genre or 'unknown'} genre yet, so no percentile bars "
+                     "(add them to BENCHMARKS in Analytics.py).")
     if skipped:
         notes.append("Skipped: " + "; ".join(skipped))
-    embeds[-1].set_footer(text="\n".join(notes)[:2000])
+    if notes:
+        embeds[-1].set_footer(text="\n".join(notes)[:2000])
 
     try:
         await interaction.followup.send(embeds=embeds, files=files, ephemeral=not public)
@@ -428,10 +468,47 @@ async def analyticstest(interaction: discord.Interaction, link: str,
     await interaction.followup.send(f"universe `{uid}` · HTTP {status}\n```json\n{text}\n```", ephemeral=True)
 
 
+@app_commands.command(name="analyticsdump", description="Debug: per-day values the overview is built from")
+@app_commands.describe(link="Roblox game link, Creator Dashboard link or universe ID")
+async def analyticsdump(interaction: discord.Interaction, link: str):
+    if not _allowed(interaction):
+        await interaction.response.send_message("You're not allowed to use this command.", ephemeral=True)
+        return
+    key = _key()
+    if not key:
+        await interaction.response.send_message(f"`{KEY_ENV}` isn't set on the bot.", ephemeral=True)
+        return
+    await interaction.response.defer(ephemeral=True)
+    end, sem = _end_time(), asyncio.Semaphore(MAX_PARALLEL)
+    try:
+        async with aiohttp.ClientSession(timeout=aiohttp.ClientTimeout(total=60)) as session:
+            uid = await resolve_universe(session, link)
+            outs = await asyncio.gather(*[fetch_series(session, sem, key, uid, sp, end) for sp in OVERVIEW],
+                                        return_exceptions=True)
+    except AnalyticsError as e:
+        await interaction.followup.send(str(e), ephemeral=True)
+        return
+    series = {sp.metric: o for sp, o in zip(OVERVIEW, outs) if isinstance(o, list) and o}
+    days = sorted({t.date() for pts in series.values() for t, _ in pts})[-12:]
+    names = ["Play", "D1", "D7", "Pay", "ARPPU", "PTR"]
+    lines = ["date   " + " ".join(f"{n:>7}" for n in names)]
+    for d in days:
+        row = []
+        for sp in OVERVIEW:
+            v = next((v for t, v in series.get(sp.metric, []) if t.date() == d), None)
+            row.append(f"{v:7.2f}" if v is not None else "      -")
+        lines.append(f"{d:%m-%d}  " + " ".join(row))
+    ends = _end_days(series)
+    lines.append("end days: " + ", ".join(f"{sp.title.split()[0]} {ends[sp.metric]:%m-%d}"
+                                         for sp in OVERVIEW if sp.metric in ends))
+    await interaction.followup.send(f"universe `{uid}`\n```\n" + "\n".join(lines)[:1850] + "\n```", ephemeral=True)
+
+
 def register(bot):
     """Call once from main.py, before the bot starts (commands are synced in setup_hook)."""
     bot.tree.add_command(analytics)
     bot.tree.add_command(analyticstest)
+    bot.tree.add_command(analyticsdump)
     if not ALLOWED_USER_IDS:
         print("[analytics] ALLOWED_USER_IDS is empty, so nobody can use /analytics yet.")
     if not _key():
