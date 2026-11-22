@@ -51,6 +51,10 @@ ALLOWED_USER_IDS = [
 ]
 KEY_ENV = "ANALYTICS_KEY"
 INCLUDE_TODAY = False         # False = stop at the last full UTC day (today's numbers are still partial)
+# The Creator Hub's Overview cards (and their 50th/90th benchmarks) end ONE DAY BEFORE the newest day on its charts:
+# the newest day (and for retention, the newest cohort) is still incomplete. 1 = match the Hub. 0 = old behaviour.
+CARD_LAG_DAYS = 1
+SNAP_RANGE = 7                # the Hub's "Last 7 days" range: snapshot header numbers cover this many days
 MAX_PARALLEL = 4              # queries running at once (keeps Roblox from rate limiting)
 LOOKBACK_DAYS = 30            # history pulled per metric (retention lags up to ~8 days, plus 2 x 7 day windows)
 BASE = "https://apis.roblox.com"
@@ -324,9 +328,11 @@ def _end_days(series: dict) -> dict:
             for m, pts in series.items() if pts}
 
 
-def _card_end(spec: Spec, ends: dict):
+def _card_end(spec: Spec, ends: dict, lag: int = None):
+    """Last day an Overview card uses: the newest day for that metric minus CARD_LAG_DAYS (like the Creator Hub)."""
     shared = max(ends.values()) if ends else None
-    return ends.get(spec.metric) or (shared if spec.metric in ZERO_IF_EMPTY else None)
+    e = ends.get(spec.metric) or (shared if spec.metric in ZERO_IF_EMPTY else None)
+    return e - timedelta(days=CARD_LAG_DAYS if lag is None else lag) if e else None
 
 
 def _change(cur, prev):
@@ -345,6 +351,7 @@ class Bench:
     def __init__(self, points, kind=None, genre=None, zero_pct=0.0):
         self.points = sorted(points)
         self.kind, self.genre, self.zero_pct = kind, genre, zero_pct
+        self.day = None            # the day Roblox's benchmark numbers are from (None for the static table)
 
     def at(self, pct):
         return next((v for p, v in self.points if p == pct), None)
@@ -417,7 +424,9 @@ def _parse_benchmark(data: dict, spec: Spec, day) -> "Bench | None":
         vals = {p: x * 100 for p, x in vals.items()}
     btype, genre = info.get(d, ("", None))
     kind = "similarity" if "SIMILAR" in btype else "genre" if "GENRE" in btype else "top" if "TOP" in btype else None
-    return Bench(list(vals.items()), kind, genre)
+    bench = Bench(list(vals.items()), kind, genre)
+    bench.day = d
+    return bench
 
 
 async def fetch_benchmark(session, sem, key, uid, spec: Spec, day, variant):
@@ -558,6 +567,20 @@ def _snap_tab(label, pts, end, days, fmt, weights=None) -> SnapTab:
     return SnapTab(label, fmt(c) if c is not None else "-", _change(c, p))
 
 
+def _snap_tab_line(label, pts, end, days, fmt) -> SnapTab:
+    """Creator Hub header number = mean of the plotted line over the last SNAP_RANGE days (the daily line for the
+    Daily snapshot, the rolling `days` average line for the 7 day one), compared with the 7 days before."""
+    if not pts or end is None:
+        return SnapTab(label, "-", None)
+
+    def mean_line(e):
+        vals = [v for v in (_window(pts, e - timedelta(days=i), days) for i in range(SNAP_RANGE)) if v is not None]
+        return sum(vals) / len(vals) if vals else None
+
+    c, p = mean_line(end), mean_line(end - timedelta(days=SNAP_RANGE))
+    return SnapTab(label, fmt(c) if c is not None else "-", _change(c, p))
+
+
 def build_snapshot(series: dict, extra: dict, sources: dict, weights: dict, days: int, title: str):
     """One SnapshotData: Day 1 retention per source over the last 6 days (daily values, or rolling 7 day averages)."""
     d1 = series.get(D1)
@@ -599,12 +622,15 @@ def build_snapshot(series: dict, extra: dict, sources: dict, weights: dict, days
     def last_day(pts):
         return pts[-1][0].date() if pts else None
 
+    # Hub: both snapshots say "Last 7 days", so the header is a 7 day figure in BOTH (never a single day).
+    # Ratios (retention, playtime) are one weighted 7 day number, identical in both snapshots; the counts are the
+    # mean of the plotted line (daily line / rolling 7 day line).
     tabs = [
-        _snap_tab("Day 1 retention", d1, end, days, fmt_percent, weights.get(WEIGHT_MODE[D1])),
-        _snap_tab("New users", extra.get(NEW_USERS), last_day(extra.get(NEW_USERS)), days, fmt_count),
-        _snap_tab("Average playtime", series.get("AveragePlayTimeMinutesPerDAU"), shared, days, fmt_minutes,
+        _snap_tab("Day 1 retention", d1, end, SNAP_RANGE, fmt_percent, weights.get(WEIGHT_MODE[D1])),
+        _snap_tab_line("New users", extra.get(NEW_USERS), last_day(extra.get(NEW_USERS)), days, fmt_count),
+        _snap_tab("Average playtime", series.get("AveragePlayTimeMinutesPerDAU"), shared, SNAP_RANGE, fmt_minutes,
                   weights.get(WEIGHT_MODE["AveragePlayTimeMinutesPerDAU"])),
-        _snap_tab("Daily active users", extra.get(DAU), last_day(extra.get(DAU)), days, fmt_count),
+        _snap_tab_line("Daily active users", extra.get(DAU), last_day(extra.get(DAU)), days, fmt_count),
     ]
     return SnapshotData(title, tabs, ticks, lines)
 
@@ -969,23 +995,30 @@ async def analyticsdump(interaction: discord.Interaction, link: str):
     ends = _end_days(series)
     names = ["Play", "D1", "D7", "Pay", "ARPPU", "PTR"]
 
-    def row(label, mode, days=7):
+    def row(label, mode, days=7, lag=0):
         cells = []
         for spec in OVERVIEW:
-            e = _card_end(spec, ends)
+            e = _card_end(spec, ends, lag)
             v = _window(series.get(spec.metric) or [], e, days, spec.metric in ZERO_IF_EMPTY,
                         weights.get(mode) if mode else None) if e else None
             cells.append(f"{v:7.2f}" if v is not None else "      -")
-        return f"{label:<7}" + "".join(cells)
+        return f"{label:<9}" + "".join(cells)
 
-    lines = [" " * 7 + "".join(f"{n:>7}" for n in names)]
-    lines += [row("1 day", "plain", 1), row("plain", "plain"), row("dau", "dau"), row("new", "new"),
-              row("payers", "payers"), f"{'USED':<7}" + "".join(f"{WEIGHT_MODE[s.metric]:>7}" for s in OVERVIEW)]
-    b7 = benches.get("7d", {})
-    lines.append("p50/90 " + " ".join(f"{b.at(50):.4g}/{b.at(90):.4g}" if b and b.at(50) is not None else "-"
-                                       for b in (b7.get(s.metric) for s in OVERVIEW)))
+    lines = [" " * 9 + "".join(f"{n:>7}" for n in names)]
+    for lag in sorted({0, CARD_LAG_DAYS}):
+        t = f"-{lag}d"
+        lines += [row("1day" + t, "plain", 1, lag), row("plain" + t, "plain", 7, lag), row("dau" + t, "dau", 7, lag),
+                  row("new" + t, "new", 7, lag), row("payers" + t, "payers", 7, lag)]
+    lines.append(f"{'USED':<9}" + "".join(f"{WEIGHT_MODE[s.metric]:>7}" for s in OVERVIEW) + f"   lag={CARD_LAG_DAYS}")
+    b7, b1 = benches.get("7d", {}), benches.get("daily", {})
+    for tag, bd in (("p50/90 d", b1), ("p50/90 7", b7)):
+        lines.append(f"{tag:<9}" + " ".join(f"{b.at(50):.4g}/{b.at(90):.4g}" if b and b.at(50) is not None else "-"
+                                             for b in (bd.get(s.metric) for s in OVERVIEW)))
+    lines.append("card day " + " ".join(f"{_card_end(s, ends):%m-%d}" for s in OVERVIEW if _card_end(s, ends)))
+    lines.append("bench day " + " ".join(f"{b.day:%m-%d}" if b and b.day else "static" for b in
+                                         (b1.get(s.metric) for s in OVERVIEW)))
     lines.append("kind   " + ",".join(sorted({str(b.kind) for b in b7.values()})) + f"  new_users={'ok' if extra.get(NEW_USERS) else 'MISSING'}")
-    lines.append("ends   " + " ".join(f"{ends[s.metric]:%m-%d}" for s in OVERVIEW if s.metric in ends))
+    lines.append("newest " + " ".join(f"{ends[s.metric]:%m-%d}" for s in OVERVIEW if s.metric in ends))
     if problems:
         lines.append("bench: " + problems[0][:90])
     await interaction.followup.send(f"universe `{uid}`\n```\n" + "\n".join(lines)[:1850] + "\n```", ephemeral=True)
