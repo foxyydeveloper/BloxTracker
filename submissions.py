@@ -1,8 +1,12 @@
 """Scout game submissions: /submit-game for scouts, /remove-game for the bot admin only.
 
 Every submission opens a private ticket channel named after the game. The card at the top has
-Game link / Owner Discord / Close Submission buttons. Closing (or /remove-game) saves an HTML
-transcript to TRANSCRIPT_CHANNEL_ID and DMs it to the scout before the channel is deleted.
+Game link / Owner Discord / Close Submission buttons. Closing (or /remove-game) saves a transcript
+(a PDF or tall images drawn by transcripts.py, nothing is hosted) to the #scout-transcripts channel
+and DMs it to the scout before the channel is deleted.
+
+Ticket channels go into the existing "tickets" category; when it is full (50 channels) a new
+numbered category is created, and the first category is always filled first.
 
 Submitted games are stored permanently in submitted_games.json (keyed by Roblox universe ID, so
 two different place links of the same game count as the same game).
@@ -20,16 +24,33 @@ import discord
 from discord import app_commands
 
 import utils
-from transcripts import build_transcript
-from utils import PLACE_RE, THUMBNAILS, GameStatsError, GameView, fetch_game_data, get_emoji, is_image
+from transcripts import Transcript, build_transcript
+from utils import (
+    MAX_FILES_PER_MESSAGE,
+    PLACE_RE,
+    THUMBNAILS,
+    GameStatsError,
+    GameView,
+    fetch_game_data,
+    get_emoji,
+    is_image,
+)
 
 # ------------------------------------------------------------------ config
 
 ADMIN_ID = 1546479900377223240  # <- YOUR Discord user ID (the only person who can use admin commands)
 SCOUT_ROLE_ID = 1574388698403835986  # role allowed to use /submit-game (0 = everyone; the admin can always use it)
 STAFF_ROLE_ID = 1573289357123784835  # role that can see every ticket and close them (0 = only the admin / Manage Channels)
-TICKET_CATEGORY_ID = 0  # category the ticket channels are created in (0 = no category)
-TRANSCRIPT_CHANNEL_ID = 0  # channel that receives the transcripts (0 = DM to the scout only)
+# Ticket categories: every category whose name contains this text (any capitals) is a ticket category.
+# New tickets go into the first one (top to bottom) that has room; if all are full a new one is made
+# ("Tickets 2", "Tickets 3", ...). If none exists yet, "Tickets" is created.
+TICKET_CATEGORY_NAME = "tickets"
+MAX_CHANNELS_PER_CATEGORY = 50  # Discord's limit
+# Transcripts are posted in the text channel with this name (found by name, so no ID is needed).
+TRANSCRIPT_CHANNEL_NAME = "scout-transcripts"
+TRANSCRIPT_CHANNEL_ID = 0  # optional: set an ID to force one specific channel instead of searching by name
+TRANSCRIPT_FORMAT = "pdf"  # "pdf" = one PDF file, "image" = very tall PNG image(s)
+CLOSE_REASON = "Submission closed"
 
 BASE_DIR = os.path.dirname(os.path.abspath(__file__))
 SUBMISSIONS_FILE = os.path.join(BASE_DIR, "submitted_games.json")
@@ -187,6 +208,74 @@ async def _get_channel(client, channel_id: int):
     return client.get_channel(channel_id) or await client.fetch_channel(channel_id)
 
 
+def find_transcript_channel(guild) -> Optional[discord.TextChannel]:
+    """The #scout-transcripts channel: TRANSCRIPT_CHANNEL_ID if set, else found by name
+    (an exact match first, then any text channel whose name contains it, e.g. "📄│scout-transcripts")."""
+    if TRANSCRIPT_CHANNEL_ID:
+        found = guild.get_channel(TRANSCRIPT_CHANNEL_ID)
+        if found is not None:
+            return found
+    want = TRANSCRIPT_CHANNEL_NAME.lower().lstrip("#")
+    partial = None
+    for ch in guild.text_channels:
+        name = ch.name.lower()
+        if name == want:
+            return ch
+        if partial is None and want in name:
+            partial = ch
+    return partial
+
+
+_category_lock = None
+
+
+def _get_category_lock() -> asyncio.Lock:
+    global _category_lock
+    if _category_lock is None:
+        _category_lock = asyncio.Lock()
+    return _category_lock
+
+
+def ticket_categories(guild) -> list:
+    """All ticket categories, top to bottom."""
+    want = TICKET_CATEGORY_NAME.lower()
+    return sorted((c for c in guild.categories if want in c.name.lower()), key=lambda c: c.position)
+
+
+async def pick_ticket_category(guild, force_new: bool = False) -> Optional[discord.CategoryChannel]:
+    """The first ticket category with room. If every one is full (or none exists) a new one is made
+    right below the last one. Returns None only if a category can't be created (then no category is used)."""
+    cats = ticket_categories(guild)
+    if not force_new:
+        for cat in cats:
+            if len(cat.channels) < MAX_CHANNELS_PER_CATEGORY:
+                return cat
+    try:
+        if cats:
+            base = re.sub(r"\s*\d+\s*$", "", cats[0].name).strip() or cats[0].name
+            taken = {c.name.lower() for c in guild.categories}
+            n = len(cats) + 1
+            while f"{base} {n}".lower() in taken:
+                n += 1
+            return await guild.create_category(
+                f"{base} {n}",
+                overwrites=cats[0].overwrites,
+                position=cats[-1].position + 1,
+                reason="Ticket category full, making the next one",
+            )
+        return await guild.create_category(
+            TICKET_CATEGORY_NAME.title(),
+            overwrites={
+                guild.default_role: discord.PermissionOverwrite(view_channel=False),
+                guild.me: discord.PermissionOverwrite(view_channel=True, manage_channels=True, send_messages=True),
+            },
+            reason="First ticket category",
+        )
+    except discord.HTTPException as e:
+        print(f"[submit] couldn't create a ticket category: {e!r}")
+        return None
+
+
 # ------------------------------------------------------------ the ticket card
 
 
@@ -306,21 +395,36 @@ class SubmissionView(GameView):
             self.add_item(item)
 
 
+def _files(t: Transcript) -> list:
+    """Fresh discord.File objects (a File can only be sent once, and we send to two places)."""
+    return [discord.File(BytesIO(data), filename=name) for name, data in t.files]
+
+
 class TranscriptView(discord.ui.LayoutView):
-    def __init__(self, rec: Optional[dict], channel_name: str, closed_by, count: int, filename: str):
+    """The 'Ticket Closed' card posted in #scout-transcripts, with the transcript attached."""
+
+    def __init__(self, rec: Optional[dict], channel_name: str, closed_by, t: Transcript, reason: str, names: list):
         super().__init__()
-        lines = [f"## 🧾 Transcript: {discord.utils.escape_markdown(rec['name']) if rec else channel_name}"]
+        opened = int(t.opened_at.timestamp()) if t.opened_at else int(t.closed_at.timestamp())
+        lines = [f"## 🧾 Ticket Closed", f"**Ticket Name**\n{discord.utils.escape_markdown(channel_name)}"]
         if rec:
-            lines.append(f"**Scout:** <@{rec['scout_id']}>  •  **Deal:** {rec['deal']}")
-            lines.append(f"**Game:** {rec['link']}")
-        lines.append(f"**Closed by:** {closed_by.mention}  •  **Messages:** {count}  •  <t:{int(time.time())}:f>")
-        self.add_item(
-            discord.ui.Container(
-                discord.ui.TextDisplay("\n".join(lines)),
-                discord.ui.File(f"attachment://{filename}"),
-                accent_colour=discord.Colour(0x57F287),
-            )
-        )
+            lines.append(f"**Ticket Author**\n<@{rec['scout_id']}>")
+        lines.append(f"**Closed By**\n{closed_by.mention}")
+        lines.append(f"**Open Date**\n<t:{opened}:f>")
+        lines.append(f"**Close Date**\n<t:{int(t.closed_at.timestamp())}:f>")
+        if rec:
+            lines.append(f"**Game**\n{discord.utils.escape_markdown(rec['name'])} • {rec['deal']}\n{rec['link']}")
+        lines.append(f"**Ticket Close Reason**\n{reason}")
+        counts = sorted(t.authors.items(), key=lambda kv: (not kv[1][2], -kv[1][1]))  # staff first, then busiest
+        if counts:
+            rows = [f"[ {n} ] - <@{uid}>" for uid, (_name, n, _staff) in counts[:15]]
+            lines.append(f"**Message Count** ({t.count} total)\n" + "\n".join(rows))
+        container = discord.ui.Container(discord.ui.TextDisplay("\n".join(lines)), accent_colour=discord.Colour(0xF1C40F))
+        if t.kind == "image":
+            container.add_item(discord.ui.MediaGallery(*[discord.MediaGalleryItem(f"attachment://{n}") for n in names[:10]]))
+        else:
+            container.add_item(discord.ui.File(f"attachment://{names[0]}"))
+        self.add_item(container)
 
 
 # --------------------------------------------------------- ticket lifecycle
@@ -350,16 +454,26 @@ async def create_ticket(interaction: discord.Interaction, uid: str, game_name: s
     admin = guild.get_member(ADMIN_ID) if ADMIN_ID else None
     if admin:
         overwrites[admin] = can_talk
-    category = guild.get_channel(TICKET_CATEGORY_ID) if TICKET_CATEGORY_ID else None
-    if not isinstance(category, discord.CategoryChannel):
-        category = None
-    return await guild.create_text_channel(
-        name=ticket_name(game_name, uid),
-        category=category,
-        overwrites=overwrites,
-        topic=f"Game submission • universe {uid} • scout {interaction.user.id}",
-        reason=f"Game submission by {interaction.user}",
-    )
+
+    async def make(category):
+        return await guild.create_text_channel(
+            name=ticket_name(game_name, uid),
+            category=category,
+            overwrites=overwrites,
+            topic=f"Game submission • universe {uid} • scout {interaction.user.id}",
+            reason=f"Game submission by {interaction.user}",
+        )
+
+    # One at a time, so two scouts submitting together can't both take the last free slot.
+    async with _get_category_lock():
+        category = await pick_ticket_category(guild)
+        try:
+            return await make(category)
+        except discord.HTTPException as e:
+            if category is None or e.status != 400:
+                raise
+            # our count of the category was out of date and it really is full: use the next one
+            return await make(await pick_ticket_category(guild, force_new=True))
 
 
 async def close_ticket(client, channel, closed_by, uid: Optional[str]):
@@ -376,39 +490,56 @@ async def close_ticket(client, channel, closed_by, uid: Optional[str]):
 
 async def _close_ticket(client, channel, closed_by, uid: Optional[str]):
     rec = _games.get(uid) if uid else None
+    guild = channel.guild
     try:
-        data, count = await build_transcript(channel)
+        t = await build_transcript(
+            channel,
+            staff_role_id=STAFF_ROLE_ID,
+            admin_id=ADMIN_ID,
+            closed_by=closed_by,
+            reason=CLOSE_REASON,
+            fmt=TRANSCRIPT_FORMAT,
+            size_limit=int(guild.filesize_limit * 0.9),
+        )
+    except ValueError:
+        return False, "The transcript is too big to upload to Discord, so the channel was left open."
     except Exception as e:
         print(f"[submit] transcript for #{channel.name} failed: {e!r}")
         return False, "Couldn't build the transcript, so the channel was left open."
 
-    if len(data) > channel.guild.filesize_limit:
-        return False, "The transcript is too big to upload to Discord, so the channel was left open."
-    filename = f"transcript-{channel.name}.html"[:80]
+    names = [name for name, _ in t.files]
     delivered = False
-    if TRANSCRIPT_CHANNEL_ID:
+    log = find_transcript_channel(guild)
+    if log is None:
+        print(f"[submit] no channel named #{TRANSCRIPT_CHANNEL_NAME} found in {guild.name}")
+    else:
         try:
-            log = await _get_channel(client, TRANSCRIPT_CHANNEL_ID)
+            chunks = [_files(t)[i : i + MAX_FILES_PER_MESSAGE] for i in range(0, len(names), MAX_FILES_PER_MESSAGE)]
             await log.send(
-                view=TranscriptView(rec, channel.name, closed_by, count, filename),
-                files=[discord.File(BytesIO(data), filename=filename)],
+                view=TranscriptView(rec, channel.name, closed_by, t, CLOSE_REASON, names),
+                files=chunks[0],
                 allowed_mentions=discord.AllowedMentions.none(),
             )
+            for extra in chunks[1:]:  # more than 10 image parts: the rest follow in plain messages
+                await log.send(files=extra)
             delivered = True
         except Exception as e:
-            print(f"[submit] couldn't post transcript to {TRANSCRIPT_CHANNEL_ID}: {e!r}")
+            print(f"[submit] couldn't post transcript to #{log.name}: {e!r}")
     if rec:
         try:
             scout = await client.fetch_user(rec["scout_id"])
+            files = _files(t)
             await scout.send(
-                f"📄 Transcript of your submission **{rec['name']}** (open the file in a browser).",
-                file=discord.File(BytesIO(data), filename=filename),
+                f"📄 Transcript of your submission **{rec['name']}**.", files=files[:MAX_FILES_PER_MESSAGE]
             )
             delivered = True
         except discord.HTTPException:
             pass  # DMs closed: fine as long as the log channel got it
     if not delivered:
-        return False, "I couldn't deliver the transcript (set TRANSCRIPT_CHANNEL_ID or have the scout open DMs), so the channel was left open."
+        return False, (
+            f"I couldn't deliver the transcript (make a text channel called #{TRANSCRIPT_CHANNEL_NAME} "
+            "that I can post in, or have the scout open DMs), so the channel was left open."
+        )
 
     if rec:
         async with _get_lock():
@@ -559,13 +690,23 @@ async def transcript(interaction: discord.Interaction):
     if not can_manage(interaction.user, rec):
         return await interaction.response.send_message("Only the scout or staff can get the transcript.", ephemeral=True)
     await interaction.response.defer(ephemeral=True)
-    data, count = await build_transcript(interaction.channel)
-    if len(data) > interaction.guild.filesize_limit:
+    try:
+        t = await build_transcript(
+            interaction.channel,
+            staff_role_id=STAFF_ROLE_ID,
+            admin_id=ADMIN_ID,
+            closed_by=interaction.user,
+            reason="Transcript requested (ticket still open)",
+            fmt=TRANSCRIPT_FORMAT,
+            size_limit=int(interaction.guild.filesize_limit * 0.9),
+        )
+    except ValueError:
         return await interaction.followup.send("That transcript is too big to upload to Discord.", ephemeral=True)
+    except Exception as e:
+        print(f"[submit] /transcript failed: {e!r}")
+        return await interaction.followup.send("Couldn't build the transcript.", ephemeral=True)
     await interaction.followup.send(
-        f"📄 {count} messages saved.",
-        file=discord.File(BytesIO(data), filename=f"transcript-{interaction.channel.name}.html"),
-        ephemeral=True,
+        f"📄 {t.count} messages saved.", files=_files(t)[:MAX_FILES_PER_MESSAGE], ephemeral=True
     )
 
 

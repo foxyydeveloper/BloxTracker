@@ -142,13 +142,13 @@ class _Gate:
 
 # name -> (start interval, fastest, slowest) in seconds between requests
 _GATES = {
-    "explore": _Gate(0.25, 0.12, 6),
-    "search": _Gate(0.8, 0.5, 20),
-    "games": _Gate(0.15, 0.06, 4),
-    "thumbs": _Gate(0.2, 0.1, 4),
-    "groups": _Gate(0.3, 0.15, 6),
-    "users": _Gate(0.3, 0.15, 6),
-    "other": _Gate(0.3, 0.15, 6),
+    "explore": _Gate(0.15, 0.06, 6),
+    "search": _Gate(0.5, 0.25, 20),
+    "games": _Gate(0.1, 0.03, 4),
+    "thumbs": _Gate(0.12, 0.05, 4),
+    "groups": _Gate(0.2, 0.08, 6),
+    "users": _Gate(0.2, 0.08, 6),
+    "other": _Gate(0.2, 0.08, 6),
 }
 _GATE_HOSTS = (
     ("explore-api", "explore"),

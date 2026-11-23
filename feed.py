@@ -54,34 +54,34 @@ def _validate_feeds():
 _validate_feeds()
 FEED_KEYWORDS = [k for feed in FEEDS for k in feed.get("keywords", ())]
 
-SCAN_GAP_SECONDS = 10  # pause between scans (the next scan starts this long after the last one ENDS)
-POSTS_PER_CYCLE = 10  # max new games posted per channel per scan
+SCAN_GAP_SECONDS = 5  # pause between scans (the next scan starts this long after the last one ENDS)
+POSTS_PER_CYCLE = 25  # max new games posted per channel per scan
 MIN_POSTS_PER_SCAN = 3  # aim for at least this many posts per scan (see REQUIRE_DISCORD)
-REQUIRE_DISCORD = False  # True = ONLY post games that have a Discord link
-POST_DELAY = 0.3  # seconds between Discord posts to the same channel
-MAX_REMEMBERED = 2000  # posted games remembered per channel
+REQUIRE_DISCORD = True  # True = ONLY post games that have a Discord link
+POST_DELAY = 0.2  # seconds between Discord posts to the same channel
+MAX_REMEMBERED = 5000  # posted games remembered per channel
 
-MAX_SORTS = 30  # chart sorts read per variant (Roblox caps each sort at ~100 games)
-VARIANTS_PER_SCAN = 3  # chart variants (device/country) read in parallel each scan
-SORT_CONCURRENCY = 6  # chart sorts read at the same time (utils.py paces each API on its own)
-KEYWORDS_PER_CYCLE = 12  # general keyword searches per scan (rotates through SEARCH_KEYWORDS)
-PRIORITY_PER_CYCLE = 4  # "new game" searches per scan (rotates through PRIORITY_KEYWORDS)
-SEARCH_CONCURRENCY = 3  # keyword searches running at the same time
-RATE_LIMIT_COOLDOWN = 60  # after search gets a 429, skip searches this long; doubles on each repeat
-MAX_COOLDOWN = 300  # ...but never longer than 5 minutes
+MAX_SORTS = 60  # chart sorts read per variant (Roblox caps each sort at ~100 games)
+VARIANTS_PER_SCAN = 6  # chart variants (device/country) read in parallel each scan
+SORT_CONCURRENCY = 10  # chart sorts read at the same time (utils.py paces each API on its own)
+KEYWORDS_PER_CYCLE = 30  # general keyword searches per scan (rotates through SEARCH_KEYWORDS)
+PRIORITY_PER_CYCLE = 8  # "new game" searches per scan (rotates through PRIORITY_KEYWORDS)
+SEARCH_CONCURRENCY = 5  # keyword searches running at the same time
+RATE_LIMIT_COOLDOWN = 30  # after search gets a 429, skip searches this long; doubles on each repeat
+MAX_COOLDOWN = 120  # ...but never longer than 5 minutes
 
 DETAILS_CHUNK = 50  # Roblox rejects more than 50 universe IDs per request
-DETAILS_REQUEST_BUDGET = 80  # max details requests per scan
-DETAILS_CONCURRENCY = 4  # details requests at the same time
-MAX_DISCORD_CHECKS = 150  # games checked for a Discord link per scan
-CHECK_WORKERS = 8  # Discord checks running at the same time
-STRIKE_LIMIT = 10  # this many rate-limited checks in a row ends the scan's checking
-NO_DISCORD_TTL = 24 * 3600  # a game found without a Discord link is not re-checked for this long
+DETAILS_REQUEST_BUDGET = 200  # max details requests per scan
+DETAILS_CONCURRENCY = 8  # details requests at the same time
+MAX_DISCORD_CHECKS = 500  # games checked for a Discord link per scan
+CHECK_WORKERS = 16  # Discord checks running at the same time
+STRIKE_LIMIT = 25  # this many rate-limited checks in a row ends the scan's checking
+NO_DISCORD_TTL = 6 * 3600  # a game found without a Discord link is not re-checked for this long
 HAS_DISCORD_TTL = 24 * 3600  # a Discord link found for a game is reused for this long
 PENDING_TTL = 30 * 60  # matches that couldn't be checked yet (rate limit / check budget) are retried this long
-MAX_PENDING = 300
-NONMATCH_TTL_NEW = 120  # a game under 3 days old that matches no feed yet is looked at again after this long
-NONMATCH_TTL = 600  # older games that match no feed yet: looked at again after this long
+MAX_PENDING = 1000
+NONMATCH_TTL_NEW = 60  # a game under 3 days old that matches no feed yet is looked at again after this long
+NONMATCH_TTL = 300  # older games that match no feed yet: looked at again after this long
 
 # Used even if Roblox's list of sorts can't be read
 FALLBACK_SORTS = ["top-trending", "up-and-coming", "top-playing-now", "top-revisited", "fun-with-friends"]
@@ -104,6 +104,8 @@ PRIORITY_KEYWORDS = [
     "new", "[new]", "update", "[update]", "beta", "alpha", "early access", "release",
     "just released", "new game", "2026", "codes", "free", "v1", "demo", "test", "playtest", "wip",
     "unreleased", "launch", "official", "grand opening", "day 1", "soon", "fresh",
+    "discord", "join our discord", "community", "server", "group", "[free]", "[2026]", "reborn",
+    "remake", "classic", "revamp", "v2", "chapter 1", "season 1", "event", "[event]",
 ]
 PRIORITY_KEYWORDS = list(dict.fromkeys(FEED_KEYWORDS + PRIORITY_KEYWORDS))  # your feed keywords get searched too
 
@@ -692,6 +694,8 @@ async def _post_all(bot, selected: list, datas: dict, posted: dict):
             if not data:
                 entry["errors"].append("missing data")
                 continue
+            if REQUIRE_DISCORD and not data["links"].get("discord"):
+                continue  # the full lookup found no Discord after all: never post it
             try:
                 await send_game(bot, entry["channel_id"], data)
             except Exception as e:
