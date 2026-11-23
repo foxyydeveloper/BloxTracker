@@ -25,9 +25,9 @@ from utils import PLACE_RE, THUMBNAILS, GameStatsError, GameView, fetch_game_dat
 
 # ------------------------------------------------------------------ config
 
-ADMIN_ID = 0  # <- YOUR Discord user ID (the only person who can use admin commands)
-SCOUT_ROLE_ID = 0  # role allowed to use /submit-game (0 = everyone; the admin can always use it)
-STAFF_ROLE_ID = 0  # role that can see every ticket and close them (0 = only the admin / Manage Channels)
+ADMIN_ID = 1546479900377223240  # <- YOUR Discord user ID (the only person who can use admin commands)
+SCOUT_ROLE_ID = 1574388698403835986  # role allowed to use /submit-game (0 = everyone; the admin can always use it)
+STAFF_ROLE_ID = 1573289357123784835  # role that can see every ticket and close them (0 = only the admin / Manage Channels)
 TICKET_CATEGORY_ID = 0  # category the ticket channels are created in (0 = no category)
 TRANSCRIPT_CHANNEL_ID = 0  # channel that receives the transcripts (0 = DM to the scout only)
 
