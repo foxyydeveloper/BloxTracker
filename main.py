@@ -1,33 +1,54 @@
 import asyncio
 import os
-import time
 import traceback
 
 import discord
 from discord import app_commands
 from discord.ext import commands
 
-from Analytics import register as register_analytics
 from feed import format_report, run_cycle, start_feed
 from utils import (
     MAX_LOG_IMAGES,
     GameStatsError,
     build_game_log,
+    check_cookie,
+    close_session,
     fetch_game_data,
     get_game_stats,
     is_image,
-    check_cookie,
     load_emojis,
 )
 
-intents = discord.Intents.default()
-intents.message_content = True  # needed to read image attachments you upload
-bot = commands.Bot(command_prefix=commands.when_mentioned, intents=intents)
-register_analytics(bot)  # /analytics and /analyticstest (see analytics.py)
-
 PER_MESSAGE_LIMIT = 10  # Discord's max attachments per message
-START_TIMEOUT = 60      # seconds to wait for the first upload
-IDLE_TIMEOUT = 30       # seconds to wait for a follow-up message after a full one
+START_TIMEOUT = 60  # seconds to wait for the first upload
+IDLE_TIMEOUT = 30  # seconds to wait for a follow-up message after a full one
+
+
+class BloxBot(commands.Bot):
+    def __init__(self):
+        intents = discord.Intents.default()
+        intents.message_content = True  # needed to read "skip" and image uploads in /log
+        super().__init__(command_prefix=commands.when_mentioned, intents=intents)
+        self._cookie_checked = False
+
+    async def setup_hook(self):
+        # Sync once at startup (on_ready can fire many times and syncing there is rate limited)
+        await self.tree.sync()
+        start_feed(self)
+
+    async def on_ready(self):
+        print(f"Logged in as {self.user}")
+        await load_emojis(self)  # finds :DISCORD: / :ROBLOX: by name
+        if not self._cookie_checked:
+            self._cookie_checked = True
+            await check_cookie()  # prints if the Roblox cookie works
+
+    async def close(self):
+        await close_session()
+        await super().close()
+
+
+bot = BloxBot()
 
 
 async def collect_images(interaction: discord.Interaction) -> list:
@@ -55,20 +76,6 @@ async def collect_images(interaction: discord.Interaction) -> list:
     return images[:MAX_LOG_IMAGES]
 
 
-@bot.event
-async def setup_hook():
-    # Sync once at startup (on_ready can fire many times and syncing there is rate limited)
-    await bot.tree.sync()
-    start_feed(bot)  # begins the auto game feed (see feed.py)
-
-
-@bot.event
-async def on_ready():
-    print(f"Logged in as {bot.user}")
-    await load_emojis(bot)  # finds :DISCORD: / :ROBLOX: by name
-    await check_cookie()  # prints if the Roblox cookie works
-
-
 @bot.tree.error
 async def on_app_command_error(interaction: discord.Interaction, error: app_commands.AppCommandError):
     # Show errors in the console AND to the user instead of silently hanging
@@ -93,11 +100,11 @@ async def ping(interaction: discord.Interaction):
 async def stats(interaction: discord.Interaction, link: str):
     await interaction.response.defer()
     try:
-        embeds, view = await get_game_stats(link)
+        view = await get_game_stats(link)
     except GameStatsError as e:
         await interaction.followup.send(str(e), ephemeral=True)
         return
-    await interaction.followup.send(embeds=embeds, view=view)
+    await interaction.followup.send(view=view)
 
 
 @bot.tree.command(name="feedscan", description="Run a game feed scan now (admins only)")
@@ -118,14 +125,11 @@ async def feedscan(interaction: discord.Interaction, post: bool = False):
 @app_commands.describe(link="The Roblox game link")
 async def log(interaction: discord.Interaction, link: str):
     await interaction.response.defer(ephemeral=True)
-    t0 = time.perf_counter()
-
     try:
         data = await fetch_game_data(link, with_links=True)
     except GameStatsError as e:
         await interaction.followup.send(str(e), ephemeral=True)
         return
-    print(f"[log] fetched game data in {time.perf_counter() - t0:.1f}s")
 
     await interaction.followup.send(
         f"📸 Send your images now in this channel (up to {MAX_LOG_IMAGES}).\n"
@@ -134,14 +138,12 @@ async def log(interaction: discord.Interaction, link: str):
         ephemeral=True,
     )
     images = await collect_images(interaction)
-    print(f"[log] collected {len(images)} image(s) at {time.perf_counter() - t0:.1f}s")
 
     try:
         view, files = await build_game_log(data, images)
     except GameStatsError as e:
         await interaction.followup.send(str(e), ephemeral=True)
         return
-    print(f"[log] downloaded images at {time.perf_counter() - t0:.1f}s")
 
     try:
         await interaction.followup.send(view=view, files=files)
@@ -152,8 +154,11 @@ async def log(interaction: discord.Interaction, link: str):
             ephemeral=True,
         )
         return
-    print(f"[log] posted at {time.perf_counter() - t0:.1f}s")
     await interaction.edit_original_response(content="Logged ✅")
 
 
-bot.run(os.getenv("DISCORD_TOKEN"))
+if __name__ == "__main__":
+    token = os.getenv("DISCORD_TOKEN")
+    if not token:
+        raise SystemExit("Set the DISCORD_TOKEN environment variable first.")
+    bot.run(token)

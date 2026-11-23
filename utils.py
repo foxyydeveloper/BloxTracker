@@ -1,49 +1,54 @@
+"""Roblox lookups and Discord layouts shared by the slash commands and the game feed."""
+
 import asyncio
 import os
 import re
 import time
+from collections import deque
 from datetime import datetime, timezone
+from functools import lru_cache
 from io import BytesIO
 
 import aiohttp
 import discord
+from PIL import Image, ImageChops, ImageDraw, ImageFilter
+
+# ------------------------------------------------------------------ config
 
 PLACE_RE = re.compile(r"roblox\.com/(?:[a-z]{2}/)?games/(\d+)")
-
-MAX_LOG_IMAGES = 20
-STATS_THUMBNAILS = 4  # game thumbnails shown on /stats: 0 = none, 1 = one big image, 2-4 = image grid
-GALLERY_LIMIT = 10  # Discord allows max 10 items per media gallery
-MAX_FILES_PER_MESSAGE = 10  # Discord allows max 10 attachments per message
-SEPARATOR_WIDTH = 120  # wide neon divider between joined images
-
-IMAGE_EXTS = (".png", ".jpg", ".jpeg", ".gif", ".webp")
-
-SOCIAL_EMOJIS = {
-    "discord": "💬",
-    "youtube": "▶️",
-    "twitter": "🐦",
-    "facebook": "📘",
-    "twitch": "🟣",
-    "guilded": "🛡️",
-}
-
-# Custom emojis used on the /log + feed buttons. key -> (emoji name, fallback if not found).
-# The bot looks them up by name (case-insensitive) among the emojis of every server it is in
-# AND its own application emojis (Developer Portal > your app > Emojis).
-EMOJI_SPEC = {
-    "discord": (("DISCORD",), "💬"),
-    "roblox": (("ROBLOX",), "🎮"),
-}
-_EMOJIS = {}
-
 # discord.gg/abc, discord.com/invite/abc, discordapp.com/invite/abc (with or without https://)
 DISCORD_RE = re.compile(
     r"(?:https?://)?(?:www\.)?(?:discord\.gg|discord(?:app)?\.com/invite)/([A-Za-z0-9-]{2,32})",
     re.I,
 )
+IMAGE_EXTS = (".png", ".jpg", ".jpeg", ".gif", ".webp")
+
+MAX_LOG_IMAGES = 20
+THUMBNAILS = 4  # game screenshots shown on /stats and in the feed (0 = none)
+GALLERY_LIMIT = 10  # Discord allows max 10 items per media gallery
+MAX_FILES_PER_MESSAGE = 10  # Discord allows max 10 attachments per message
+MAX_DISCORD_BUTTONS = 5  # Discord allows max 5 buttons per row
+SEPARATOR_WIDTH = 120  # width of the neon divider between joined images
+
+REQUEST_TIMEOUT = 15  # seconds per Roblox request
+GAME_TTL = 60  # repeated lookups of the same game reuse the result for this long
+DAY = 24 * 3600  # group info, social links and owner bios are cached for a day
+
+# Custom emojis used on the link buttons: key -> (emoji name, fallback if not found).
+# They are looked up by name (case-insensitive) in every server the bot is in AND in the bot's
+# own application emojis (Developer Portal > your app > Emojis).
+EMOJI_SPEC = {
+    "discord": ("DISCORD", "💬"),
+    "roblox": ("ROBLOX", "🎮"),
+}
+_EMOJIS = {}
 
 
 class GameStatsError(Exception):
+    pass
+
+
+class RateLimited(GameStatsError):
     pass
 
 
@@ -51,48 +56,54 @@ def is_image(att) -> bool:
     return (att.content_type or "").startswith("image/") or att.filename.lower().endswith(IMAGE_EXTS)
 
 
-# ---------------------------------------------------------------- helpers
-
-LAST_WARNINGS = []  # recent problems from optional lookups, shown by /feedscan
-
-CACHE_TTL = 60  # seconds: repeated lookups of the same game reuse the result
-_CACHE = {}
-_GROUP_CACHE = {}  # group id -> (time, info), groups rarely change
-GROUP_TTL = 24 * 3600  # group info, social links and owner bios are cached for 24 hours
+# ----------------------------------------------------------------- caching
 
 
-class RateLimited(GameStatsError):
-    pass
+class TTLCache:
+    """A dict whose entries expire, with a size cap. get() returns None on a miss."""
+
+    def __init__(self, ttl: float, max_size: int):
+        self.ttl = ttl
+        self.max_size = max_size
+        self._data = {}
+
+    def get(self, key):
+        hit = self._data.get(key)
+        if hit and time.monotonic() - hit[0] < self.ttl:
+            return hit[1]
+        return None
+
+    def put(self, key, value):
+        if len(self._data) >= self.max_size:
+            now = time.monotonic()
+            self._data = {k: v for k, v in self._data.items() if now - v[0] < self.ttl}
+            if len(self._data) >= self.max_size:
+                self._data.clear()
+        self._data[key] = (time.monotonic(), value)
 
 
-def _warn(msg: str):
+_GAME_CACHE = TTLCache(GAME_TTL, 200)
+_SOCIAL_CACHE = TTLCache(DAY, 5000)  # ("game" | "group", id) -> social link entries
+_GROUP_CACHE = TTLCache(DAY, 5000)  # group id -> group info
+_BIO_CACHE = TTLCache(DAY, 5000)  # user id -> profile bio
+_warned_no_cookie = False
+
+LAST_WARNINGS = deque(maxlen=50)  # recent problems from optional lookups, shown by /feedscan
+
+
+def warn(msg: str):
     print(msg)
     LAST_WARNINGS.append(msg)
-    del LAST_WARNINGS[:-50]
 
 
-def _cache_get(key):
-    hit = _CACHE.get(key)
-    if hit and time.monotonic() - hit[0] < CACHE_TTL:
-        return hit[1]
-    return None
+# ------------------------------------------------------------ http + pacing
+
+LAST_429 = 0.0  # monotonic time of the last "too many requests" answer from Roblox
+RATE_LIMIT_COUNT = 0  # how many 429s so far (lets callers tell if THEIR requests got limited)
 
 
-def _cache_put(key, value):
-    now = time.monotonic()
-    if len(_CACHE) >= 200:
-        for k in [k for k, (t, _) in _CACHE.items() if now - t >= CACHE_TTL]:
-            del _CACHE[k]
-        if len(_CACHE) >= 200:
-            _CACHE.clear()
-    _CACHE[key] = (now, value)
-
-
-def _retry_after(resp) -> float:
-    try:
-        return max(1.0, float(resp.headers.get("Retry-After", 3)))
-    except (TypeError, ValueError):
-        return 3.0
+def recently_rate_limited(seconds: float = 20) -> bool:
+    return time.monotonic() - LAST_429 < seconds
 
 
 class _Gate:
@@ -139,16 +150,20 @@ _GATES = {
     "users": _Gate(0.3, 0.15, 6),
     "other": _Gate(0.3, 0.15, 6),
 }
+_GATE_HOSTS = (
+    ("explore-api", "explore"),
+    ("search-api", "search"),
+    ("//games.roblox.com", "games"),
+    ("//thumbnails.roblox.com", "thumbs"),
+    ("//groups.roblox.com", "groups"),
+    ("//users.roblox.com", "users"),
+)
 
 
 def _gate_for(url: str) -> _Gate:
-    if "explore-api" in url:
-        return _GATES["explore"]
-    if "search-api" in url:
-        return _GATES["search"]
-    for name in ("games", "thumbnails", "groups", "users"):
-        if f"//{name}.roblox.com" in url:
-            return _GATES["thumbs" if name == "thumbnails" else name]
+    for needle, name in _GATE_HOSTS:
+        if needle in url:
+            return _GATES[name]
     return _GATES["other"]
 
 
@@ -157,14 +172,43 @@ def gate_report() -> str:
     return ", ".join(f"{k} {g.interval:.2f}s" for k, g in _GATES.items() if k != "other")
 
 
-async def _request(session, url, params=None, headers=None):
+_session = None
+
+
+def get_session() -> aiohttp.ClientSession:
+    """One shared session, so connections to Roblox are reused instead of reopened per request.
+    The dummy cookie jar keeps cookies Roblox sets from leaking into later requests."""
+    global _session
+    if _session is None or _session.closed:
+        _session = aiohttp.ClientSession(
+            timeout=aiohttp.ClientTimeout(total=REQUEST_TIMEOUT),
+            connector=aiohttp.TCPConnector(limit=40, ttl_dns_cache=300),
+            cookie_jar=aiohttp.DummyCookieJar(),
+        )
+    return _session
+
+
+async def close_session():
+    if _session is not None and not _session.closed:
+        await _session.close()
+
+
+def _retry_after(resp) -> float:
+    try:
+        return max(1.0, float(resp.headers.get("Retry-After", 3)))
+    except (TypeError, ValueError):
+        return 3.0
+
+
+async def request_json(url: str, headers: dict = None):
     """GET json, paced per API by an adaptive gate. On HTTP 429 the gate slows down, honours
     Retry-After (up to 15s) and the request is retried up to twice."""
     global LAST_429, RATE_LIMIT_COUNT
     gate = _gate_for(url)
+    session = get_session()
     for attempt in (1, 2, 3):
         await gate.wait()
-        async with session.get(url, params=params, headers=headers) as r:
+        async with session.get(url, headers=headers) as r:
             if r.status == 429:
                 LAST_429 = time.monotonic()
                 RATE_LIMIT_COUNT += 1
@@ -178,22 +222,20 @@ async def _request(session, url, params=None, headers=None):
             return await r.json()
 
 
-async def _get_json(session, url, **params):
-    return await _request(session, url, params=params or None)
-
-
-async def _safe_json(session, url, label, headers=None):
+async def safe_json(url: str, label: str, headers: dict = None) -> dict:
     """Optional lookups must never break a command: return {} on any failure."""
     try:
-        return await _request(session, url, headers=headers)
+        return await request_json(url, headers)
     except RateLimited as e:
-        _warn(f"[{label}] {e}")
+        warn(f"[{label}] {e}")
     except aiohttp.ClientResponseError as e:
-        _warn(f"[{label}] HTTP {e.status}")
+        warn(f"[{label}] HTTP {e.status}")
     except Exception as e:
-        _warn(f"[{label}] failed: {e}")
+        warn(f"[{label}] failed: {e}")
     return {}
 
+
+# ------------------------------------------------------------ roblox cookie
 
 ROBLOX_WARNING_PREFIX = (
     "_|WARNING:-DO-NOT-SHARE-THIS.--Sharing-this-will-allow-someone-to-log-in-as-you-"
@@ -201,6 +243,7 @@ ROBLOX_WARNING_PREFIX = (
 )
 
 
+@lru_cache(maxsize=1)
 def _roblox_cookie():
     """ROBLOX_COOKIE env var, or else the contents of roblox_cookie.txt next to this file.
 
@@ -226,25 +269,38 @@ def _roblox_cookie():
     return cookie
 
 
-async def _get_social_links(session, universe_id):
-    # Social links are optional, so never let a failure here break a command.
-    # Roblox may require a logged-in session for this endpoint (401 otherwise).
+def _cookie_headers():
     cookie = _roblox_cookie()
-    headers = {"Cookie": f".ROBLOSECURITY={cookie}"} if cookie else {}
-    url = f"https://games.roblox.com/v1/games/{universe_id}/social-links/list"
+    return {"Cookie": f".ROBLOSECURITY={cookie}"} if cookie else None
+
+
+async def check_cookie():
+    """Startup self-test: prints whether the Roblox cookie is loaded and accepted."""
+    headers = _cookie_headers()
+    if not headers:
+        print("[cookie] NOT FOUND. Set ROBLOX_COOKIE or create roblox_cookie.txt next to main.py")
+        return
+    print(f"[cookie] loaded ({len(_roblox_cookie())} characters; a full cookie is roughly 750+)")
     try:
-        return await _request(session, url, headers=headers)
-    except aiohttp.ClientResponseError as e:
-        print(f"[social-links] HTTP {e.status} (401 = needs ROBLOX_COOKIE)")
+        async with get_session().get("https://users.roblox.com/v1/users/authenticated", headers=headers) as r:
+            if r.status == 200:
+                print(f"[cookie] OK, logged in as {(await r.json()).get('name')}")
+            else:
+                print(f"[cookie] REJECTED by Roblox (HTTP {r.status}). Get a fresh cookie, and don't log out of that account.")
     except Exception as e:
-        print(f"[social-links] failed: {e}")
-    return {"data": []}
+        print(f"[cookie] couldn't test it: {e}")
+
+
+# ----------------------------------------------------------------- helpers
+
+
+def parse_iso(iso: str) -> datetime:
+    """Roblox timestamps ('2024-01-02T03:04:05.1234567Z') -> aware UTC datetime."""
+    return datetime.fromisoformat(re.sub(r"\.\d+", "", iso).replace("Z", "+00:00")).astimezone(timezone.utc)
 
 
 def _ts(iso: str) -> str:
-    iso = re.sub(r"\.\d+", "", iso).replace("Z", "+00:00")
-    dt = datetime.fromisoformat(iso).astimezone(timezone.utc)
-    return f"<t:{int(dt.timestamp())}:D>"
+    return f"<t:{int(parse_iso(iso).timestamp())}:D>"
 
 
 def _genre_text(game: dict) -> str:
@@ -253,16 +309,15 @@ def _genre_text(game: dict) -> str:
     return f"{genre} / {subgenre}" if subgenre else genre
 
 
-def _short(name: str, limit: int = 25) -> str:
-    """Keeps long owner names from blowing up a button."""
-    name = (name or "").strip()
-    return name if len(name) <= limit else name[: limit - 1].rstrip() + "…"
+def _game_url(game: dict) -> str:
+    return f"https://www.roblox.com/games/{game['rootPlaceId']}"
 
 
-# ----------------------------------------------------------------- emojis
+# ------------------------------------------------------------------ emojis
+
 
 async def load_emojis(bot):
-    """Finds the DISCORD / ROBLOX / X emojis by name. Safe to call many times."""
+    """Finds the DISCORD / ROBLOX emojis by name. Safe to call many times."""
     pool = list(bot.emojis)  # emojis from the servers the bot is in
     try:
         pool += await bot.fetch_application_emojis()  # emojis uploaded to the bot itself
@@ -271,11 +326,11 @@ async def load_emojis(bot):
     by_name = {}
     for e in pool:
         by_name.setdefault(e.name.lower(), e)
-    for key, (names, _fallback) in EMOJI_SPEC.items():
-        e = next((by_name[n.lower()] for n in names if n.lower() in by_name), None)
+    for key, (name, _fallback) in EMOJI_SPEC.items():
+        e = by_name.get(name.lower())
         if e:
             _EMOJIS[key] = discord.PartialEmoji(name=e.name, id=e.id, animated=getattr(e, "animated", False))
-    missing = [EMOJI_SPEC[k][0][0] for k in EMOJI_SPEC if k not in _EMOJIS]
+    missing = [name for key, (name, _) in EMOJI_SPEC.items() if key not in _EMOJIS]
     if missing:
         print(f"[emoji] not found: {', '.join(missing)} (using plain emojis instead)")
 
@@ -285,38 +340,9 @@ def get_emoji(key: str):
     return _EMOJIS.get(key) or EMOJI_SPEC[key][1]
 
 
-# ------------------------------------------------------------ social links
-
-_SOCIAL_CACHE = {}  # ("game"|"group", id) -> (time, entries)
-_warned_no_cookie = False
-LAST_429 = 0.0  # monotonic time of the last "too many requests" answer from Roblox
-RATE_LIMIT_COUNT = 0  # how many 429s so far (lets callers tell if THEIR requests got limited)
-
-
-def recently_rate_limited(seconds: float = 20) -> bool:
-    return time.monotonic() - LAST_429 < seconds
-
-
-async def check_cookie():
-    """Startup self-test: prints whether the Roblox cookie is loaded and accepted."""
-    cookie = _roblox_cookie()
-    if not cookie:
-        print("[cookie] NOT FOUND. Set ROBLOX_COOKIE or create roblox_cookie.txt next to main.py")
-        return
-    print(f"[cookie] loaded ({len(cookie)} characters; a full cookie is roughly 750+)")
-    try:
-        async with aiohttp.ClientSession(timeout=aiohttp.ClientTimeout(total=15)) as session:
-            async with session.get(
-                "https://users.roblox.com/v1/users/authenticated",
-                headers={"Cookie": f".ROBLOSECURITY={cookie}"},
-            ) as r:
-                if r.status == 200:
-                    me = await r.json()
-                    print(f"[cookie] OK, logged in as {me.get('name')}")
-                else:
-                    print(f"[cookie] REJECTED by Roblox (HTTP {r.status}). Get a fresh cookie, and don't log out of that account.")
-    except Exception as e:
-        print(f"[cookie] couldn't test it: {e}")
+# --------------------------------------------------------- discord links
+# A "link set" is {"group": {...} | None, "owner": {...} | None, "discord": [(url, tag), ...]}
+# where tag says where the invite was found: Game / Group / Owner.
 
 
 def _ensure_scheme(url: str) -> str:
@@ -324,117 +350,98 @@ def _ensure_scheme(url: str) -> str:
     return url if url.lower().startswith(("http://", "https://")) else f"https://{url}"
 
 
-def _norm_discord(url: str):
-    """Any Discord invite form -> https://discord.gg/<code>, or None if it isn't an invite."""
-    m = DISCORD_RE.search(url or "")
-    return f"https://discord.gg/{m.group(1)}" if m else None
+def _text_pairs(text: str, tag: str) -> list:
+    """Discord invites mentioned in free text."""
+    return [(f"https://discord.gg/{m.group(1)}", tag) for m in DISCORD_RE.finditer(text or "")]
 
 
-def _add_unique(bucket: list, url: str, tag: str):
-    """bucket holds (url, tag) pairs, tag = Game / Group / Owner. First source wins."""
-    if url and url.lower() not in {u.lower() for u, _ in bucket}:
-        bucket.append((url, tag))
-
-
-def _add_socials(entries, discord_urls: list, tag: str):
-    """Picks the Discord links out of Roblox social-link entries ({'type','url','title'})."""
+def _social_pairs(entries: list, tag: str) -> list:
+    """Discord links among Roblox social-link entries ({'type', 'url', 'title'})."""
+    pairs = []
     for link in entries or []:
         raw = (link.get("url") or "").strip()
         if not raw:
             continue
-        kind = (link.get("type") or "").lower()
-        invite = _norm_discord(raw)
+        invite = DISCORD_RE.search(raw)
         if invite:
-            _add_unique(discord_urls, invite, tag)
-        elif kind == "discord":
-            _add_unique(discord_urls, _ensure_scheme(raw), tag)
+            pairs.append((f"https://discord.gg/{invite.group(1)}", tag))
+        elif (link.get("type") or "").lower() == "discord":
+            pairs.append((_ensure_scheme(raw), tag))
+    return pairs
 
 
-async def _social_entries(session, kind: str, ident) -> list:
-    """Social links of a game (needs ROBLOX_COOKIE) or a group (public). Cached for 24 hours."""
-    global _warned_no_cookie
+def _dedupe(pairs: list) -> list:
+    """First source wins when the same link shows up more than once."""
+    seen, out = set(), []
+    for url, tag in pairs:
+        if url and url.lower() not in seen:
+            seen.add(url.lower())
+            out.append((url, tag))
+    return out
+
+
+async def _social_entries(kind: str, ident) -> list:
+    """Social links of a game or a group. Roblox needs a logged-in cookie for both. Cached for a day."""
     key = (kind, ident)
-    hit = _SOCIAL_CACHE.get(key)
-    if hit and time.monotonic() - hit[0] < GROUP_TTL:
-        return hit[1]
-
-    cookie = _roblox_cookie()
-    headers = {"Cookie": f".ROBLOSECURITY={cookie}"} if cookie else None
-    if not cookie:  # Roblox answers 401 to anonymous requests (games AND groups), so don't even try
+    cached = _SOCIAL_CACHE.get(key)
+    if cached is not None:
+        return cached
+    headers = _cookie_headers()
+    if not headers:  # Roblox answers 401 to anonymous requests, so don't even try
+        global _warned_no_cookie
         if not _warned_no_cookie:
             _warned_no_cookie = True
-            _warn("[socials] skipped: set ROBLOX_COOKIE to read game/group social links")
+            warn("[socials] skipped: set ROBLOX_COOKIE to read game/group social links")
         return []
     if kind == "game":
         url = f"https://games.roblox.com/v1/games/{ident}/social-links/list"
-        label = "game-socials (401 = bad/expired ROBLOX_COOKIE)"
     else:
         url = f"https://groups.roblox.com/v1/groups/{ident}/social-links"
-        label = "group-socials (401 = bad/expired ROBLOX_COOKIE)"
-
-    data = await _safe_json(session, url, label, headers=headers)
+    data = await safe_json(url, f"{kind}-socials (401 = bad/expired ROBLOX_COOKIE)", headers)
     if not data:  # failed lookup: don't cache, try again next time
         return []
     entries = data.get("data") or []
-    print(f"[socials] {kind} {ident}: {[e.get('type') for e in entries] or 'no links set'}")
-    if len(_SOCIAL_CACHE) >= 5000:
-        _SOCIAL_CACHE.clear()
-    _SOCIAL_CACHE[key] = (time.monotonic(), entries)
+    _SOCIAL_CACHE.put(key, entries)
     return entries
 
 
-def _build_view(socials: dict) -> discord.ui.View:
-    view = discord.ui.View()
-    for link in socials.get("data", [])[:25]:  # Discord allows max 25 buttons
-        url = link.get("url")
-        if not url:
-            continue
-        kind = link.get("type") or "Link"
-        label = (link.get("title") or kind)[:80]
-        view.add_item(
-            discord.ui.Button(
-                style=discord.ButtonStyle.link,
-                label=label,
-                url=url,
-                emoji=SOCIAL_EMOJIS.get(kind.lower(), "🔗"),
-            )
-        )
-    return view
+async def _group_info(group_id) -> dict:
+    cached = _GROUP_CACHE.get(group_id)
+    if cached is not None:
+        return cached
+    info = await safe_json(f"https://groups.roblox.com/v1/groups/{group_id}", "group")
+    if info:
+        _GROUP_CACHE.put(group_id, info)
+    return info
 
 
-# ------------------------------------------------------ group / owner
-
-_BIO_CACHE = {}  # user id -> (time, bio)
-
-
-async def _user_bio(session, user_id) -> str:
-    hit = _BIO_CACHE.get(user_id)
-    if hit and time.monotonic() - hit[0] < GROUP_TTL:
-        return hit[1]
-    info = await _safe_json(session, f"https://users.roblox.com/v1/users/{user_id}", "user-bio")
+async def _user_bio(user_id) -> str:
+    cached = _BIO_CACHE.get(user_id)
+    if cached is not None:
+        return cached
+    info = await safe_json(f"https://users.roblox.com/v1/users/{user_id}", "user-bio")
     bio = info.get("description") or ""
     if info:
-        if len(_BIO_CACHE) >= 5000:
-            _BIO_CACHE.clear()
-        _BIO_CACHE[user_id] = (time.monotonic(), bio)
+        _BIO_CACHE.put(user_id, bio)
     return bio
 
 
-async def _collect_links(session, game: dict, quick: bool = False) -> dict:
-    """Finds the Roblox group, plus Discord links as (url, tag) pairs (tag = Game / Group / Owner).
+def _owner(user_id, name) -> dict:
+    return {"name": name or "Owner", "url": f"https://www.roblox.com/users/{user_id}/profile"}
 
-    Sources, cheapest first:
-      game description (free) -> game social links (cookie) -> group social links (cookie)
-      -> group description -> owner's profile bio
-    quick=True stops at the first Discord found (used to decide if a game is worth posting);
-    quick=False collects them all (used for the post itself; everything is cached, so it is cheap).
+
+async def collect_links(game: dict, quick: bool = False) -> dict:
+    """Finds the Roblox group, the owner and every Discord link of a game.
+
+    Sources, cheapest first: game description (free) -> game social links -> group social links
+    -> group page -> owner's profile bio.
+    quick=True checks them one by one and stops at the first Discord found (used to decide if a
+    game is worth posting); quick=False reads them in parallel and collects them all.
     """
     creator = game.get("creator") or {}
     creator_id = creator.get("id")
     is_group = bool(creator_id) and creator.get("type") == "Group"
-    discord_urls = []
-    group = owner = None
-    owner_id = None
+    group = owner = owner_id = None
 
     if is_group:
         group = {
@@ -443,314 +450,226 @@ async def _collect_links(session, game: dict, quick: bool = False) -> dict:
         }
     elif creator_id:  # a user made the game, so they are the owner
         owner_id = creator_id
-        owner = {
-            "name": creator.get("name") or "Owner",
-            "url": f"https://www.roblox.com/users/{creator_id}/profile",
-        }
+        owner = _owner(creator_id, creator.get("name"))
 
-    def add_text(text, tag):
-        for m in DISCORD_RE.finditer(text or ""):
-            _add_unique(discord_urls, f"https://discord.gg/{m.group(1)}", tag)
+    async def game_socials():
+        return _social_pairs(await _social_entries("game", game["id"]), "Game") if game.get("id") else []
 
-    def result():
-        return {"group": group, "owner": owner, "discord": discord_urls}
+    async def group_socials():
+        return _social_pairs(await _social_entries("group", creator_id), "Group") if is_group else []
 
-    add_text(game.get("description"), "Game")
-    if quick and discord_urls:
-        return result()
-
-    if game.get("id"):
-        _add_socials(await _social_entries(session, "game", game["id"]), discord_urls, "Game")
-        if quick and discord_urls:
-            return result()
-
-    if is_group:
-        _add_socials(await _social_entries(session, "group", creator_id), discord_urls, "Group")
-        if quick and discord_urls:
-            return result()
-
-        hit = _GROUP_CACHE.get(creator_id)
-        if hit and time.monotonic() - hit[0] < GROUP_TTL:
-            info = hit[1]
-        else:
-            info = await _safe_json(session, f"https://groups.roblox.com/v1/groups/{creator_id}", "group")
-            if info:
-                _GROUP_CACHE[creator_id] = (time.monotonic(), info)
+    async def group_page():
+        nonlocal owner, owner_id
+        if not is_group:
+            return []
+        info = await _group_info(creator_id)
         group["name"] = info.get("name") or group["name"]
         owner_info = info.get("owner") or {}
         if owner_info.get("userId"):
             owner_id = owner_info["userId"]
-            owner = {
-                "name": owner_info.get("username") or owner_info.get("displayName") or "Owner",
-                "url": f"https://www.roblox.com/users/{owner_id}/profile",
-            }
-        add_text(info.get("description"), "Group")
-        if quick and discord_urls:
-            return result()
+            owner = _owner(owner_id, owner_info.get("username") or owner_info.get("displayName"))
+        return _text_pairs(info.get("description"), "Group")
 
-    if owner_id:
-        add_text(await _user_bio(session, owner_id), "Owner")
+    async def owner_bio():
+        return _text_pairs(await _user_bio(owner_id), "Owner") if owner_id else []
 
-    return result()
+    pairs = _text_pairs(game.get("description"), "Game")
+    if quick:
+        for source in (game_socials, group_socials, group_page, owner_bio):
+            if pairs:
+                break
+            pairs += await source()
+    else:
+        parallel = [game_socials(), group_socials(), group_page()]
+        if not is_group:  # the owner is already known, so their bio can load alongside the rest
+            parallel.append(owner_bio())
+        for part in await asyncio.gather(*parallel):
+            pairs += part
+        if is_group:  # the owner is only known once the group page is read
+            pairs += await owner_bio()
+
+    return {"group": group, "owner": owner, "discord": _dedupe(pairs)}
 
 
 # ------------------------------------------------------- shared fetching
 
-async def fetch_game_data(link: str, with_socials: bool = False, with_links: bool = False) -> dict:
+_VOTES_URL = "https://games.roblox.com/v1/games/votes?universeIds={ids}"
+_ICONS_URL = "https://thumbnails.roblox.com/v1/games/icons?universeIds={ids}&size=512x512&format=Png"
+_THUMBS_URL = (
+    "https://thumbnails.roblox.com/v1/games/multiget/thumbnails"
+    "?universeIds={ids}&countPerUniverse={count}&defaults=true&size=768x432&format=Png&isCircular=false"
+)
+
+
+async def _nothing() -> dict:
+    return {}
+
+
+async def _fetch_extras(ids: str, thumbs: int):
+    """Votes, icons and screenshots for one or many universes (comma-separated ids), all at once.
+    Returns three dicts keyed by universe id. These are optional: a failure just leaves gaps."""
+    votes, icons, shots = await asyncio.gather(
+        safe_json(_VOTES_URL.format(ids=ids), "votes"),
+        safe_json(_ICONS_URL.format(ids=ids), "icons"),
+        safe_json(_THUMBS_URL.format(ids=ids, count=thumbs), "thumbnails") if thumbs else _nothing(),
+    )
+    vote_map = {v["id"]: v for v in votes.get("data", []) if "id" in v}
+    icon_map = {i["targetId"]: i["imageUrl"] for i in icons.get("data", []) if i.get("imageUrl") and "targetId" in i}
+    thumb_map = {
+        entry.get("universeId"): [
+            t["imageUrl"]
+            for t in entry.get("thumbnails", [])
+            if t.get("imageUrl") and t.get("state", "Completed") == "Completed"
+        ][:thumbs]
+        for entry in shots.get("data", [])
+    }
+    return vote_map, icon_map, thumb_map
+
+
+def _game_data(game: dict, vote_map: dict, icon_map: dict, thumb_map: dict, links: dict) -> dict:
+    uid = game["id"]
+    up = vote_map.get(uid, {}).get("upVotes", 0)
+    down = vote_map.get(uid, {}).get("downVotes", 0)
+    total = up + down
+    return {
+        "universe_id": uid,
+        "game": game,
+        "up": up,
+        "down": down,
+        "ratio": f"{up / total * 100:.1f}%" if total else "N/A",
+        "icon": icon_map.get(uid),
+        "thumbs": thumb_map.get(uid, []),
+        "links": links,
+    }
+
+
+async def fetch_game_data(link: str, with_links: bool = False, thumbs: int = 0) -> dict:
+    """Everything the game card needs for one Roblox game link."""
     match = PLACE_RE.search(link)
     if not match:
         raise GameStatsError("That doesn't look like a valid Roblox game link.")
     place_id = match.group(1)
-    need_socials = with_socials
-    cache_key = (place_id, need_socials, with_links)
-    cached = _cache_get(cache_key)
+    cache_key = (place_id, with_links, thumbs)
+    cached = _GAME_CACHE.get(cache_key)
     if cached is not None:
         return cached
 
-    links = None
     try:
-        async with aiohttp.ClientSession(timeout=aiohttp.ClientTimeout(total=15)) as session:
-            universe = await _get_json(
-                session, f"https://apis.roblox.com/universes/v1/places/{place_id}/universe"
-            )
-            universe_id = universe.get("universeId")
-            if not universe_id:
-                raise GameStatsError("I couldn't find that game.")
+        universe = await request_json(f"https://apis.roblox.com/universes/v1/places/{place_id}/universe")
+        universe_id = universe.get("universeId")
+        if not universe_id:
+            raise GameStatsError("I couldn't find that game.")
 
-            tasks = [
-                _get_json(session, "https://games.roblox.com/v1/games", universeIds=universe_id),
-                _get_json(session, "https://games.roblox.com/v1/games/votes", universeIds=universe_id),
-                _get_json(
-                    session,
-                    "https://thumbnails.roblox.com/v1/games/icons",
-                    universeIds=universe_id,
-                    size="512x512",
-                    format="Png",
-                ),
-            ]
-            if need_socials:
-                tasks.append(_get_social_links(session, universe_id))
-            results = await asyncio.gather(*tasks)
+        # votes, icon and screenshots only need the universe id, so they load while the details do
+        extras = asyncio.create_task(_fetch_extras(str(universe_id), thumbs))
+        details = await request_json(f"https://games.roblox.com/v1/games?universeIds={universe_id}")
+        if not details.get("data"):
+            raise GameStatsError("I couldn't find that game.")
+        game = details["data"][0]
+        links = await collect_links(game) if with_links else {}
+        vote_map, icon_map, thumb_map = await extras
+    except (aiohttp.ClientError, asyncio.TimeoutError) as e:
+        raise GameStatsError("Couldn't reach Roblox right now, try again later.") from e
 
-            details, votes, icons = results[:3]
-            socials = results[3] if need_socials else {"data": []}
-
-            if not details.get("data"):
-                raise GameStatsError("I couldn't find that game.")
-            game = details["data"][0]
-
-            if with_links:
-                links = await _collect_links(session, game)
-    except (aiohttp.ClientError, asyncio.TimeoutError):
-        raise GameStatsError("Couldn't reach Roblox right now, try again later.")
-
-    up = down = 0
-    if votes.get("data"):
-        up = votes["data"][0]["upVotes"]
-        down = votes["data"][0]["downVotes"]
-    total = up + down
-    ratio = f"{up / total * 100:.1f}%" if total else "N/A"
-
-    icon = None
-    if icons.get("data") and icons["data"][0].get("imageUrl"):
-        icon = icons["data"][0]["imageUrl"]
-
-    result = {
-        "universe_id": universe_id,
-        "game": game,
-        "up": up,
-        "down": down,
-        "ratio": ratio,
-        "icon": icon,
-        "socials": socials,
-        "links": links,
-    }
-    _cache_put(cache_key, result)
+    result = _game_data(game, vote_map, icon_map, thumb_map, links)
+    _GAME_CACHE.put(cache_key, result)
     return result
 
 
-async def fetch_thumbnails(universe_id, count: int = 4) -> list:
-    """Game screenshots/thumbnails as image URLs (empty list if unavailable)."""
-    cache_key = ("thumbs", universe_id, count)
-    cached = _cache_get(cache_key)
-    if cached is not None:
-        return cached
-    url = (
-        "https://thumbnails.roblox.com/v1/games/multiget/thumbnails"
-        f"?universeIds={universe_id}&countPerUniverse={count}&defaults=true"
-        "&size=768x432&format=Png&isCircular=false"
-    )
-    try:
-        async with aiohttp.ClientSession(timeout=aiohttp.ClientTimeout(total=15)) as session:
-            data = await _safe_json(session, url, "thumbnails")
-    except Exception:
-        return []
-    urls = []
-    for entry in data.get("data", []):
-        for t in entry.get("thumbnails", []):
-            if t.get("imageUrl") and t.get("state", "Completed") == "Completed":
-                urls.append(t["imageUrl"])
-    if urls:
-        _cache_put(cache_key, urls[:count])
-    return urls[:count]
-
-
-async def build_game_data_batch(session, games: list, links_map: dict = None) -> dict:
-    """universeId -> data dict (same shape /log uses, plus "thumbs") for many games at once.
-    One request each for votes, icons and thumbnails covers every game."""
+async def build_game_data_batch(games: list) -> dict:
+    """universe id -> game data (same shape as fetch_game_data) for many games at once.
+    One request each for votes, icons and screenshots covers every game."""
     ids = ",".join(str(g["id"]) for g in games)
-    votes, icons, thumbs = await asyncio.gather(
-        _safe_json(session, f"https://games.roblox.com/v1/games/votes?universeIds={ids}", "votes"),
-        _safe_json(session, f"https://thumbnails.roblox.com/v1/games/icons?universeIds={ids}&size=512x512&format=Png", "icons"),
-        _safe_json(
-            session,
-            "https://thumbnails.roblox.com/v1/games/multiget/thumbnails"
-            f"?universeIds={ids}&countPerUniverse=4&defaults=true&size=768x432&format=Png&isCircular=false",
-            "thumbnails",
-        ),
+    (vote_map, icon_map, thumb_map), all_links = await asyncio.gather(
+        _fetch_extras(ids, THUMBNAILS),
+        asyncio.gather(*(collect_links(g) for g in games)),  # mostly cached by the feed's earlier checks
     )
-    vote_map = {v["id"]: v for v in votes.get("data", []) if "id" in v}
-    icon_map = {i["targetId"]: i["imageUrl"] for i in icons.get("data", []) if i.get("imageUrl") and "targetId" in i}
-    thumb_map = {}
-    for entry in thumbs.get("data", []):
-        urls = [
-            t["imageUrl"]
-            for t in entry.get("thumbnails", [])
-            if t.get("imageUrl") and t.get("state", "Completed") == "Completed"
-        ]
-        thumb_map[entry.get("universeId")] = urls[:4]
-
-    out = {}
-    for g in games:
-        uid = g["id"]
-        links = (links_map or {}).get(uid) or await _collect_links(session, g)  # lookups are cached for an hour
-        up = vote_map.get(uid, {}).get("upVotes", 0)
-        down = vote_map.get(uid, {}).get("downVotes", 0)
-        total = up + down
-        out[uid] = {
-            "universe_id": uid,
-            "game": g,
-            "up": up,
-            "down": down,
-            "ratio": f"{up / total * 100:.1f}%" if total else "N/A",
-            "icon": icon_map.get(uid),
-            "socials": {"data": []},
-            "links": links,
-            "thumbs": thumb_map.get(uid, []),
-        }
-    return out
+    return {g["id"]: _game_data(g, vote_map, icon_map, thumb_map, links) for g, links in zip(games, all_links)}
 
 
-# ------------------------------------------------------------------ /stats
-
-async def get_game_stats(link: str):
-    """Returns (embeds, view). The view is empty if the game has no social links."""
-    data = await fetch_game_data(link, with_socials=True)
-    game, up, down = data["game"], data["up"], data["down"]
-    thumbs = await fetch_thumbnails(data["universe_id"], STATS_THUMBNAILS) if STATS_THUMBNAILS > 0 else []
-
-    price = game.get("price")
-    game_url = f"https://www.roblox.com/games/{game['rootPlaceId']}"
-    embed = discord.Embed(
-        title=game["name"],
-        url=game_url,
-        color=discord.Color.blurple(),
-    )
-    if data["icon"]:
-        embed.set_thumbnail(url=data["icon"])
-
-    creator = game["creator"]
-    embed.add_field(name="Creator", value=f"{creator['name']} ({creator['type']})")
-    embed.add_field(name="Genre", value=_genre_text(game))
-    embed.add_field(name="Price", value=f"{price} Robux" if price else "Free")
-    embed.add_field(name="Playing", value=f"{game['playing']:,}")
-    embed.add_field(name="Visits", value=f"{game['visits']:,}")
-    embed.add_field(name="Favorites", value=f"{game['favoritedCount']:,}")
-    embed.add_field(name="Likes", value=f"👍 {up:,}  👎 {down:,}  ({data['ratio']})")
-    embed.add_field(name="Max Players", value=str(game["maxPlayers"]))
-    embed.add_field(name="Created", value=_ts(game["created"]))
-    embed.add_field(name="Updated", value=_ts(game["updated"]))
-
-    # Embeds that share the same url are shown by Discord as ONE embed with an image grid
-    embeds = [embed]
-    if thumbs:
-        embed.set_image(url=thumbs[0])
-        for t in thumbs[1:4]:
-            embeds.append(discord.Embed(url=game_url, color=discord.Color.blurple()).set_image(url=t))
-
-    return embeds, _build_view(data["socials"])
+# ---------------------------------------------------------- game card
 
 
-# -------------------------------------------------------------------- /log
+class GameView(discord.ui.LayoutView):
+    """The game card used by /stats, /log and the feed (Components V2): info, stats, images, links.
 
-class GameLogView(discord.ui.LayoutView):
-    """Components V2 layout: info container, stats container, images, Roblox links."""
+    image_names are attachments sent with the message; the game's screenshots, if any, follow them.
+    detailed=True adds creator, price and max players (used by /stats).
+    """
 
-    def __init__(self, data: dict, image_names: list, image_urls: list = None):
+    def __init__(self, data: dict, image_names: list = (), detailed: bool = False):
         super().__init__()
         game = data["game"]
         links = data.get("links") or {}
-        game_url = f"https://www.roblox.com/games/{game['rootPlaceId']}"
 
         # Container 1: name, universe id, genre (+ icon on the right)
-        header = discord.ui.TextDisplay(
-            f"**{game['name']}**\n"
-            f"**Universe ID**: `{data['universe_id']}`\n"
-            f"**Genre**: {_genre_text(game)}"
-        )
+        header_lines = [
+            f"**{game['name']}**",
+            f"**Universe ID**: `{data['universe_id']}`",
+            f"**Genre**: {_genre_text(game)}",
+        ]
+        if detailed:
+            creator = game.get("creator") or {}
+            header_lines.append(f"**Creator**: {creator.get('name', 'N/A')} ({creator.get('type', 'N/A')})")
+        header = discord.ui.TextDisplay("\n".join(header_lines))
         if data["icon"]:
-            top = discord.ui.Section(header, accessory=discord.ui.Thumbnail(data["icon"]))
-            self.add_item(discord.ui.Container(top))
+            self.add_item(discord.ui.Container(discord.ui.Section(header, accessory=discord.ui.Thumbnail(data["icon"]))))
         else:
             self.add_item(discord.ui.Container(header))
 
         # Container 2: stats
-        stats = discord.ui.TextDisplay(
-            f"**Active Players:** {game['playing']:,}\n"
-            f"**Total Visits:** {game['visits']:,}\n"
-            f"**Favourites:** {game['favoritedCount']:,}\n"
-            f"**Likes:** {data['up']:,} • **Dislikes:** {data['down']:,}\n"
-            f"**Like Ratio:** {data['ratio']}\n"
-            f"**Created on:** {_ts(game['created'])}\n"
-            f"**Updated on:** {_ts(game['updated'])}"
-        )
-        self.add_item(discord.ui.Container(stats))
+        stat_lines = [
+            f"**Active Players:** {game['playing']:,}",
+            f"**Total Visits:** {game['visits']:,}",
+            f"**Favourites:** {game['favoritedCount']:,}",
+            f"**Likes:** {data['up']:,} • **Dislikes:** {data['down']:,}",
+            f"**Like Ratio:** {data['ratio']}",
+        ]
+        if detailed:
+            price = game.get("price")
+            stat_lines.append(f"**Max Players:** {game['maxPlayers']}")
+            stat_lines.append(f"**Price:** {f'{price:,} Robux' if price else 'Free'}")
+        stat_lines.append(f"**Created on:** {_ts(game['created'])}")
+        stat_lines.append(f"**Updated on:** {_ts(game['updated'])}")
+        self.add_item(discord.ui.Container(discord.ui.TextDisplay("\n".join(stat_lines))))
 
         # Container 3: images
-        media = [f"attachment://{n}" for n in image_names] + list(image_urls or [])
+        media = [f"attachment://{n}" for n in image_names] + list(data.get("thumbs") or [])
         if media:
             images = discord.ui.Container()
             for i in range(0, len(media), GALLERY_LIMIT):
-                chunk = media[i : i + GALLERY_LIMIT]
-                images.add_item(discord.ui.MediaGallery(*[discord.MediaGalleryItem(m) for m in chunk]))
+                images.add_item(
+                    discord.ui.MediaGallery(*[discord.MediaGalleryItem(m) for m in media[i : i + GALLERY_LIMIT]])
+                )
             self.add_item(images)
 
-        # Container 4, row 1: ROBLOX [Game] | ROBLOX [Group]
-        # Row 2 (only if found): DISCORD [Game] | DISCORD [Group] | DISCORD [Owner]
-        def link_button(label, url, emoji_key):
-            return discord.ui.Button(
-                style=discord.ButtonStyle.link, label=label, url=url, emoji=get_emoji(emoji_key)
-            )
+        # Container 4: ROBLOX [Game] | ROBLOX [Group] and, if found, DISCORD [Game/Group/Owner]
+        def button(label, url, emoji_key):
+            return discord.ui.Button(style=discord.ButtonStyle.link, label=label, url=url, emoji=get_emoji(emoji_key))
 
-        roblox_row = [link_button("ROBLOX [Game]", game_url, "roblox")]
+        roblox_row = [button("ROBLOX [Game]", _game_url(game), "roblox")]
         if links.get("group"):
-            roblox_row.append(link_button("ROBLOX [Group]", links["group"]["url"], "roblox"))
-
-        social_row = []
-        discords = links.get("discord") or []
-        for url, tag in discords[:5]:
-            social_row.append(link_button(f"DISCORD [{tag}]", url, "discord"))
-
+            roblox_row.append(button("ROBLOX [Group]", links["group"]["url"], "roblox"))
         rows = [discord.ui.ActionRow(*roblox_row)]
-        if social_row:
-            rows.append(discord.ui.ActionRow(*social_row))
+        discord_row = [button(f"DISCORD [{tag}]", url, "discord") for url, tag in (links.get("discord") or [])[:MAX_DISCORD_BUTTONS]]
+        if discord_row:
+            rows.append(discord.ui.ActionRow(*discord_row))
         self.add_item(discord.ui.Container(*rows))
 
 
-def _separator(height: int):
-    """Wide black band with glowing white neon edges, so joined images can't be mixed up."""
-    from PIL import Image, ImageChops, ImageDraw, ImageFilter
+# ------------------------------------------------------------------ /stats
 
+
+async def get_game_stats(link: str) -> GameView:
+    data = await fetch_game_data(link, with_links=True, thumbs=THUMBNAILS)
+    return GameView(data, detailed=True)
+
+
+# -------------------------------------------------------------------- /log
+
+
+def _separator(height: int) -> Image.Image:
+    """Wide black band with glowing white neon edges, so joined images can't be mixed up."""
     w = SEPARATOR_WIDTH
     band = Image.new("RGB", (w, height), (0, 0, 0))
     draw = ImageDraw.Draw(band)
@@ -762,17 +681,10 @@ def _separator(height: int):
 
 def _merge_images(blobs: list) -> bytes:
     """Stitch images side by side with neon separators into one JPEG (runs in a thread)."""
-    try:
-        from PIL import Image
-    except ImportError:
-        raise GameStatsError(
-            "Posting more than 10 images needs the `Pillow` package. Add `Pillow` to requirements.txt."
-        )
-
     imgs = [Image.open(BytesIO(b)).convert("RGB") for b in blobs]
     height = min(im.height for im in imgs)
     resized = [
-        im if im.height == height else im.resize((max(1, round(im.width * height / im.height)), height), Image.LANCZOS)
+        im if im.height == height else im.resize((max(1, round(im.width * height / im.height)), height), Image.Resampling.LANCZOS)
         for im in imgs
     ]
     width = sum(im.width for im in resized) + SEPARATOR_WIDTH * (len(resized) - 1)
@@ -787,7 +699,7 @@ def _merge_images(blobs: list) -> bytes:
             x += SEPARATOR_WIDTH
     if canvas.width > 4096:  # keep the file reasonable
         scale = 4096 / canvas.width
-        canvas = canvas.resize((4096, max(1, round(canvas.height * scale))), Image.LANCZOS)
+        canvas = canvas.resize((4096, max(1, round(canvas.height * scale))), Image.Resampling.LANCZOS)
 
     out = BytesIO()
     canvas.save(out, "JPEG", quality=88)
@@ -802,7 +714,6 @@ async def build_game_log(data: dict, attachments: list):
     in a single message (11 images -> 1 pair, 15 -> 5 pairs, 20 -> 10 pairs).
     """
     attachments = attachments[:MAX_LOG_IMAGES]
-
     for att in attachments:
         if not is_image(att):
             raise GameStatsError(f"`{att.filename}` isn't an image.")
@@ -811,19 +722,17 @@ async def build_game_log(data: dict, attachments: list):
     keep = len(attachments) - 2 * extra
     singles, merge_src = attachments[:keep], attachments[keep:]
 
-    names = []
-    for i, att in enumerate(singles, 1):
+    async def single(i, att):
         ext = os.path.splitext(att.filename)[1].lower() or ".png"
-        names.append(f"img{i}{ext}")
-    files = list(
-        await asyncio.gather(*(att.to_file(filename=n) for att, n in zip(singles, names)))
-    )
+        return await att.to_file(filename=f"img{i}{ext}")
 
-    for j in range(0, len(merge_src), 2):
-        pair = merge_src[j : j + 2]
+    async def merged(i, pair):
         blobs = await asyncio.gather(*(a.read() for a in pair))
         jpeg = await asyncio.to_thread(_merge_images, list(blobs))
-        files.append(discord.File(BytesIO(jpeg), filename=f"img{len(files) + 1}.jpg"))
+        return discord.File(BytesIO(jpeg), filename=f"img{i}.jpg")
 
-    names = [f.filename for f in files]
-    return GameLogView(data, names), files
+    files = await asyncio.gather(
+        *(single(i, att) for i, att in enumerate(singles, 1)),
+        *(merged(keep + p + 1, merge_src[j : j + 2]) for p, j in enumerate(range(0, len(merge_src), 2))),
+    )
+    return GameView(data, [f.filename for f in files]), list(files)
