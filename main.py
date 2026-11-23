@@ -29,7 +29,13 @@ class BloxBot(commands.Bot):
     def __init__(self):
         intents = discord.Intents.default()
         intents.message_content = True  # needed to read "skip" and image uploads in /log
-        super().__init__(command_prefix=commands.when_mentioned, intents=intents)
+        # Nothing the bot posts may ping anyone by default (game names can contain @everyone); sends that
+        # really need a ping pass allowed_mentions themselves.
+        super().__init__(
+            command_prefix=commands.when_mentioned,
+            intents=intents,
+            allowed_mentions=discord.AllowedMentions.none(),
+        )
         self._cookie_checked = False
         self.feed_task = None
 
@@ -114,6 +120,7 @@ async def ping(interaction: discord.Interaction):
 
 @bot.tree.command(name="stats", description="Show public stats for a Roblox game")
 @app_commands.describe(link="The Roblox game link")
+@app_commands.checks.cooldown(1, 5.0)  # per user: spamming it would get the bot rate limited by Roblox
 async def stats(interaction: discord.Interaction, link: str):
     await interaction.response.defer()
     try:
@@ -140,6 +147,7 @@ async def feedscan(interaction: discord.Interaction, post: bool = False):
 
 @bot.tree.command(name="log", description="Log a Roblox game's stats with images")
 @app_commands.describe(link="The Roblox game link")
+@app_commands.checks.cooldown(1, 15.0)
 async def log(interaction: discord.Interaction, link: str):
     await interaction.response.defer(ephemeral=True)
     try:

@@ -27,6 +27,8 @@ import aiohttp
 import discord
 from PIL import Image, ImageDraw, ImageFont
 
+Image.MAX_IMAGE_PIXELS = 40_000_000  # refuse decompression bombs
+
 # ------------------------------------------------------------------ config
 
 MAX_MESSAGES = 5000  # hard cap so a huge channel can't eat the bot's memory
@@ -47,6 +49,18 @@ GROUP_SECONDS = 7 * 60  # same author within this long = one group (no repeated 
 
 TWEMOJI = "https://cdn.jsdelivr.net/gh/jdecked/twemoji@15.1.0/assets/72x72/{code}.png"
 CUSTOM_EMOJI = "https://cdn.discordapp.com/emojis/{id}.png?size=64"
+MAX_EMOJIS = 300  # distinct emoji downloaded per transcript
+# Only these hosts are ever fetched (a ticket message can't make the bot request internal addresses).
+ALLOWED_HOSTS = ("discordapp.com", "discordapp.net", "discord.com", "rbxcdn.com", "jsdelivr.net")
+
+
+def _allowed_url(url: str) -> bool:
+    try:
+        u = urlparse(url)
+    except ValueError:
+        return False
+    host = (u.hostname or "").lower()
+    return u.scheme == "https" and any(host == h or host.endswith("." + h) for h in ALLOWED_HOSTS)
 
 # colours (Discord dark theme)
 BG = (49, 51, 56)
@@ -748,7 +762,10 @@ def _resolver(guild, mentions):
         return f"{MARK_L}#{c.name if c else 'channel'}{MARK_R}"
 
     def stamp(m):
-        return datetime.fromtimestamp(int(m.group(1)), timezone.utc).strftime("%d/%m/%Y, %H:%M")
+        try:
+            return datetime.fromtimestamp(int(m.group(1)), timezone.utc).strftime("%d/%m/%Y, %H:%M")
+        except (OverflowError, OSError, ValueError):  # <t:99999999999999999> from a troll
+            return m.group(0)
 
     def resolve(text: str) -> str:
         text = (text or "").replace(MARK_L, "").replace(MARK_R, "")
@@ -880,8 +897,8 @@ def extract_message(message, guild, staff_role_id: int = 0, admin_id: int = 0):
                 "text": resolve(e.description) if e.description else None,
                 "fields": [(resolve(f.name), resolve(f.value)) for f in e.fields],
                 "footer": resolve(e.footer.text) if e.footer and e.footer.text else None,
-                "images": [u for u in (e.image.url if e.image else None,) if u],
-                "thumb": e.thumbnail.url if e.thumbnail else None,
+                "images": [u for u in ((e.image.proxy_url or e.image.url) if e.image else None,) if u],
+                "thumb": (e.thumbnail.proxy_url or e.thumbnail.url) if e.thumbnail else None,
                 "buttons": [],
             }
         )
@@ -923,7 +940,7 @@ def _needs(msgs, extra_emoji=()) -> dict:
         for _label, _style, e in m["buttons"] + [b for c in m["cards"] for b in c["buttons"]]:
             if e:
                 codes.add(e)
-    for code in codes:
+    for code in sorted(codes)[:MAX_EMOJIS]:
         url = CUSTOM_EMOJI.format(id=code[1:]) if code.startswith("c") else TWEMOJI.format(code=code)
         need[("e", code)] = url
     return need
@@ -960,8 +977,10 @@ async def _fetch_assets(need: dict) -> Assets:
 
         async def one(key, url):
             async with sem:
+                if not _allowed_url(url):
+                    return key, None
                 try:
-                    async with session.get(url) as r:
+                    async with session.get(url, allow_redirects=False) as r:
                         if r.status != 200 or (r.content_length or 0) > limit:
                             return key, None
                         data = await r.content.read(limit + 1)
@@ -1056,7 +1075,11 @@ async def build_transcript(
     guild = getattr(channel, "guild", None)
     msgs = []
     async for message in channel.history(limit=MAX_MESSAGES, oldest_first=True):
-        m = extract_message(message, guild, staff_role_id, admin_id)
+        try:
+            m = extract_message(message, guild, staff_role_id, admin_id)
+        except Exception as e:  # one odd message must never stop a ticket from closing
+            print(f"[transcript] skipped message {message.id}: {e!r}")
+            continue
         if m:
             msgs.append(m)
 

@@ -27,6 +27,7 @@ from datetime import datetime, timezone
 from urllib.parse import quote
 
 import aiohttp
+import discord
 
 import utils
 from utils import GameView, RateLimited, build_game_data_batch, collect_links, parse_iso, request_json, safe_json, warn
@@ -697,7 +698,7 @@ def _pick_with_discord(matches: list, links_by_id: dict) -> list:
 
 async def send_game(bot, channel_id: int, data: dict):
     channel = bot.get_channel(channel_id) or await bot.fetch_channel(channel_id)
-    await channel.send(view=GameView(data))
+    await channel.send(view=GameView(data), allowed_mentions=discord.AllowedMentions.none())
 
 
 async def _post_all(bot, selected: list, datas: dict):

@@ -33,6 +33,7 @@ from utils import (
     fetch_game_data,
     get_emoji,
     is_image,
+    safe_ext,
 )
 
 # ------------------------------------------------------------------ config
@@ -92,6 +93,14 @@ def _get_lock() -> asyncio.Lock:
     if _lock is None:
         _lock = asyncio.Lock()
     return _lock
+
+
+def _restore(uid: str, previous: Optional[dict]):
+    """Undo a claim: put back the record that was there before (a closed submission), or remove it."""
+    if previous is None:
+        _games.pop(uid, None)
+    else:
+        _games[uid] = previous
 
 
 def _save() -> bool:
@@ -210,6 +219,31 @@ def can_manage(member, rec: Optional[dict]) -> bool:
             return True
         return member.guild_permissions.manage_channels
     return False
+
+
+STALE_CLAIM_SECONDS = 300  # a claim that never got a ticket (bot crashed mid-submit) is released after this long
+
+
+def is_open(rec: dict, guild=None) -> bool:
+    """True while the submission still blocks new ones: its ticket is open (or being opened).
+    Closed tickets don't block, and neither does a ticket whose channel was deleted by hand or whose
+    claim never turned into a channel (so a game can never get stuck forever)."""
+    if rec.get("closed_at"):
+        return False
+    channel_id = rec.get("channel_id")
+    if channel_id is None:  # claimed, ticket still being created
+        return time.time() - rec.get("submitted_at", 0) < STALE_CLAIM_SECONDS
+    return guild is None or guild.get_channel(channel_id) is not None
+
+
+def _history_entry(rec: dict) -> dict:
+    return {
+        "scout_id": rec.get("scout_id"),
+        "submitted_at": rec.get("submitted_at"),
+        "closed_at": rec.get("closed_at"),
+        "closed_by": rec.get("closed_by"),
+        "deal": rec.get("deal"),
+    }
 
 
 def rec_for_channel(channel_id: int):
@@ -363,7 +397,7 @@ class SubmissionView(GameView):
     Top row: Game link | Owner Discord | Close Submission."""
 
     def __init__(self, data: dict, proof_name: str, rec: dict, uid: str):
-        super().__init__(data, [proof_name], detailed=True)
+        super().__init__(data, [], detailed=True)  # the proof lives in the top container, not with the thumbnails
 
         row = [
             discord.ui.Button(
@@ -402,6 +436,7 @@ class SubmissionView(GameView):
                     ]
                 )
             ),
+            discord.ui.MediaGallery(discord.MediaGalleryItem(f"attachment://{proof_name}", description="Proof")),
             discord.ui.Separator(spacing=discord.SeparatorSpacing.small),
             discord.ui.ActionRow(*row),
             accent_colour=discord.Colour(0x5865F2),
@@ -648,22 +683,25 @@ async def submit_game(
     # --- claim the game (the lock means two scouts submitting at once can't both get through)
     async with _get_lock():
         existing = _games.get(uid)
-        if existing:
+        if existing and is_open(existing, interaction.guild):
+            where = f" Ticket: <#{existing['channel_id']}>." if existing.get("channel_id") else ""
             return await reply(
                 f"⚠️ **{existing['name']}** was already submitted by <@{existing['scout_id']}> "
-                f"<t:{existing['submitted_at']}:R>."
+                f"<t:{existing['submitted_at']}:R>.{where}"
             )
+        # No record, or its ticket was closed: the game can be submitted again. Keep the old ones as history.
+        if existing:
+            rec["history"] = (existing.get("history") or [])[-19:] + [_history_entry(existing)]
         _games[uid] = rec
         if not _save():
-            del _games[uid]
+            _restore(uid, existing)
             return await reply("Couldn't save the submission (disk error). Nothing was submitted, try again.")
 
     # --- open the ticket and post the card; if anything fails, undo everything
     ticket = None
     try:
         ticket = await create_ticket(interaction, uid, game["name"])
-        ext = os.path.splitext(proof.filename)[1].lower() or ".png"
-        proof_file = await proof.to_file(filename=f"proof{ext}")
+        proof_file = await proof.to_file(filename=f"proof{safe_ext(proof.filename)}")
         view = SubmissionView(data, proof_file.filename, rec, uid)
         message = await ticket.send(view=view, files=[proof_file], allowed_mentions=discord.AllowedMentions.none())
         view.stop()  # the Close button is handled by the DynamicItem, so no need to keep the view in memory
@@ -674,7 +712,7 @@ async def submit_game(
             except discord.HTTPException:
                 pass
         async with _get_lock():
-            _games.pop(uid, None)
+            _restore(uid, existing)
             _save()
         print(f"[submit] opening ticket for {uid} failed: {e!r}")
         return await reply("Couldn't open the ticket, so the game was NOT saved. Check my permissions or try again.")

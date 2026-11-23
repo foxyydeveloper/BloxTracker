@@ -9,14 +9,17 @@ from collections import deque
 from datetime import datetime, timezone
 from functools import lru_cache
 from io import BytesIO
+from urllib.parse import urlparse
 
 import aiohttp
 import discord
 from PIL import Image, ImageChops, ImageDraw, ImageFilter
 
+Image.MAX_IMAGE_PIXELS = 40_000_000  # refuse decompression bombs (a small file that unpacks to a huge picture)
+
 # ------------------------------------------------------------------ config
 
-PLACE_RE = re.compile(r"roblox\.com/(?:[a-z]{2}(?:-[a-z]{2,4})?/)?games/(\d+)", re.I)
+PLACE_RE = re.compile(r"roblox\.com/(?:[a-z]{2}(?:-[a-z]{2,4})?/)?games/(\d{1,20})", re.I)
 # discord.gg/abc, discord.com/invite/abc, discordapp.com/invite/abc (with or without https://)
 DISCORD_RE = re.compile(
     r"(?:https?://)?(?:www\.)?(?:discord\.gg|discord(?:app)?\.com/invite)/([A-Za-z0-9-]{2,32})",
@@ -51,6 +54,12 @@ class GameStatsError(Exception):
 
 class RateLimited(GameStatsError):
     pass
+
+
+def safe_ext(filename: str, default: str = ".png") -> str:
+    """The file extension of an upload, but only if it is a known image type (it ends up in attachment:// URLs)."""
+    ext = os.path.splitext(filename or "")[1].lower()
+    return ext if ext in IMAGE_EXTS else default
 
 
 def is_image(att) -> bool:
@@ -238,7 +247,8 @@ async def request_json(url: str, headers: dict = None, retries: int = 2):
     session = get_session()
     for attempt in range(retries + 1):
         await gate.wait()
-        async with session.get(url, headers=headers) as r:
+        # a request carrying the Roblox cookie never follows redirects (the cookie must not travel elsewhere)
+        async with session.get(url, headers=headers, allow_redirects=not headers) as r:
             if r.status == 429:
                 LAST_429 = time.monotonic()
                 RATE_LIMIT_COUNT += 1
@@ -403,7 +413,10 @@ def _social_pairs(entries: list, tag: str) -> list:
         if invite:
             pairs.append((f"https://discord.gg/{invite.group(1)}", tag))
         elif (link.get("type") or "").lower() == "discord":
-            pairs.append((_ensure_scheme(raw), tag))
+            url = _ensure_scheme(raw)
+            host = (urlparse(url).hostname or "").lower()
+            if len(url) <= 512 and (host == "discord.gg" or host.endswith((".discord.com", ".discordapp.com")) or host in ("discord.com", "discordapp.com")):
+                pairs.append((url, tag))  # anything else could break the link button and the whole post
     return pairs
 
 
@@ -677,13 +690,15 @@ class GameView(discord.ui.LayoutView):
 
         # Container 1: name, universe id, genre (+ icon on the right)
         header_lines = [
-            f"**{game['name']}**",
+            f"**{discord.utils.escape_markdown(game['name'])}**",
             f"**Universe ID**: `{data['universe_id']}`",
             f"**Genre**: {_genre_text(game)}",
         ]
         if detailed:
             creator = game.get("creator") or {}
-            header_lines.append(f"**Creator**: {creator.get('name', 'N/A')} ({creator.get('type', 'N/A')})")
+            header_lines.append(
+                f"**Creator**: {discord.utils.escape_markdown(str(creator.get('name', 'N/A')))} ({creator.get('type', 'N/A')})"
+            )
         header = discord.ui.TextDisplay("\n".join(header_lines))
         if data["icon"]:
             self.add_item(discord.ui.Container(discord.ui.Section(header, accessory=discord.ui.Thumbnail(data["icon"]))))
@@ -796,8 +811,7 @@ async def build_game_log(data: dict, attachments: list):
     singles, merge_src = attachments[:keep], attachments[keep:]
 
     async def single(i, att):
-        ext = os.path.splitext(att.filename)[1].lower() or ".png"
-        return await att.to_file(filename=f"img{i}{ext}")
+        return await att.to_file(filename=f"img{i}{safe_ext(att.filename)}")
 
     async def merged(i, pair):
         blobs = await asyncio.gather(*(a.read() for a in pair))
