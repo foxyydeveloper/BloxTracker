@@ -1,5 +1,16 @@
-"""Auto game feed: every few seconds the bot looks for Roblox games that match a channel's
-CCU / visits / age ranges and posts them (same card as /log, with the game's screenshots)."""
+"""Auto game feed: scans Roblox for games that match a channel's CCU / visits / age ranges and
+posts them (same card as /log, with the game's screenshots) - ONLY if the game or its group has a
+Discord link.
+
+How it stays under Roblox's rate limits (utils.py does the pacing):
+  * every scan has a TIME BOX instead of a request count: workers keep pulling the next chart sort /
+    keyword from an endless rotation until the time is up, so the bot automatically does as many
+    searches as Roblox currently allows - and no more.
+  * each Roblox API has its own adaptive speed limit (halves on a 429, creeps up while all is well),
+    and a 429 pauses that whole API, so one limit hit can't snowball into hundreds more.
+  * sort lists are cached, one scan never re-reads the same thing twice, and games that can never
+    match (too old / too many visits) are never asked about again.
+"""
 
 import asyncio
 import itertools
@@ -10,13 +21,12 @@ import random
 import time
 import traceback
 import uuid
-from collections import defaultdict
+from collections import defaultdict, deque
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
 from urllib.parse import quote
 
 import aiohttp
-from discord.ext import tasks
 
 import utils
 from utils import GameView, RateLimited, build_game_data_batch, collect_links, parse_iso, request_json, safe_json, warn
@@ -28,6 +38,7 @@ from utils import GameView, RateLimited, build_game_data_batch, collect_links, p
 #   "visits":   (min, max)  total visits, inclusive
 #   "days_old": (min, max)  game age in days, inclusive
 #   "keywords": ["a", "b"]  the game name contains ANY of these (not case sensitive, "+1" works too)
+# A game is only ever posted if it has a Discord link on the GAME or its GROUP.
 FEEDS = [
     {"channel_id": 1573326648265150634, "ccu": (20, 100), "visits": (0, 100_000), "days_old": (0, 30)},
     {"channel_id": 1573326685388939274, "ccu": (100, 500), "visits": (0, 500_000), "days_old": (0, 60)},
@@ -54,34 +65,40 @@ def _validate_feeds():
 _validate_feeds()
 FEED_KEYWORDS = [k for feed in FEEDS for k in feed.get("keywords", ())]
 
-SCAN_GAP_SECONDS = 5  # pause between scans (the next scan starts this long after the last one ENDS)
+
+# --- scanning speed (the pacing per Roblox API lives in utils.py: _GATES)
+SCAN_GAP_SECONDS = 3  # pause between scans (the next scan starts this long after the last one ENDS)
+DISCOVERY_SECONDS = 20  # each scan reads charts + searches for this long, then moves on
+EXPLORE_WORKERS = 4  # chart sorts read at the same time
+SEARCH_WORKERS = 3  # keyword searches running at the same time
+MAX_PAUSE = 8  # a worker leaves the scan if its API is paused longer than this (after a 429)
+SORT_LIST_TTL = 30 * 60  # a chart variant's list of sorts is reused this long
+MAX_SORTS = 60  # sorts read per chart variant
+DISCOVERY_USES_COOKIE = False  # True = send your Roblox cookie with chart/search requests too.
+# Off by default (safest). Turn on only if you're limited a lot: Roblox may then count the requests
+# against your account instead of the server's shared IP.
+
 POSTS_PER_CYCLE = 25  # max new games posted per channel per scan
-MIN_POSTS_PER_SCAN = 3  # aim for at least this many posts per scan (see REQUIRE_DISCORD)
-REQUIRE_DISCORD = True  # True = ONLY post games that have a Discord link
 POST_DELAY = 0.2  # seconds between Discord posts to the same channel
 MAX_REMEMBERED = 5000  # posted games remembered per channel
 
-MAX_SORTS = 60  # chart sorts read per variant (Roblox caps each sort at ~100 games)
-VARIANTS_PER_SCAN = 6  # chart variants (device/country) read in parallel each scan
-SORT_CONCURRENCY = 10  # chart sorts read at the same time (utils.py paces each API on its own)
-KEYWORDS_PER_CYCLE = 30  # general keyword searches per scan (rotates through SEARCH_KEYWORDS)
-PRIORITY_PER_CYCLE = 8  # "new game" searches per scan (rotates through PRIORITY_KEYWORDS)
-SEARCH_CONCURRENCY = 5  # keyword searches running at the same time
-RATE_LIMIT_COOLDOWN = 30  # after search gets a 429, skip searches this long; doubles on each repeat
-MAX_COOLDOWN = 120  # ...but never longer than 5 minutes
-
 DETAILS_CHUNK = 50  # Roblox rejects more than 50 universe IDs per request
 DETAILS_REQUEST_BUDGET = 200  # max details requests per scan
-DETAILS_CONCURRENCY = 8  # details requests at the same time
-MAX_DISCORD_CHECKS = 500  # games checked for a Discord link per scan
-CHECK_WORKERS = 16  # Discord checks running at the same time
-STRIKE_LIMIT = 25  # this many rate-limited checks in a row ends the scan's checking
+DETAILS_CONCURRENCY = 6  # details requests at the same time
+MAX_DISCORD_CHECKS = 300  # games checked for a Discord link per scan
+CHECK_SECONDS = 30  # ...and the checking stops after this long (the rest is retried next scan)
+CHECK_WORKERS = 8  # Discord checks running at the same time
+STRIKE_LIMIT = 15  # this many failed/rate-limited checks in a row ends the scan's checking
 NO_DISCORD_TTL = 6 * 3600  # a game found without a Discord link is not re-checked for this long
 HAS_DISCORD_TTL = 24 * 3600  # a Discord link found for a game is reused for this long
-PENDING_TTL = 30 * 60  # matches that couldn't be checked yet (rate limit / check budget) are retried this long
+PENDING_TTL = 30 * 60  # matches that couldn't be checked yet are retried this long
 MAX_PENDING = 1000
 NONMATCH_TTL_NEW = 60  # a game under 3 days old that matches no feed yet is looked at again after this long
 NONMATCH_TTL = 300  # older games that match no feed yet: looked at again after this long
+
+DISCORD_TAGS = ("Game", "Group")  # where a Discord link must have been found for a game to be posted
+EXPLORE_URL = "https://apis.roblox.com/explore-api/v1"
+SEARCH_URL = "https://apis.roblox.com/search-api/omni-search"
 
 # Used even if Roblox's list of sorts can't be read
 FALLBACK_SORTS = ["top-trending", "up-and-coming", "top-playing-now", "top-revisited", "fun-with-friends"]
@@ -159,6 +176,7 @@ SEARCH_KEYWORDS = [
     "western", "cowboy", "desert", "ocean", "jungle", "winter", "christmas", "halloween", "summer",
 ]
 
+
 random.shuffle(SEARCH_KEYWORDS)  # different order after each restart, so every keyword gets its turn
 
 BASE_DIR = os.path.dirname(os.path.abspath(__file__))
@@ -173,10 +191,28 @@ MAX_VISITS = max(f["visits"][1] if "visits" in f else math.inf for f in FEEDS)
 
 # ------------------------------------------------------------------- state
 
-_variant_cycle = itertools.cycle(CHART_VARIANTS)
-_priority_cycle = itertools.cycle(PRIORITY_KEYWORDS)
-_keyword_cycle = itertools.cycle(SEARCH_KEYWORDS)
+
+class _Rotation:
+    """Endless shuffled rotation: every item gets a turn before any item repeats."""
+
+    def __init__(self, items):
+        self.items = list(items)
+        self._queue = deque()
+
+    def next(self):
+        if not self._queue:
+            self._queue.extend(random.sample(self.items, len(self.items)))
+        return self._queue.popleft()
+
+
+_variants = _Rotation(CHART_VARIANTS)
+_priority = _Rotation(PRIORITY_KEYWORDS)
+_general = _Rotation(SEARCH_KEYWORDS)
+_search_turn = itertools.count()
 _dead_variants = set()
+_sort_cache = {}  # (device, country) -> (monotonic time, [sort ids])
+_sort_queue = deque()  # ((device, country), sort id) still to read; carries over between scans
+_sort_lock = None
 _lock = None
 
 _has_discord = {}  # universe id -> (epoch time, links)   games found WITH a Discord link
@@ -186,32 +222,6 @@ _never = {}  # universe ids too old / too many visits for EVERY feed: they can n
 _nonmatch = {}  # universe id -> epoch time to look again (matches no feed right now, but CCU moves)
 _cache_dirty = False
 _never_dirty = False
-
-
-class _SearchCooldown:
-    """Pauses keyword searches after a 429. The pause doubles on each repeat, up to MAX_COOLDOWN."""
-
-    def __init__(self):
-        self.until = 0.0
-        self.length = 0.0
-
-    def active(self) -> bool:
-        return time.monotonic() < self.until
-
-    def remaining(self) -> int:
-        return max(0, int(self.until - time.monotonic()))
-
-    def trip(self) -> float:
-        self.length = min((self.length or RATE_LIMIT_COOLDOWN / 2) * 2, MAX_COOLDOWN)
-        self.until = time.monotonic() + self.length
-        return self.length
-
-    def reset(self):
-        self.length = 0.0
-
-
-_search_cooldown = _SearchCooldown()
-
 
 # ------------------------------------------------------------- persistence
 
@@ -237,6 +247,12 @@ def _write_json(path: str, data) -> bool:
         return False
 
 
+def _game_or_group(links):
+    """The links restricted to Discord invites found on the game or its group (None if there are none)."""
+    found = [(u, t) for u, t in (links or {}).get("discord", []) if t in DISCORD_TAGS]
+    return {**links, "discord": found} if found else None
+
+
 def _load_never():
     """Only trusted if the feed limits are not wider than when it was saved (else old rejects could be wrong)."""
     data = _read_json(NEVER_FILE)
@@ -256,15 +272,17 @@ def _save_never():
 
 
 def _load_discord_cache():
-    """Reads the Discord cache from disk so a restart doesn't throw it away."""
+    """Reads the Discord cache from disk so a restart doesn't throw it away.
+    Games whose only Discord was the owner's profile are dropped: they no longer count."""
     data = _read_json(DISCORD_CACHE_FILE)
     if not isinstance(data, dict):
         return
     now = time.time()
     try:
         for k, v in (data.get("has") or {}).items():
-            if now - v["t"] < HAS_DISCORD_TTL:
-                _has_discord[int(k)] = (v["t"], v["links"])
+            links = _game_or_group(v["links"])
+            if links and now - v["t"] < HAS_DISCORD_TTL:
+                _has_discord[int(k)] = (v["t"], links)
         for k, t in (data.get("none") or {}).items():
             if now - t < NO_DISCORD_TTL:
                 _no_discord[int(k)] = t
@@ -298,11 +316,16 @@ def _load_posted() -> dict:
     return data if isinstance(data, dict) else {}
 
 
+_posted = _load_posted()  # channel id (str) -> [universe ids]; kept in memory, saved after each post
+
+
 def _remember_discord(uid, links):
     global _cache_dirty
-    _has_discord[uid] = (time.time(), links)
-    _no_discord.pop(uid, None)
-    _cache_dirty = True
+    links = _game_or_group(links)
+    if links:
+        _has_discord[uid] = (time.time(), links)
+        _no_discord.pop(uid, None)
+        _cache_dirty = True
 
 
 def _remember_none(uid):
@@ -399,93 +422,112 @@ def _game_sort_ids(obj) -> list:
 
 def _next_variant():
     for _ in CHART_VARIANTS:
-        variant = next(_variant_cycle)
+        variant = _variants.next()
         if variant not in _dead_variants:
             return variant
     return CHART_VARIANTS[0]
 
 
-def _next_keywords() -> list:
-    """A few "new game" words plus some general ones, rotating through both lists."""
-    picks = [next(_priority_cycle) for _ in range(PRIORITY_PER_CYCLE)]
-    picks += [next(_keyword_cycle) for _ in range(KEYWORDS_PER_CYCLE)]
-    return list(dict.fromkeys(picks))
+def _next_keyword() -> str:
+    """Every 3rd search is a "new game" word, the rest rotate through the general list."""
+    return _priority.next() if next(_search_turn) % 3 == 0 else _general.next()
 
 
-async def _read_variant(device: str, country: str, report: dict) -> list:
-    """All game sorts of one chart variant, read in parallel (utils.py paces the requests)."""
-    base = "https://apis.roblox.com/explore-api/v1"
-    qs = f"sessionId={uuid.uuid4()}&device={device}&country={country}"
-    sorts = await safe_json(f"{base}/get-sorts?{qs}", "explore-sorts")
-    sort_ids = list(dict.fromkeys(_game_sort_ids(sorts) + FALLBACK_SORTS))[:MAX_SORTS]
-    sem = asyncio.Semaphore(SORT_CONCURRENCY)
-
-    async def read(sort_id):
-        async with sem:
-            content = await safe_json(f"{base}/get-sort-content?{qs}&sortId={quote(sort_id)}", f"sort:{sort_id}")
-        return _universe_ids(content)
-
-    results = await asyncio.gather(*(read(s) for s in sort_ids))
-    found = [v for r in results for v in r]
-    report["charts"].append((f"{device}/{country}", len(sort_ids), len(found)))
-    if not found and (device, country) != CHART_VARIANTS[0] and not utils.recently_rate_limited(60):
-        _dead_variants.add((device, country))  # this device/country gives nothing, stop asking
-    return found
+def _discovery_headers():
+    return utils._cookie_headers() if DISCOVERY_USES_COOKIE else None
 
 
-async def _run_searches(report: dict) -> list:
-    """Keyword searches, a few at a time. A 429 pauses searching for a short, capped time."""
-    if _search_cooldown.active():
-        report["searches"].append(("(skipped)", f"cooling down {_search_cooldown.remaining()}s"))
+async def _sort_ids_for(variant, qs: str):
+    """The sorts of one chart variant, cached. None if Roblox couldn't be asked right now."""
+    hit = _sort_cache.get(variant)
+    if hit and time.monotonic() - hit[0] < SORT_LIST_TTL:
+        return hit[1]
+    sorts = await safe_json(f"{EXPLORE_URL}/get-sorts?{qs}", "explore-sorts", _discovery_headers(), retries=1)
+    if sorts is None:  # temporary failure: use the old list if there is one, else the basics
+        return hit[1] if hit else FALLBACK_SORTS
+    ids = _game_sort_ids(sorts)[:MAX_SORTS]
+    if not ids:
+        if variant != CHART_VARIANTS[0]:
+            _dead_variants.add(variant)  # this device/country gives nothing, stop asking
         return []
-    session_id = uuid.uuid4()
-    sem = asyncio.Semaphore(SEARCH_CONCURRENCY)
-    found = []
+    _sort_cache[variant] = (time.monotonic(), ids)
+    return ids
 
-    async def one(kw):
-        async with sem:
-            if _search_cooldown.active():
-                return
-            url = f"https://apis.roblox.com/search-api/omni-search?searchQuery={quote(kw)}&sessionId={session_id}&pageType=all"
-            try:
-                result = await request_json(url)
-            except RateLimited as e:
-                warn(f"[search:{kw}] {e}")
-                report["searches"].append((kw, "rate limited"))
-                if not _search_cooldown.active():  # the first one to fail sets the pause
-                    report["searches"].append(("(cooldown)", f"{int(_search_cooldown.trip())}s"))
-                return
-            except Exception as e:
-                warn(f"[search:{kw}] failed: {e}")
-                report["searches"].append((kw, "failed"))
-                return
-        _search_cooldown.reset()  # a search went through, so the next 429 starts from the base cooldown
-        values = _universe_ids(result)
-        report["searches"].append((kw, len(values)))
-        found.extend(values)
 
-    await asyncio.gather(*(one(kw) for kw in _next_keywords()))
-    return found
+async def _next_sort_task(session_id: str):
+    """The next (variant, sort id) to read. When the queue runs dry the next chart variant is loaded."""
+    global _sort_lock
+    if _sort_lock is None:
+        _sort_lock = asyncio.Lock()
+    async with _sort_lock:
+        for _ in range(len(CHART_VARIANTS)):
+            if _sort_queue:
+                break
+            variant = _next_variant()
+            device, country = variant
+            ids = await _sort_ids_for(variant, f"sessionId={session_id}&device={device}&country={country}")
+            _sort_queue.extend((variant, s) for s in random.sample(ids, len(ids)))
+        return _sort_queue.popleft() if _sort_queue else None
+
+
+async def _explore_worker(deadline: float, session_id: str, found: list, report: dict):
+    """Reads chart sorts one after another until the scan's time is up."""
+    while time.monotonic() < deadline and utils.gate_penalty("explore") < MAX_PAUSE:
+        task = await _next_sort_task(session_id)
+        if task is None:
+            return
+        (device, country), sort_id = task
+        url = (
+            f"{EXPLORE_URL}/get-sort-content?sessionId={session_id}&device={device}"
+            f"&country={country}&sortId={quote(sort_id)}"
+        )
+        content = await safe_json(url, f"sort:{sort_id}", _discovery_headers(), retries=1)
+        if content is None:
+            report["sorts_failed"] += 1
+            continue
+        ids = _universe_ids(content)
+        found.extend(ids)
+        stats = report["charts"].setdefault(f"{device}/{country}", [0, 0])
+        stats[0] += 1
+        stats[1] += len(ids)
+
+
+async def _search_worker(deadline: float, session_id: str, found: list, report: dict):
+    """Runs keyword searches one after another until the scan's time is up."""
+    while time.monotonic() < deadline and utils.gate_penalty("search") < MAX_PAUSE:
+        kw = _next_keyword()
+        url = f"{SEARCH_URL}?searchQuery={quote(kw)}&sessionId={session_id}&pageType=all"
+        result = await safe_json(url, f"search:{kw}", _discovery_headers(), retries=1)
+        if result is None:
+            report["searches_failed"] += 1
+            continue
+        ids = _universe_ids(result)
+        found.extend(ids)
+        report["searches"] += 1
+        report["search_games"] += len(ids)
 
 
 async def discover_universe_ids(report: dict) -> list:
-    """Universe IDs from several chart variants plus a batch of keyword searches, all at once."""
-    variants = list(dict.fromkeys(_next_variant() for _ in range(VARIANTS_PER_SCAN)))
-    report["variant"] = ", ".join(f"{d}/{c}" for d, c in variants)
-
-    results = await asyncio.gather(
-        *(_read_variant(d, c, report) for d, c in variants),
-        _run_searches(report),
-        return_exceptions=True,
-    )
+    """Universe IDs from chart sorts and keyword searches, read side by side for DISCOVERY_SECONDS."""
+    deadline = time.monotonic() + DISCOVERY_SECONDS
+    session_id = str(uuid.uuid4())  # one per scan, like a real browser session
+    found = []
+    tasks = [
+        asyncio.ensure_future(_explore_worker(deadline, session_id, found, report)) for _ in range(EXPLORE_WORKERS)
+    ] + [asyncio.ensure_future(_search_worker(deadline, session_id, found, report)) for _ in range(SEARCH_WORKERS)]
+    # A worker can be stuck waiting out a 429 pause: give them a little time past the deadline, then stop them.
+    _done, pending = await asyncio.wait(tasks, timeout=DISCOVERY_SECONDS + 15)
+    for t in pending:
+        t.cancel()
+    for r in await asyncio.gather(*tasks, return_exceptions=True):
+        if isinstance(r, Exception) and not isinstance(r, asyncio.CancelledError):
+            warn(f"[discovery] worker crashed: {r!r}")
     ids = []
-    for r in results:
-        if isinstance(r, list):
-            for v in r:
-                try:
-                    ids.append(int(v))
-                except (TypeError, ValueError):
-                    pass
+    for v in found:
+        try:
+            ids.append(int(v))
+        except (TypeError, ValueError):
+            pass
     return list(dict.fromkeys(ids))
 
 
@@ -508,10 +550,9 @@ async def _details_batch(ids: list, budget: dict, depth: int = 0) -> list:
                 _details_batch(ids[:mid], budget, depth + 1), _details_batch(ids[mid:], budget, depth + 1)
             )
             return halves[0] + halves[1]
-        if len(ids) > 1:
-            warn(f"[game-details] HTTP {e.status}")
+        warn(f"[game-details] HTTP {e.status}")
     except Exception as e:
-        warn(f"[game-details] failed: {e}")
+        warn(f"[game-details] failed: {e!r}")
     return []
 
 
@@ -568,8 +609,9 @@ class _Budget:
     """What one scan's Discord checking has used so far."""
 
     checks: int = MAX_DISCORD_CHECKS
+    deadline: float = 0.0
     found: int = 0
-    limited: int = 0
+    failed: int = 0
     strikes: int = 0
     known_none: int = 0
     cached: int = 0
@@ -577,8 +619,9 @@ class _Budget:
 
 
 async def _check_game(g: dict, links_by_id: dict, budget: _Budget):
-    """Quick Discord check of one game, cached for 24h. A 429 never counts as 'no Discord':
-    the game goes on the retry list and is checked again next scan."""
+    """Quick Discord check (game, then its group) of one game, cached for 24h.
+    A failed or rate-limited lookup never counts as 'no Discord': the game goes on the retry
+    list and is checked again next scan."""
     uid = g["id"]
     if uid in links_by_id:
         return
@@ -592,23 +635,20 @@ async def _check_game(g: dict, links_by_id: dict, budget: _Budget):
     if t and now - t < NO_DISCORD_TTL:
         budget.known_none += 1
         return
-    if budget.checks <= 0 or budget.strikes >= STRIKE_LIMIT:
+    if budget.checks <= 0 or budget.strikes >= STRIKE_LIMIT or time.monotonic() > budget.deadline:
         budget.unchecked.add(uid)
         return
     budget.checks -= 1
-    before = utils.RATE_LIMIT_COUNT
-    links = await collect_links(g, quick=True)
-    limited = utils.RATE_LIMIT_COUNT != before
-    if links.get("discord"):
+    links = await collect_links(g, quick=True, owner_links=False)
+    if links["discord"]:
         links_by_id[uid] = links
         _remember_discord(uid, links)
         budget.found += 1
         budget.strikes = 0
-    elif limited:
-        budget.limited += 1
+    elif not links["complete"]:
+        budget.failed += 1
         budget.strikes += 1
         budget.unchecked.add(uid)
-        await asyncio.sleep(3)
     else:
         budget.strikes = 0
         _remember_none(uid)
@@ -622,7 +662,11 @@ async def _precheck(candidates: list, links_by_id: dict, budget: _Budget):
         async with sem:
             await _check_game(g, links_by_id, budget)
 
-    await asyncio.gather(*(worker(g) for g in candidates), return_exceptions=True)
+    results = await asyncio.gather(*(worker(g) for g in candidates), return_exceptions=True)
+    for g, r in zip(candidates, results):
+        if isinstance(r, Exception):
+            warn(f"[discord-check] {g.get('id')}: {r!r}")
+            budget.unchecked.add(g["id"])
 
 
 def _pending_ids(now: float) -> list:
@@ -644,33 +688,8 @@ def _update_pending(candidates: list, unchecked: set):
 
 
 def _pick_with_discord(matches: list, links_by_id: dict) -> list:
-    """The first POSTS_PER_CYCLE matches that have a Discord link (game, group or owner)."""
+    """The first POSTS_PER_CYCLE matches that have a Discord link on the game or its group."""
     return [g for g in matches if g["id"] in links_by_id][:POSTS_PER_CYCLE]
-
-
-def _top_up(selected: list, sources: list):
-    """Fewer than MIN_POSTS_PER_SCAN games have a Discord: fill up with games that were
-    confirmed to have none (never with games whose Discord status is still unknown)."""
-    chosen = {(key, g["id"]) for _, key, g in selected}
-    per_channel = defaultdict(int)
-    for _, key, _g in selected:
-        per_channel[key] += 1
-    now = time.time()
-    extra = []
-    for entry, key, matches in sources:
-        for g in matches:
-            t = _no_discord.get(g["id"])
-            if t and now - t < NO_DISCORD_TTL and (key, g["id"]) not in chosen:
-                extra.append((entry, key, g))
-    extra.sort(key=lambda x: x[2].get("playing", 0), reverse=True)
-    for entry, key, g in extra:
-        if len(selected) >= MIN_POSTS_PER_SCAN:
-            break
-        if per_channel[key] >= POSTS_PER_CYCLE:
-            continue
-        selected.append((entry, key, g))
-        per_channel[key] += 1
-        entry["topped_up"] = entry.get("topped_up", 0) + 1
 
 
 # ----------------------------------------------------------------- posting
@@ -681,7 +700,7 @@ async def send_game(bot, channel_id: int, data: dict):
     await channel.send(view=GameView(data))
 
 
-async def _post_all(bot, selected: list, datas: dict, posted: dict):
+async def _post_all(bot, selected: list, datas: dict):
     """Posts the selected games. Channels run side by side (each has its own Discord rate limit),
     games within one channel go out one after another."""
     by_channel = defaultdict(list)
@@ -694,8 +713,8 @@ async def _post_all(bot, selected: list, datas: dict, posted: dict):
             if not data:
                 entry["errors"].append("missing data")
                 continue
-            if REQUIRE_DISCORD and not data["links"].get("discord"):
-                continue  # the full lookup found no Discord after all: never post it
+            if not _game_or_group(data["links"]):
+                continue  # the full lookup found no game/group Discord after all: never post it
             try:
                 await send_game(bot, entry["channel_id"], data)
             except Exception as e:
@@ -703,13 +722,13 @@ async def _post_all(bot, selected: list, datas: dict, posted: dict):
                 entry["errors"].append(str(e)[:80])
                 continue
             entry["posted"].append(game.get("name", "?"))
-            posted[key] = (list(posted.get(key, [])) + [game["id"]])[-MAX_REMEMBERED:]
+            _posted[key] = (list(_posted.get(key, [])) + [game["id"]])[-MAX_REMEMBERED:]
             await asyncio.sleep(POST_DELAY)
 
     try:
         await asyncio.gather(*(post_channel(k, items) for k, items in by_channel.items()))
     finally:
-        _write_json(POSTED_FILE, posted)
+        await asyncio.to_thread(_write_json, POSTED_FILE, _posted)
 
 
 # -------------------------------------------------------------------- scan
@@ -725,9 +744,11 @@ async def run_cycle(bot, post: bool = True) -> dict:
 
 
 async def _run_cycle(bot, post: bool) -> dict:
-    report = {"posted_mode": post, "charts": [], "searches": [], "found": 0, "details": 0, "feeds": []}
+    report = {
+        "posted_mode": post, "charts": {}, "sorts_failed": 0, "searches": 0, "searches_failed": 0,
+        "search_games": 0, "found": 0, "details": 0, "feeds": [],
+    }
     utils.LAST_WARNINGS.clear()
-    posted = _load_posted()
 
     ids = await discover_universe_ids(report)
     t_now = time.time()
@@ -736,24 +757,28 @@ async def _run_cycle(bot, post: bool) -> dict:
     games = await fetch_game_details(to_fetch)
     now = datetime.now(timezone.utc)
     _note_games(games, now)
+    sorts_read = sum(n for n, _ in report["charts"].values())
     report.update(found=len(ids), details=len(games), skipped=len(ids) - len(fresh))
-    print(f"[feed] {report['variant']}: found {len(ids)} games, {len(ids) - len(fresh)} skipped, {len(games)} with details")
+    print(
+        f"[feed] read {sorts_read} sorts + {report['searches']} searches "
+        f"({report['sorts_failed'] + report['searches_failed']} failed): found {len(ids)} games, "
+        f"{len(ids) - len(fresh)} skipped, {len(games)} with details | pacing {utils.gate_report()}"
+    )
 
     per_feed = []  # (feed, channel key, matches)
     for feed in FEEDS:
         key = str(feed["channel_id"])
-        seen = {str(x) for x in posted.get(key, [])}
+        seen = {str(x) for x in _posted.get(key, [])}
         per_feed.append((feed, key, pick_games(games, feed, seen, now)))
 
     # check candidates in parallel, taking turns between channels so each gets a share; answers are cached 24h
     candidates = _interleave([matches for _, _, matches in per_feed])
-    links_by_id = {}  # universe id -> links (only games that have a Discord)
-    budget = _Budget()
+    links_by_id = {}  # universe id -> links (only games that have a Discord on the game or group)
+    budget = _Budget(deadline=time.monotonic() + CHECK_SECONDS)
     await _precheck(candidates, links_by_id, budget)
     _update_pending(candidates, budget.unchecked)
 
     selected = []  # (feed entry, channel key, game)
-    sources = []  # (feed entry, channel key, matches), for the top-up below
     for feed, key, matches in per_feed:
         chosen = _pick_with_discord(matches, links_by_id)
         entry = {
@@ -765,27 +790,25 @@ async def _run_cycle(bot, post: bool) -> dict:
             "errors": [],
         }
         report["feeds"].append(entry)
-        sources.append((entry, key, matches))
         selected += [(entry, key, g) for g in chosen]
-        print(f"[feed] channel {key}: {len(matches)} new match(es), {len(chosen)} to post")
-
-    if not REQUIRE_DISCORD and len(selected) < MIN_POSTS_PER_SCAN:
-        _top_up(selected, sources)
+        print(f"[feed] channel {key}: {len(matches)} new match(es), {len(chosen)} with Discord to post")
 
     used = MAX_DISCORD_CHECKS - budget.checks
     print(
         f"[feed] discord check: {used} checked, {budget.found} found, {budget.cached} cached, "
-        f"{budget.known_none} known none, {budget.limited} cut short by rate limit, {len(_pending)} waiting"
+        f"{budget.known_none} known none, {budget.failed} failed/rate limited, {len(_pending)} waiting"
     )
-    report["discord_check"] = (used, budget.found, budget.limited, budget.cached, budget.known_none, len(_pending))
+    report["discord_check"] = (used, budget.found, budget.failed, budget.cached, budget.known_none, len(_pending))
 
     if post and selected:
         unique = list({g["id"]: g for _, _, g in selected}.values())
-        datas = await build_game_data_batch(unique)  # full link lookup, mostly cached by now
+        datas = await build_game_data_batch(unique, owner_links=False)  # full link lookup, mostly cached by now
         for uid, d in datas.items():
-            if d["links"].get("discord"):
+            if _game_or_group(d["links"]):
                 _remember_discord(uid, d["links"])
-        await _post_all(bot, selected, datas, posted)
+            elif uid in links_by_id:  # the full lookup failed this time, but the quick check had found one
+                d["links"] = links_by_id[uid]
+        await _post_all(bot, selected, datas)
 
     _save_discord_cache()
     _save_never()
@@ -796,22 +819,26 @@ async def _run_cycle(bot, post: bool) -> dict:
 def format_report(report: dict) -> str:
     mode = "posted" if report["posted_mode"] else "dry run, nothing posted"
     lines = [f"**Feed scan** ({mode})"]
-    charts = ", ".join(f"{v} {ns} sorts → {n}" for v, ns, n in report["charts"])
-    lines.append("Charts: " + (charts or "none"))
-    if report["searches"]:
-        lines.append("Searches: " + ", ".join(f"{k} {n}" for k, n in report["searches"]))
+    sorts = sum(n for n, _ in report["charts"].values())
+    games = sum(g for _, g in report["charts"].values())
+    lines.append(
+        f"Charts: {sorts} sorts over {len(report['charts'])} variants → {games} games"
+        + (f" ({report['sorts_failed']} failed)" if report["sorts_failed"] else "")
+    )
+    lines.append(
+        f"Searches: {report['searches']} → {report['search_games']} games"
+        + (f" ({report['searches_failed']} failed)" if report["searches_failed"] else "")
+    )
     lines.append(f"Games found: {report['found']} ({report.get('skipped', 0)} skipped as known-bad, details for {report['details']})")
     lines.append("Pacing: " + utils.gate_report())
     if report.get("discord_check"):
-        c, ok, lim, cached, none, waiting = report["discord_check"]
+        c, ok, bad, cached, none, waiting = report["discord_check"]
         lines.append(
             f"Discord: {c} checked, {ok} found, {cached} cached, {none} known none, "
-            f"{lim} rate limited, {waiting} waiting"
+            f"{bad} failed/rate limited, {waiting} waiting"
         )
     for f in report["feeds"]:
         line = f"#…{str(f['channel_id'])[-4:]}: {f['matches_total']} match(es), {f['with_discord']} with Discord"
-        if f.get("topped_up"):
-            line += f" (+{f['topped_up']} without)"
         if f["matches"]:
             line += " → " + ", ".join(f"{n} ({c} CCU)" for n, c in f["matches"][:3])
         if f["posted"]:
@@ -824,17 +851,21 @@ def format_report(report: dict) -> str:
     return "\n".join(lines)[:1900]
 
 
-def start_feed(bot):
-    @tasks.loop(seconds=SCAN_GAP_SECONDS)
-    async def feed_loop():
+async def _feed_loop(bot):
+    """A plain loop (not tasks.loop): tasks.loop starts the next scan right away when a scan ran
+    longer than the interval, which meant scans ran back to back with NO pause."""
+    await bot.wait_until_ready()
+    await utils.load_emojis(bot)  # so the very first post already has the custom emojis
+    while True:
         try:
             await run_cycle(bot)
+        except asyncio.CancelledError:
+            raise
         except Exception:
             traceback.print_exc()
+        await asyncio.sleep(SCAN_GAP_SECONDS)
 
-    @feed_loop.before_loop
-    async def _wait_ready():
-        await bot.wait_until_ready()
-        await utils.load_emojis(bot)  # so the very first post already has the custom emojis
 
-    feed_loop.start()
+def start_feed(bot) -> asyncio.Task:
+    """Starts the endless scan loop. Keep the returned task (main.py cancels it on shutdown)."""
+    return asyncio.get_running_loop().create_task(_feed_loop(bot), name="feed-loop")

@@ -31,11 +31,12 @@ class BloxBot(commands.Bot):
         intents.message_content = True  # needed to read "skip" and image uploads in /log
         super().__init__(command_prefix=commands.when_mentioned, intents=intents)
         self._cookie_checked = False
+        self.feed_task = None
 
     async def setup_hook(self):
         # Sync once at startup (on_ready can fire many times and syncing there is rate limited)
         await self.tree.sync()
-        start_feed(self)
+        self.feed_task = start_feed(self)
 
     async def on_ready(self):
         print(f"Logged in as {self.user}")
@@ -45,6 +46,8 @@ class BloxBot(commands.Bot):
             await check_cookie()  # prints if the Roblox cookie works
 
     async def close(self):
+        if self.feed_task:
+            self.feed_task.cancel()
         await close_session()
         await super().close()
 

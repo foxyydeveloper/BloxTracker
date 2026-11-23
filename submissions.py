@@ -23,7 +23,6 @@ from typing import Optional
 import discord
 from discord import app_commands
 
-import utils
 from transcripts import Transcript, build_transcript
 from utils import (
     MAX_FILES_PER_MESSAGE,
@@ -150,35 +149,51 @@ def deal_text(key: str, price: Optional[int], percent: Optional[int]) -> str:
     return DEAL_LABELS[key]
 
 
-def parse_owner_id(text: str) -> Optional[int]:
-    text = (text or "").strip()
-    m = re.fullmatch(r"\d{1,20}", text) or re.search(r"/users/(\d+)", text)
-    return int(m.group(1) if m.lastindex else m.group(0)) if m else None
-
-
-async def verify_owner(game: dict, owner_id: int) -> str:
-    """Checks that owner_id really owns the game (the creator, or the group's owner for group games).
-    Returns the owner's Roblox name; raises GameStatsError if it doesn't match or can't be checked."""
-    creator = game.get("creator") or {}
-    if creator.get("type") == "Group":
-        owner = (await utils._group_info(creator.get("id"))).get("owner") or {}
-        real_id, name = owner.get("userId"), owner.get("username") or owner.get("displayName")
-    else:
-        real_id, name = creator.get("id"), creator.get("name")
-    if real_id is None:
-        raise GameStatsError("I couldn't confirm who owns that game right now (Roblox didn't tell me). Try again soon.")
-    if int(real_id) != owner_id:
-        raise GameStatsError(f"❌ `{owner_id}` is not the owner of **{game['name']}**. Double-check the Owner ID.")
-    return name or str(owner_id)
+DISCORD_EPOCH_MS = 1_420_070_400_000  # Discord IDs are "snowflakes": the first 42 bits are ms since 2015-01-01
+DISCORD_ID_MIN_DIGITS, DISCORD_ID_MAX_DIGITS = 17, 20  # real user IDs today have 17-19 digits
 
 
 def parse_discord_id(text: str) -> Optional[int]:
-    """Accepts a Discord user ID, a <@mention> or a discord.com/users/ID link."""
+    """A Discord user ID (17-20 digits), a <@mention> or a discord.com/users/ID link -> the ID.
+    Besides the digit count, the ID must decode to a date between 2015 and now (so random numbers fail)."""
     text = (text or "").strip()
-    m = re.fullmatch(r"<@!?(\d{15,21})>|(\d{15,21})", text) or re.search(r"discord(?:app)?\.com/users/(\d{15,21})", text)
+    digits = rf"\d{{{DISCORD_ID_MIN_DIGITS},{DISCORD_ID_MAX_DIGITS}}}"
+    m = re.fullmatch(rf"<@!?({digits})>|({digits})", text) or re.search(rf"discord(?:app)?\.com/users/({digits})", text)
     if not m:
         return None
-    return int(next(g for g in m.groups() if g))
+    value = int(next(g for g in m.groups() if g))
+    created_ms = (value >> 22) + DISCORD_EPOCH_MS
+    if value >= 1 << 64 or created_ms > time.time() * 1000 + 86_400_000:
+        return None
+    return value
+
+
+def discord_id_problem(text: str) -> str:
+    """Why `text` isn't a Discord ID, in words a scout understands."""
+    text = (text or "").strip()
+    if text.isdigit():
+        if len(text) < DISCORD_ID_MIN_DIGITS:
+            return (
+                f"`{text}` has only {len(text)} digits. A Discord user ID has {DISCORD_ID_MIN_DIGITS}-"
+                f"{DISCORD_ID_MAX_DIGITS} digits (that looks like a Roblox ID, which is not what I need here)."
+            )
+        if len(text) > DISCORD_ID_MAX_DIGITS:
+            return f"`{text[:30]}` has {len(text)} digits. A Discord user ID has {DISCORD_ID_MIN_DIGITS}-{DISCORD_ID_MAX_DIGITS} digits."
+        return f"`{text}` isn't a real Discord ID (it doesn't decode to a valid date). Copy it again with Developer Mode on."
+    return (
+        "That isn't a Discord user ID. Turn on Developer Mode, right-click the owner, choose **Copy User ID** "
+        f"and paste the {DISCORD_ID_MIN_DIGITS}-{DISCORD_ID_MAX_DIGITS} digit number (an @mention or discord.com/users/ link also works)."
+    )
+
+
+def roblox_owner(data: dict):
+    """(Roblox user id, name) of the game's owner as Roblox reports it (the creator, or the group's
+    owner for group games). Information only: it is NOT compared with anything the scout typed."""
+    owner = (data.get("links") or {}).get("owner")
+    if not owner:
+        return None, None
+    m = re.search(r"/users/(\d+)/", owner.get("url") or "")
+    return (int(m.group(1)) if m else None), owner.get("name")
 
 
 def ticket_name(game_name: str, uid: str) -> str:
@@ -366,12 +381,15 @@ class SubmissionView(GameView):
             )
         row.append(CloseSubmissionButton(uid))
 
-        owner = (
-            f"**Owner:** [{discord.utils.escape_markdown(rec['owner_name'])}](https://www.roblox.com/users/{rec['owner_id']}/profile)"
-            f" (`{rec['owner_id']}`)"
-        )
+        if rec.get("owner_id"):
+            owner = (
+                f"**Roblox Owner:** [{discord.utils.escape_markdown(rec.get('owner_name') or 'Owner')}]"
+                f"(https://www.roblox.com/users/{rec['owner_id']}/profile)"
+            )
+        else:
+            owner = "**Roblox Owner:** unknown"
         if rec.get("owner_discord_id"):
-            owner += f" • <@{rec['owner_discord_id']}> *(Discord: scout-provided)*"
+            owner += f" • **Discord:** <@{rec['owner_discord_id']}> (`{rec['owner_discord_id']}`)"
         top = discord.ui.Container(
             discord.ui.TextDisplay(f"## 📥 {discord.utils.escape_markdown(rec['name'])}\n-# New game submission"),
             discord.ui.TextDisplay(
@@ -560,10 +578,9 @@ async def _close_ticket(client, channel, closed_by, uid: Optional[str]):
 @app_commands.command(name="submit-game", description="Submit a game you scouted")
 @app_commands.describe(
     link="Roblox game link",
-    owner_id="Roblox user ID of the game's owner (for group games: the group owner)",
+    owner_id="The game owner's DISCORD user ID (17-20 digits; an @mention or discord.com/users/ link also works)",
     deal_type="What the owner is offering",
     proof="Screenshot proof of the stats",
-    owner_discord="The owner's Discord (ID, @mention or discord.com/users/ link) for the Owner Discord button",
     price_usd="Only for '$[Y] for X%': the price Y in USD",
     percent="Only for '$[Y] for X%': the percentage X",
 )
@@ -576,7 +593,6 @@ async def submit_game(
     owner_id: str,
     deal_type: app_commands.Choice[str],
     proof: discord.Attachment,
-    owner_discord: Optional[str] = None,
     price_usd: Optional[app_commands.Range[int, 1, 100_000_000]] = None,
     percent: Optional[app_commands.Range[int, 1, 100]] = None,
 ):
@@ -586,14 +602,9 @@ async def submit_game(
         await interaction.followup.send(text, ephemeral=True)
 
     # --- cheap input checks first
-    owner = parse_owner_id(owner_id)
-    if owner is None:
-        return await reply("The Owner ID must be a number (the digits in their Roblox profile link).")
-    owner_dc = None
-    if owner_discord and owner_discord.strip():
-        owner_dc = parse_discord_id(owner_discord)
-        if owner_dc is None:
-            return await reply("I couldn't read that Owner Discord. Use their Discord user ID, an @mention or a discord.com/users/ link.")
+    owner_dc = parse_discord_id(owner_id)
+    if owner_dc is None:
+        return await reply(discord_id_problem(owner_id))
     if not is_image(proof):
         return await reply("The proof must be an image (png, jpg, gif or webp).")
     key = deal_type.value
@@ -602,22 +613,30 @@ async def submit_game(
     if key != "revenue_share" and (price_usd is not None or percent is not None):
         return await reply("`price_usd` and `percent` are only for the **$[Y] for X%** deal type.")
 
-    # --- game lookup + owner verification
+    # --- game lookup (no owner check: Roblox can't tell us anything about someone's Discord account)
     try:
         data = await fetch_game_data(link, with_links=True, thumbs=THUMBNAILS)
-        game = data["game"]
-        owner_name = await verify_owner(game, owner)
     except GameStatsError as e:
         return await reply(str(e))
+    game = data["game"]
+
+    # --- does that Discord account really exist? (a well-formed ID can still belong to nobody)
+    try:
+        await interaction.client.fetch_user(owner_dc)
+    except discord.NotFound:
+        return await reply(f"No Discord account exists with the ID `{owner_dc}`. Double-check the Owner ID.")
+    except discord.HTTPException:
+        pass  # Discord hiccup: the ID is well-formed, so don't block the submission on it
+    roblox_id, roblox_name = roblox_owner(data)
 
     uid = str(data["universe_id"])
     rec = {
         "name": game["name"],
         "place_id": str(game["rootPlaceId"]),
         "link": f"https://www.roblox.com/games/{game['rootPlaceId']}",
-        "owner_id": owner,
-        "owner_name": owner_name,
-        "owner_discord_id": owner_dc,
+        "owner_id": roblox_id,  # the Roblox owner, as Roblox reports it (may be None)
+        "owner_name": roblox_name,
+        "owner_discord_id": owner_dc,  # the Discord owner, as given by the scout
         "deal": deal_text(key, price_usd, percent),
         "scout_id": interaction.user.id,
         "scout_name": str(interaction.user),

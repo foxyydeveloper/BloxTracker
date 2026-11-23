@@ -2,6 +2,7 @@
 
 import asyncio
 import os
+import random
 import re
 import time
 from collections import deque
@@ -15,7 +16,7 @@ from PIL import Image, ImageChops, ImageDraw, ImageFilter
 
 # ------------------------------------------------------------------ config
 
-PLACE_RE = re.compile(r"roblox\.com/(?:[a-z]{2}/)?games/(\d+)")
+PLACE_RE = re.compile(r"roblox\.com/(?:[a-z]{2}(?:-[a-z]{2,4})?/)?games/(\d+)", re.I)
 # discord.gg/abc, discord.com/invite/abc, discordapp.com/invite/abc (with or without https://)
 DISCORD_RE = re.compile(
     r"(?:https?://)?(?:www\.)?(?:discord\.gg|discord(?:app)?\.com/invite)/([A-Za-z0-9-]{2,32})",
@@ -107,48 +108,72 @@ def recently_rate_limited(seconds: float = 20) -> bool:
 
 
 class _Gate:
-    """Adaptive pacing for one Roblox API: speeds up while requests succeed, backs off after a 429.
-    This replaces fixed sleeps, so the bot runs as fast as Roblox currently allows."""
+    """Adaptive pacing for one Roblox API (requests per second, spaced evenly, never in bursts).
 
-    def __init__(self, base: float, floor: float, ceiling: float):
-        self.interval = base
+    * Speeds up gently while requests succeed (fast up to the last known safe speed, careful above it).
+    * On a 429 it halves its speed, remembers 70% of the old speed as the new "safe" speed, and PAUSES
+      EVERY request to that API until Retry-After has passed (including ones already waiting).
+    So it settles just under whatever limit Roblox currently applies to this IP."""
+
+    def __init__(self, start: float, floor: float, ceiling: float):
+        self.rate = start
         self.floor = floor
         self.ceiling = ceiling
+        self.safe = ceiling
         self._next = 0.0
+        self._blocked_until = 0.0
         self._streak = 0
-        self._last_limited = 0.0
+        self._last_cut = 0.0
+
+    @property
+    def interval(self) -> float:
+        return 1 / self.rate
+
+    def penalty(self) -> float:
+        """Seconds this API is still paused for."""
+        return max(0.0, self._blocked_until - time.monotonic())
 
     async def wait(self):
-        now = time.monotonic()
-        start = max(now, self._next)  # reserve a slot (no await between read and write, so no race)
-        self._next = start + self.interval
-        if start > now:
-            await asyncio.sleep(start - now)
+        while True:
+            now = time.monotonic()
+            if now < self._blocked_until:  # paused after a 429: everybody waits, nobody sneaks through
+                await asyncio.sleep(self._blocked_until - now)
+                continue
+            start = max(now, self._next)  # reserve a slot (no await between read and write, so no race)
+            self._next = start + 1 / self.rate
+            if start > now:
+                await asyncio.sleep(start - now)
+            if time.monotonic() >= self._blocked_until:  # a 429 may have landed while we slept
+                return
 
     def ok(self):
         self._streak += 1
-        if self._streak >= 15:  # 15 good requests in a row: go a bit faster
+        if self._streak >= 20:
             self._streak = 0
-            self.interval = max(self.floor, self.interval * 0.85)
+            if self.rate < self.safe:
+                self.rate = min(self.ceiling, self.rate * 1.25)
+            else:
+                self.rate = min(self.ceiling, self.rate * 1.03)  # above the old limit: creep
 
     def limited(self, wait: float):
-        self._streak = 0
         now = time.monotonic()
-        if now - self._last_limited > 3:  # parallel requests share one 429; slow down once, not N times
-            self.interval = min(self.ceiling, self.interval * 1.7)
-        self._last_limited = now
-        self._next = max(self._next, now + wait)
+        self._streak = 0
+        if now - self._last_cut > 2:  # parallel requests share one 429; cut once, not N times
+            self.safe = max(self.floor, self.rate * 0.7)
+            self.rate = max(self.floor, self.rate * 0.5)
+            self._last_cut = now
+        self._blocked_until = max(self._blocked_until, now + wait)
 
 
-# name -> (start interval, fastest, slowest) in seconds between requests
+# name -> (start, slowest, fastest) in requests per second
 _GATES = {
-    "explore": _Gate(0.15, 0.06, 6),
-    "search": _Gate(0.5, 0.25, 20),
-    "games": _Gate(0.1, 0.03, 4),
-    "thumbs": _Gate(0.12, 0.05, 4),
-    "groups": _Gate(0.2, 0.08, 6),
-    "users": _Gate(0.2, 0.08, 6),
-    "other": _Gate(0.2, 0.08, 6),
+    "explore": _Gate(1.0, 0.15, 4),
+    "search": _Gate(1.0, 0.15, 3),
+    "games": _Gate(4.0, 0.5, 12),
+    "thumbs": _Gate(3.0, 0.5, 8),
+    "groups": _Gate(3.0, 0.3, 8),
+    "users": _Gate(3.0, 0.3, 8),
+    "other": _Gate(3.0, 0.3, 8),
 }
 _GATE_HOSTS = (
     ("explore-api", "explore"),
@@ -167,9 +192,13 @@ def _gate_for(url: str) -> _Gate:
     return _GATES["other"]
 
 
+def gate_penalty(name: str) -> float:
+    return _GATES[name].penalty()
+
+
 def gate_report() -> str:
     """Current pacing per API, shown by /feedscan."""
-    return ", ".join(f"{k} {g.interval:.2f}s" for k, g in _GATES.items() if k != "other")
+    return ", ".join(f"{k} {g.rate:.1f}/s" for k, g in _GATES.items() if k != "other")
 
 
 _session = None
@@ -195,44 +224,52 @@ async def close_session():
 
 def _retry_after(resp) -> float:
     try:
-        return max(1.0, float(resp.headers.get("Retry-After", 3)))
+        wait = max(1.0, float(resp.headers.get("Retry-After", 4)))
     except (TypeError, ValueError):
-        return 3.0
+        wait = 4.0
+    return wait + random.uniform(0, 1)  # jitter, so waiting requests don't all wake in the same instant
 
 
-async def request_json(url: str, headers: dict = None):
-    """GET json, paced per API by an adaptive gate. On HTTP 429 the gate slows down, honours
-    Retry-After (up to 15s) and the request is retried up to twice."""
+async def request_json(url: str, headers: dict = None, retries: int = 2):
+    """GET json, paced per API by an adaptive gate. On HTTP 429 the whole API pauses for Retry-After
+    (up to 15s) and the request is retried up to `retries` times."""
     global LAST_429, RATE_LIMIT_COUNT
     gate = _gate_for(url)
     session = get_session()
-    for attempt in (1, 2, 3):
+    for attempt in range(retries + 1):
         await gate.wait()
         async with session.get(url, headers=headers) as r:
             if r.status == 429:
                 LAST_429 = time.monotonic()
                 RATE_LIMIT_COUNT += 1
                 wait = _retry_after(r)
-                gate.limited(wait)  # the next gate.wait() sleeps through the Retry-After
-                if attempt < 3 and wait <= 15:
+                gate.limited(wait)
+                if attempt < retries and wait <= 15:
                     continue
                 raise RateLimited(f"Roblox is rate limiting me, try again in about {int(wait)}s.")
             r.raise_for_status()
             gate.ok()
-            return await r.json()
+            return await r.json(content_type=None)
 
 
-async def safe_json(url: str, label: str, headers: dict = None) -> dict:
-    """Optional lookups must never break a command: return {} on any failure."""
+async def safe_json(url: str, label: str, headers: dict = None, retries: int = 2):
+    """Optional lookups must never break a command.
+    Returns the data, {} when Roblox says there is nothing there (400/403/404), or None when the
+    lookup failed for a temporary reason (rate limit, 5xx, timeout, bad cookie): None must never be
+    treated as "no Discord", only as "try again later"."""
     try:
-        return await request_json(url, headers)
+        return await request_json(url, headers, retries)
     except RateLimited as e:
         warn(f"[{label}] {e}")
     except aiohttp.ClientResponseError as e:
+        if e.status in (400, 403, 404):
+            return {}
         warn(f"[{label}] HTTP {e.status}")
+    except asyncio.TimeoutError:
+        warn(f"[{label}] timed out")
     except Exception as e:
-        warn(f"[{label}] failed: {e}")
-    return {}
+        warn(f"[{label}] failed: {e!r}")
+    return None
 
 
 # ------------------------------------------------------------ roblox cookie
@@ -380,8 +417,9 @@ def _dedupe(pairs: list) -> list:
     return out
 
 
-async def _social_entries(kind: str, ident) -> list:
-    """Social links of a game or a group. Roblox needs a logged-in cookie for both. Cached for a day."""
+async def _social_entries(kind: str, ident):
+    """Social links of a game or a group (needs a logged-in cookie). Cached for a day.
+    Returns a list, or None if the lookup failed temporarily (so callers don't treat it as 'none')."""
     key = (kind, ident)
     cached = _SOCIAL_CACHE.get(key)
     if cached is not None:
@@ -398,31 +436,33 @@ async def _social_entries(kind: str, ident) -> list:
     else:
         url = f"https://groups.roblox.com/v1/groups/{ident}/social-links"
     data = await safe_json(url, f"{kind}-socials (401 = bad/expired ROBLOX_COOKIE)", headers)
-    if not data:  # failed lookup: don't cache, try again next time
-        return []
+    if data is None:  # temporary failure: don't cache, try again next time
+        return None
     entries = data.get("data") or []
     _SOCIAL_CACHE.put(key, entries)
     return entries
 
 
-async def _group_info(group_id) -> dict:
+async def _group_info(group_id):
+    """Group info dict, {} if it doesn't exist, None on a temporary failure."""
     cached = _GROUP_CACHE.get(group_id)
     if cached is not None:
         return cached
     info = await safe_json(f"https://groups.roblox.com/v1/groups/{group_id}", "group")
-    if info:
+    if info is not None:
         _GROUP_CACHE.put(group_id, info)
     return info
 
 
-async def _user_bio(user_id) -> str:
+async def _user_bio(user_id):
     cached = _BIO_CACHE.get(user_id)
     if cached is not None:
         return cached
     info = await safe_json(f"https://users.roblox.com/v1/users/{user_id}", "user-bio")
+    if info is None:
+        return None
     bio = info.get("description") or ""
-    if info:
-        _BIO_CACHE.put(user_id, bio)
+    _BIO_CACHE.put(user_id, bio)
     return bio
 
 
@@ -430,18 +470,23 @@ def _owner(user_id, name) -> dict:
     return {"name": name or "Owner", "url": f"https://www.roblox.com/users/{user_id}/profile"}
 
 
-async def collect_links(game: dict, quick: bool = False) -> dict:
+async def collect_links(game: dict, quick: bool = False, owner_links: bool = True) -> dict:
     """Finds the Roblox group, the owner and every Discord link of a game.
 
     Sources, cheapest first: game description (free) -> game social links -> group social links
-    -> group page -> owner's profile bio.
+    -> group page (its description) -> owner's profile bio (only if owner_links).
     quick=True checks them one by one and stops at the first Discord found (used to decide if a
     game is worth posting); quick=False reads them in parallel and collects them all.
+    owner_links=False ignores the owner's profile: only the GAME and its GROUP count (the feed).
+
+    The result has "complete": False when some lookup failed temporarily and no Discord was found,
+    so the caller knows "no Discord" isn't certain and must not cache it.
     """
     creator = game.get("creator") or {}
     creator_id = creator.get("id")
     is_group = bool(creator_id) and creator.get("type") == "Group"
     group = owner = owner_id = None
+    failed = False
 
     if is_group:
         group = {
@@ -453,16 +498,29 @@ async def collect_links(game: dict, quick: bool = False) -> dict:
         owner = _owner(creator_id, creator.get("name"))
 
     async def game_socials():
-        return _social_pairs(await _social_entries("game", game["id"]), "Game") if game.get("id") else []
+        nonlocal failed
+        if not game.get("id"):
+            return []
+        entries = await _social_entries("game", game["id"])
+        failed |= entries is None
+        return _social_pairs(entries, "Game")
 
     async def group_socials():
-        return _social_pairs(await _social_entries("group", creator_id), "Group") if is_group else []
+        nonlocal failed
+        if not is_group:
+            return []
+        entries = await _social_entries("group", creator_id)
+        failed |= entries is None
+        return _social_pairs(entries, "Group")
 
     async def group_page():
-        nonlocal owner, owner_id
+        nonlocal owner, owner_id, failed
         if not is_group:
             return []
         info = await _group_info(creator_id)
+        if info is None:
+            failed = True
+            return []
         group["name"] = info.get("name") or group["name"]
         owner_info = info.get("owner") or {}
         if owner_info.get("userId"):
@@ -471,7 +529,12 @@ async def collect_links(game: dict, quick: bool = False) -> dict:
         return _text_pairs(info.get("description"), "Group")
 
     async def owner_bio():
-        return _text_pairs(await _user_bio(owner_id), "Owner") if owner_id else []
+        nonlocal failed
+        if not (owner_links and owner_id):
+            return []
+        bio = await _user_bio(owner_id)
+        failed |= bio is None
+        return _text_pairs(bio, "Owner")
 
     pairs = _text_pairs(game.get("description"), "Game")
     if quick:
@@ -488,7 +551,8 @@ async def collect_links(game: dict, quick: bool = False) -> dict:
         if is_group:  # the owner is only known once the group page is read
             pairs += await owner_bio()
 
-    return {"group": group, "owner": owner, "discord": _dedupe(pairs)}
+    found = _dedupe(pairs)
+    return {"group": group, "owner": owner, "discord": found, "complete": bool(found) or not failed}
 
 
 # ------------------------------------------------------- shared fetching
@@ -513,6 +577,7 @@ async def _fetch_extras(ids: str, thumbs: int):
         safe_json(_ICONS_URL.format(ids=ids), "icons"),
         safe_json(_THUMBS_URL.format(ids=ids, count=thumbs), "thumbnails") if thumbs else _nothing(),
     )
+    votes, icons, shots = votes or {}, icons or {}, shots or {}
     vote_map = {v["id"]: v for v in votes.get("data", []) if "id" in v}
     icon_map = {i["targetId"]: i["imageUrl"] for i in icons.get("data", []) if i.get("imageUrl") and "targetId" in i}
     thumb_map = {
@@ -554,6 +619,7 @@ async def fetch_game_data(link: str, with_links: bool = False, thumbs: int = 0) 
     if cached is not None:
         return cached
 
+    extras = None
     try:
         universe = await request_json(f"https://apis.roblox.com/universes/v1/places/{place_id}/universe")
         universe_id = universe.get("universeId")
@@ -568,21 +634,28 @@ async def fetch_game_data(link: str, with_links: bool = False, thumbs: int = 0) 
         game = details["data"][0]
         links = await collect_links(game) if with_links else {}
         vote_map, icon_map, thumb_map = await extras
+    except aiohttp.ClientResponseError as e:
+        if e.status in (400, 404):
+            raise GameStatsError("I couldn't find that game.") from e
+        raise GameStatsError("Couldn't reach Roblox right now, try again later.") from e
     except (aiohttp.ClientError, asyncio.TimeoutError) as e:
         raise GameStatsError("Couldn't reach Roblox right now, try again later.") from e
+    finally:
+        if extras is not None and not extras.done():
+            extras.cancel()
 
     result = _game_data(game, vote_map, icon_map, thumb_map, links)
     _GAME_CACHE.put(cache_key, result)
     return result
 
 
-async def build_game_data_batch(games: list) -> dict:
+async def build_game_data_batch(games: list, owner_links: bool = False) -> dict:
     """universe id -> game data (same shape as fetch_game_data) for many games at once.
     One request each for votes, icons and screenshots covers every game."""
     ids = ",".join(str(g["id"]) for g in games)
     (vote_map, icon_map, thumb_map), all_links = await asyncio.gather(
         _fetch_extras(ids, THUMBNAILS),
-        asyncio.gather(*(collect_links(g) for g in games)),  # mostly cached by the feed's earlier checks
+        asyncio.gather(*(collect_links(g, owner_links=owner_links) for g in games)),  # mostly cached
     )
     return {g["id"]: _game_data(g, vote_map, icon_map, thumb_map, links) for g, links in zip(games, all_links)}
 
