@@ -21,8 +21,9 @@ from utils import (
 )
 
 PER_MESSAGE_LIMIT = 10  # Discord's max attachments per message
-START_TIMEOUT = 60  # seconds to wait for the first upload
-IDLE_TIMEOUT = 30  # seconds to wait for a follow-up message after a full one
+START_TIMEOUT = 120  # seconds to wait for the first upload
+IDLE_TIMEOUT = 60  # seconds to wait for a follow-up message after each upload (type "done" to finish instantly)
+FINISH_WORDS = {"skip", "done"}
 
 
 class BloxBot(commands.Bot):
@@ -68,12 +69,17 @@ register_submission_commands(bot)  # /submit-game and /remove-game
 
 
 async def collect_images(interaction: discord.Interaction) -> list:
-    """Waits for the command user to upload images in the channel."""
+    """Waits for the command user to upload images in the channel.
+
+    Keeps listening after EVERY upload (a message with 9 images used to end it early, so a second
+    message with the rest was lost). It stops when the user types done/skip, the idle timer runs
+    out, or MAX_LOG_IMAGES is reached.
+    """
 
     def check(m: discord.Message) -> bool:
         if m.author.id != interaction.user.id or m.channel.id != interaction.channel_id:
             return False
-        return m.content.strip().lower() == "skip" or any(is_image(a) for a in m.attachments)
+        return m.content.strip().lower() in FINISH_WORDS or any(is_image(a) for a in m.attachments)
 
     images = []
     timeout = START_TIMEOUT
@@ -83,12 +89,10 @@ async def collect_images(interaction: discord.Interaction) -> list:
         except asyncio.TimeoutError:
             break
         batch = [a for a in msg.attachments if is_image(a)]
-        if not batch:  # they typed "skip"
-            break
         images.extend(batch)
-        if len(msg.attachments) < PER_MESSAGE_LIMIT:
-            break  # not a full message, so they're done uploading
-        timeout = IDLE_TIMEOUT
+        if not batch:  # they typed "skip" / "done"
+            break
+        timeout = IDLE_TIMEOUT  # wait for more messages; "done" ends it right away
     return images[:MAX_LOG_IMAGES]
 
 
@@ -158,8 +162,9 @@ async def log(interaction: discord.Interaction, link: str):
 
     await interaction.followup.send(
         f"📸 Send your images now in this channel (up to {MAX_LOG_IMAGES}).\n"
-        f"Discord allows {PER_MESSAGE_LIMIT} per message, so send any extra in a second message.\n"
-        f"Type `skip` for no images. Waiting {START_TIMEOUT}s...",
+        f"Discord allows {PER_MESSAGE_LIMIT} per message, so send any extra in more messages.\n"
+        f"Type `done` when you've sent everything (or `skip` for no images). "
+        f"I wait {START_TIMEOUT}s for the first upload, then {IDLE_TIMEOUT}s after each one.",
         ephemeral=True,
     )
     images = await collect_images(interaction)

@@ -1,7 +1,7 @@
 """Scout game submissions: /submit-game for scouts, /remove-game for the bot admin only.
 
 Every submission opens a private ticket channel named after the game. The card at the top has
-Game link / Owner Discord / Close Submission buttons. Closing (or /remove-game) saves a transcript
+Game link / Creator Dashboard / Owner Discord / Close Submission buttons. Closing (or /remove-game) saves a transcript
 (a PDF or tall images drawn by transcripts.py, nothing is hosted) to the #scout-transcripts channel
 and DMs it to the scout before the channel is deleted.
 
@@ -394,7 +394,7 @@ class ConfirmClose(discord.ui.View):
 
 class SubmissionView(GameView):
     """The normal game card with a submission header on top.
-    Top row: Game link | Owner Discord | Close Submission."""
+    Top row: Game link | Creator Dashboard | Owner Discord | Close Submission."""
 
     def __init__(self, data: dict, proof_name: str, rec: dict, uid: str):
         super().__init__(data, [], detailed=True)  # the proof lives in the top container, not with the thumbnails
@@ -404,6 +404,14 @@ class SubmissionView(GameView):
                 style=discord.ButtonStyle.link, label="Game Link", url=rec["link"], emoji=get_emoji("roblox")
             )
         ]
+        row.append(
+            discord.ui.Button(
+                style=discord.ButtonStyle.link,
+                label="Creator Dashboard",
+                url=f"https://create.roblox.com/dashboard/creations/experiences/{uid}/overview",  # uid = universe ID
+                emoji=get_emoji("roblox"),
+            )
+        )
         if rec.get("owner_discord_id"):
             row.append(
                 discord.ui.Button(
@@ -422,8 +430,6 @@ class SubmissionView(GameView):
             )
         else:
             owner = "**Roblox Owner:** unknown"
-        if rec.get("owner_discord_id"):
-            owner += f" • **Discord:** <@{rec['owner_discord_id']}> (`{rec['owner_discord_id']}`)"
         top = discord.ui.Container(
             discord.ui.TextDisplay(f"## 📥 {discord.utils.escape_markdown(rec['name'])}\n-# New game submission"),
             discord.ui.TextDisplay(
@@ -726,8 +732,8 @@ async def submit_game(
     try:
         await message.pin()
         await ticket.send(
-            f"{interaction.user.mention} your ticket is open. Chat with staff here, "
-            "and hit **Close Submission** at the top when you're done.",
+            f"{interaction.user.mention}, please submit stats (log the game) with `/log`. "
+            "Let's hope for GC and keep up the good work! ^ ^",
             allowed_mentions=discord.AllowedMentions(users=[interaction.user]),
         )
     except discord.HTTPException:
