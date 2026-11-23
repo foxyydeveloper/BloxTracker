@@ -7,6 +7,7 @@ from discord import app_commands
 from discord.ext import commands
 
 from feed import format_report, run_cycle, start_feed
+from submissions import admin_only, register_submission_commands
 from utils import (
     MAX_LOG_IMAGES,
     GameStatsError,
@@ -49,6 +50,7 @@ class BloxBot(commands.Bot):
 
 
 bot = BloxBot()
+register_submission_commands(bot)  # /submit-game and /remove-game
 
 
 async def collect_images(interaction: discord.Interaction) -> list:
@@ -78,6 +80,13 @@ async def collect_images(interaction: discord.Interaction) -> list:
 
 @bot.tree.error
 async def on_app_command_error(interaction: discord.Interaction, error: app_commands.AppCommandError):
+    if isinstance(error, app_commands.CheckFailure):  # e.g. admin-only / scouts-only commands
+        text = str(error) or "You can't use this command."
+        if interaction.response.is_done():
+            await interaction.followup.send(text, ephemeral=True)
+        else:
+            await interaction.response.send_message(text, ephemeral=True)
+        return
     # Show errors in the console AND to the user instead of silently hanging
     print("".join(traceback.format_exception(type(error), error, error.__traceback__)))
     msg = "Something went wrong. Check the bot console for details."
@@ -107,9 +116,9 @@ async def stats(interaction: discord.Interaction, link: str):
     await interaction.followup.send(view=view)
 
 
-@bot.tree.command(name="feedscan", description="Run a game feed scan now (admins only)")
+@bot.tree.command(name="feedscan", description="Run a game feed scan now (admin only)")
 @app_commands.describe(post="Actually post the matches (default: just show what it found)")
-@app_commands.default_permissions(administrator=True)
+@admin_only()
 async def feedscan(interaction: discord.Interaction, post: bool = False):
     await interaction.response.defer(ephemeral=True)
     try:

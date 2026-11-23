@@ -4,6 +4,7 @@ CCU / visits / age ranges and posts them (same card as /log, with the game's scr
 import asyncio
 import itertools
 import json
+import math
 import os
 import random
 import time
@@ -21,12 +22,37 @@ import utils
 from utils import GameView, RateLimited, build_game_data_batch, collect_links, parse_iso, request_json, safe_json, warn
 
 # ------------------------------------------------------------------ config
-# Each feed uses inclusive (min, max) ranges.
+# Every feed needs a "channel_id" and AT LEAST ONE filter below; a game must pass all the filters
+# a feed has. Leave a filter out to ignore it.
+#   "ccu":      (min, max)  players right now, inclusive
+#   "visits":   (min, max)  total visits, inclusive
+#   "days_old": (min, max)  game age in days, inclusive
+#   "keywords": ["a", "b"]  the game name contains ANY of these (not case sensitive, "+1" works too)
 FEEDS = [
     {"channel_id": 1573326648265150634, "ccu": (20, 100), "visits": (0, 100_000), "days_old": (0, 30)},
     {"channel_id": 1573326685388939274, "ccu": (100, 500), "visits": (0, 500_000), "days_old": (0, 60)},
     {"channel_id": 1573326748303499294, "ccu": (500, 10000), "visits": (0, 2_500_000), "days_old": (0, 60)},
+    # Example: a keyword feed, optionally narrowed down by any other filter
+    # {"channel_id": 123456789012345678, "keywords": ["ragdoll", "+1", "egg", "build"], "days_old": (0, 30)},
 ]
+FILTERS = ("ccu", "visits", "days_old", "keywords")
+
+
+def _validate_feeds():
+    for feed in FEEDS:
+        if "channel_id" not in feed:
+            raise ValueError(f"FEEDS entry without a channel_id: {feed}")
+        unknown = set(feed) - {"channel_id", *FILTERS}
+        if unknown:
+            raise ValueError(f"FEEDS {feed['channel_id']}: unknown setting(s) {sorted(unknown)}")
+        if not any(feed.get(f) for f in FILTERS):
+            raise ValueError(f"FEEDS {feed['channel_id']}: add at least one of {', '.join(FILTERS)}")
+        if "keywords" in feed:
+            feed["keywords"] = tuple(k.strip().lower() for k in feed["keywords"] if k.strip())
+
+
+_validate_feeds()
+FEED_KEYWORDS = [k for feed in FEEDS for k in feed.get("keywords", ())]
 
 SCAN_GAP_SECONDS = 10  # pause between scans (the next scan starts this long after the last one ENDS)
 POSTS_PER_CYCLE = 10  # max new games posted per channel per scan
@@ -79,6 +105,7 @@ PRIORITY_KEYWORDS = [
     "just released", "new game", "2026", "codes", "free", "v1", "demo", "test", "playtest", "wip",
     "unreleased", "launch", "official", "grand opening", "day 1", "soon", "fresh",
 ]
+PRIORITY_KEYWORDS = list(dict.fromkeys(FEED_KEYWORDS + PRIORITY_KEYWORDS))  # your feed keywords get searched too
 
 SEARCH_KEYWORDS = [
     # Roblox staples
@@ -137,8 +164,10 @@ POSTED_FILE = os.path.join(BASE_DIR, "posted_games.json")
 DISCORD_CACHE_FILE = os.path.join(BASE_DIR, "discord_cache.json")
 NEVER_FILE = os.path.join(BASE_DIR, "never_cache.json")
 
-MAX_AGE_DAYS = max(f["days_old"][1] for f in FEEDS)
-MAX_VISITS = max(f["visits"][1] for f in FEEDS)
+# A game older / more visited than EVERY feed allows can never match again. A feed without that
+# filter has no limit, so then nothing is ever rejected on it (infinity).
+MAX_AGE_DAYS = max(f["days_old"][1] if "days_old" in f else math.inf for f in FEEDS)
+MAX_VISITS = max(f["visits"][1] if "visits" in f else math.inf for f in FEEDS)
 
 # ------------------------------------------------------------------- state
 
@@ -296,11 +325,17 @@ def _in_range(value, rng) -> bool:
 
 
 def _matches(g: dict, feed: dict, age: float) -> bool:
-    return (
-        _in_range(g.get("playing", 0), feed["ccu"])
-        and _in_range(g.get("visits", 0), feed["visits"])
-        and _in_range(age, feed["days_old"])
-    )
+    if "ccu" in feed and not _in_range(g.get("playing", 0), feed["ccu"]):
+        return False
+    if "visits" in feed and not _in_range(g.get("visits", 0), feed["visits"]):
+        return False
+    if "days_old" in feed and not _in_range(age, feed["days_old"]):
+        return False
+    if feed.get("keywords"):
+        name = (g.get("name") or "").lower()
+        if not any(k in name for k in feed["keywords"]):
+            return False
+    return True
 
 
 def _should_skip(uid, now: float) -> bool:
