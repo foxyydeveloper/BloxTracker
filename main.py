@@ -35,7 +35,12 @@ class BloxBot(commands.Bot):
 
     async def setup_hook(self):
         # Sync once at startup (on_ready can fire many times and syncing there is rate limited)
-        await self.tree.sync()
+        try:
+            synced = await self.tree.sync()
+            print(f"[startup] synced {len(synced)} commands: {', '.join(c.name for c in synced)}")
+        except Exception:  # a failed sync must not stop the bot from starting
+            print("[startup] command sync FAILED (the old commands stay registered):")
+            traceback.print_exc()
         self.feed_task = start_feed(self)
 
     async def on_ready(self):
