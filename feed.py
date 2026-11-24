@@ -49,6 +49,18 @@ FEEDS = [
 ]
 FILTERS = ("ccu", "visits", "days_old", "keywords")
 
+# ------------------------------------------------------------------ prompts
+# Extra container under every game posted in a channel. channel_id -> text.
+# You can use <game_name> and <game_link> in the text; they are replaced for each game.
+# Leave a channel out, or write "" , and its games get no extra container.
+PROMPTS = {
+    1573326648265150634: "",
+    1573326685388939274: "",
+    1573326748303499294: "",
+    # Example:
+    # 123456789012345678: "Hey! I saw <game_name> (<game_link>) and I'd love to talk about a partnership.",
+}
+
 
 def _validate_feeds():
     for feed in FEEDS:
@@ -698,7 +710,8 @@ def _pick_with_discord(matches: list, links_by_id: dict) -> list:
 
 async def send_game(bot, channel_id: int, data: dict):
     channel = bot.get_channel(channel_id) or await bot.fetch_channel(channel_id)
-    await channel.send(view=GameView(data), allowed_mentions=discord.AllowedMentions.none())
+    prompt = PROMPTS.get(channel_id, "")
+    await channel.send(view=GameView(data, prompt=prompt), allowed_mentions=discord.AllowedMentions.none())
 
 
 async def _post_all(bot, selected: list, datas: dict):

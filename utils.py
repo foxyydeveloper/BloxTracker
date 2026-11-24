@@ -688,7 +688,14 @@ class GameView(discord.ui.LayoutView):
     True / False forces it.
     """
 
-    def __init__(self, data: dict, image_names: list = (), detailed: bool = False, claimed: Optional[bool] = None):
+    def __init__(
+        self,
+        data: dict,
+        image_names: list = (),
+        detailed: bool = False,
+        claimed: Optional[bool] = None,
+        prompt: str = "",
+    ):
         super().__init__()
         game = data["game"]
         links = data.get("links") or {}
@@ -751,6 +758,20 @@ class GameView(discord.ui.LayoutView):
         if discord_row:
             rows.append(discord.ui.ActionRow(*discord_row))
         self.add_item(discord.ui.Container(*rows))
+
+        # Container 5 (optional): the feed's custom prompt, with <game_name> / <game_link> filled in
+        text = fill_prompt(prompt, game)
+        if text:
+            self.add_item(discord.ui.Container(discord.ui.TextDisplay(text)))
+
+
+def fill_prompt(prompt: str, game: dict) -> str:
+    """Replaces <game_name> and <game_link> in a prompt. A blank prompt gives "" (= no extra container)."""
+    prompt = (prompt or "").strip()
+    if not prompt:
+        return ""
+    text = prompt.replace("<game_name>", str(game.get("name") or "")).replace("<game_link>", _game_url(game))
+    return text[:4000]  # Discord's limit for one text display
 
 
 # ------------------------------------------------------------------ /stats
