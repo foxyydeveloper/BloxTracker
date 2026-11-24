@@ -41,11 +41,8 @@ from utils import GameView, RateLimited, build_game_data_batch, collect_links, p
 #   "keywords": ["a", "b"]  the game name contains ANY of these (not case sensitive, "+1" works too)
 # A game is only ever posted if it has a Discord link on the GAME or its GROUP.
 FEEDS = [
-    {"channel_id": 1573326648265150634, "ccu": (20, 100), "visits": (0, 100_000), "days_old": (0, 30)},
-    {"channel_id": 1573326685388939274, "ccu": (100, 500), "visits": (0, 500_000), "days_old": (0, 60)},
-    {"channel_id": 1573326748303499294, "ccu": (500, 10000), "visits": (0, 2_500_000), "days_old": (0, 60)},
-    # Example: a keyword feed, optionally narrowed down by any other filter
-    # {"channel_id": 123456789012345678, "keywords": ["ragdoll", "+1", "egg", "build"], "days_old": (0, 30)},
+ {"channel_id": 1574613976262901871, "ccu": (300,2000), "visits": (0,2500000), "keywords": "", "days_old": (0,60)},
+ {"channel_id": 1574613942636908634, "ccu": (20,1000), "visits": (0,1500000), "keywords": "", "days_old": (0,60)}
 ]
 FILTERS = ("ccu", "visits", "days_old", "keywords")
 
