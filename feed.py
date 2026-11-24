@@ -41,8 +41,8 @@ from utils import GameView, RateLimited, build_game_data_batch, collect_links, p
 #   "keywords": ["a", "b"]  the game name contains ANY of these (not case sensitive, "+1" works too)
 # A game is only ever posted if it has a Discord link on the GAME or its GROUP.
 FEEDS = [
- {"channel_id": 1574613976262901871, "ccu": (300, 3000), "visits": (0, 2_500_000), "days_old": (0, 60)},
- {"channel_id": 1574613942636908634, "ccu": (20, 1500), "visits": (0, 1_500_000), "days_old": (0, 60)}
+ {"channel_id": 1574613976262901871, "ccu": (300, 2000), "visits": (0, 2_500_000), "days_old": (0, 60)},
+ {"channel_id": 1574613942636908634, "ccu": (20, 1000), "visits": (0, 1_500_000), "days_old": (0, 60)}
 ]
 FILTERS = ("ccu", "visits", "days_old", "keywords")
 
@@ -51,6 +51,9 @@ FILTERS = ("ccu", "visits", "days_old", "keywords")
 # You can use <game_name> and <game_link> in the text; they are replaced for each game.
 # Leave a channel out, or write "" , and its games get no extra container.
 PROMPTS = {
+    1574613976262901871: "``*Hey there! Nice to meet you! ^ ^\nI'm reaching out from Ape Studios, are you by any chance, open to selling full game or % equity shares of <game_name>?*\n\n**Game link:** <game_link>\n**Studio Portfolio:** https://apestudios.gg/``",
+    1574613942636908634: "``*Hey there! Nice to meet you! ^ ^\nI'm reaching out from NiteGames, are you by any chance, open to selling full game or % equity shares of <game_name>?*\n\n**Game link:** <game_link>\n**Studio Portfolio:** https://www.nitegameslab.com/``",
+    # Example:
     # 123456789012345678: "Hey! I saw <game_name> (<game_link>) and I'd love to talk about a partnership.",
 }
 
@@ -251,6 +254,26 @@ _pending = {}  # universe id -> epoch time first seen    matches not checked yet
 _never = {}  # universe ids too old / too many visits for EVERY feed: they can never match again (ordered set)
 _cache_dirty = False
 _never_dirty = False
+
+RECENT_TTL = 10 * 60  # /search may reuse games the feed saw this recently (instead of rediscovering them)
+MAX_RECENT = 20000
+_recent = {}  # universe id -> (monotonic time, game details dict) from the feed's latest scans
+
+
+def recent_games() -> list:
+    """Game details the feed fetched in the last RECENT_TTL seconds (used by /search; CCU may be a bit old)."""
+    cutoff = time.monotonic() - RECENT_TTL
+    return [g for t, g in _recent.values() if t >= cutoff]
+
+
+def _remember_recent(games: list):
+    now = time.monotonic()
+    for g in games:
+        if g.get("id") is not None:
+            _recent[g["id"]] = (now, g)
+    if len(_recent) > MAX_RECENT:  # drop the oldest entries
+        for uid, _ in sorted(_recent.items(), key=lambda kv: kv[1][0])[: len(_recent) - MAX_RECENT]:
+            del _recent[uid]
 
 # ------------------------------------------------------------- persistence
 
@@ -788,6 +811,7 @@ async def _run_cycle(bot, post: bool) -> dict:
     fresh = [i for i in ids if not _should_skip(i)]  # only games that can never match again are skipped
     to_fetch = list(dict.fromkeys(fresh + _pending_ids(t_now)))  # plus last scan's unchecked matches
     games = await fetch_game_details(to_fetch)
+    _remember_recent(games)
     now = datetime.now(timezone.utc)
     aged = _with_ages(games, now)
     _note_games(aged)

@@ -8,6 +8,7 @@ from discord import app_commands
 from discord.ext import commands
 
 import claims
+import search
 from feed import format_report, run_cycle, start_feed
 from submissions import admin_only, register_submission_commands
 from utils import (
@@ -89,6 +90,7 @@ class BloxBot(commands.Bot):
 bot = BloxBot()
 register_submission_commands(bot)  # /submit-game and /remove-game
 claims.register(bot)  # the Messaged button on every game card
+search.register_search_command(bot)  # /search
 
 
 async def collect_images(interaction: discord.Interaction) -> list:
@@ -127,6 +129,13 @@ async def collect_images(interaction: discord.Interaction) -> list:
 async def on_app_command_error(interaction: discord.Interaction, error: app_commands.AppCommandError):
     if isinstance(error, app_commands.CheckFailure):  # e.g. admin-only / scouts-only commands
         text = str(error) or "You can't use this command."
+        if interaction.response.is_done():
+            await interaction.followup.send(text, ephemeral=True)
+        else:
+            await interaction.response.send_message(text, ephemeral=True)
+        return
+    if isinstance(error, app_commands.CommandOnCooldown):
+        text = f"Slow down: try again in {error.retry_after:.0f}s."
         if interaction.response.is_done():
             await interaction.followup.send(text, ephemeral=True)
         else:
