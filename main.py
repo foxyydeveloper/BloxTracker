@@ -6,6 +6,7 @@ import discord
 from discord import app_commands
 from discord.ext import commands
 
+import claims
 from feed import format_report, run_cycle, start_feed
 from submissions import admin_only, register_submission_commands
 from utils import (
@@ -39,6 +40,7 @@ class BloxBot(commands.Bot):
         )
         self._cookie_checked = False
         self.feed_task = None
+        self.claims_task = None
 
     async def setup_hook(self):
         # Sync once at startup (on_ready can fire many times and syncing there is rate limited)
@@ -48,6 +50,7 @@ class BloxBot(commands.Bot):
         except Exception:  # a failed sync must not stop the bot from starting
             print("[startup] command sync FAILED (the old commands stay registered):")
             traceback.print_exc()
+        self.claims_task = await claims.start(self)  # before the feed, so its first cards show the right buttons
         self.feed_task = start_feed(self)
 
     async def on_ready(self):
@@ -58,14 +61,17 @@ class BloxBot(commands.Bot):
             await check_cookie()  # prints if the Roblox cookie works
 
     async def close(self):
-        if self.feed_task:
-            self.feed_task.cancel()
+        for task in (self.feed_task, self.claims_task):
+            if task:
+                task.cancel()
+        await claims.close()
         await close_session()
         await super().close()
 
 
 bot = BloxBot()
 register_submission_commands(bot)  # /submit-game and /remove-game
+claims.register(bot)  # the Messaged button on every game card
 
 
 async def collect_images(interaction: discord.Interaction) -> list:

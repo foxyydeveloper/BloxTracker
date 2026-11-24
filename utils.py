@@ -9,11 +9,14 @@ from collections import deque
 from datetime import datetime, timezone
 from functools import lru_cache
 from io import BytesIO
+from typing import Optional
 from urllib.parse import urlparse
 
 import aiohttp
 import discord
 from PIL import Image, ImageChops, ImageDraw, ImageFilter
+
+import claims
 
 Image.MAX_IMAGE_PIXELS = 40_000_000  # refuse decompression bombs (a small file that unpacks to a huge picture)
 
@@ -681,9 +684,11 @@ class GameView(discord.ui.LayoutView):
 
     image_names are attachments sent with the message; the game's screenshots, if any, follow them.
     detailed=True adds creator, price and max players (used by /stats).
+    claimed=None looks the game up in the claim system to decide if its Messaged button is disabled;
+    True / False forces it.
     """
 
-    def __init__(self, data: dict, image_names: list = (), detailed: bool = False):
+    def __init__(self, data: dict, image_names: list = (), detailed: bool = False, claimed: Optional[bool] = None):
         super().__init__()
         game = data["game"]
         links = data.get("links") or {}
@@ -731,13 +736,16 @@ class GameView(discord.ui.LayoutView):
                 )
             self.add_item(images)
 
-        # Container 4: ROBLOX [Game] | ROBLOX [Group] and, if found, DISCORD [Game/Group/Owner]
+        # Container 4: ROBLOX [Game] | ROBLOX [Group] | Messaged and, if found, DISCORD [Game/Group/Owner]
         def button(label, url, emoji_key):
             return discord.ui.Button(style=discord.ButtonStyle.link, label=label, url=url, emoji=get_emoji(emoji_key))
 
         roblox_row = [button("ROBLOX [Game]", _game_url(game), "roblox")]
         if links.get("group"):
             roblox_row.append(button("ROBLOX [Group]", links["group"]["url"], "roblox"))
+        if claims.enabled():  # greyed out while the game is claimed (messaged / has an open ticket)
+            uid = str(data["universe_id"])
+            roblox_row.append(claims.MessagedButton(uid, disabled=claims.is_claimed(uid) if claimed is None else claimed))
         rows = [discord.ui.ActionRow(*roblox_row)]
         discord_row = [button(f"DISCORD [{tag}]", url, "discord") for url, tag in (links.get("discord") or [])[:MAX_DISCORD_BUTTONS]]
         if discord_row:

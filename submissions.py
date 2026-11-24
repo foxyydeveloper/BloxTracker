@@ -10,6 +10,9 @@ numbered category is created, and the first category is always filled first.
 
 Submitted games are stored permanently in submitted_games.json (keyed by Roblox universe ID, so
 two different place links of the same game count as the same game).
+
+A submitted game is also "claimed" in claims.py (its Messaged button is greyed out everywhere) until
+its ticket is closed or the game is removed.
 """
 
 import asyncio
@@ -23,6 +26,7 @@ from typing import Optional
 import discord
 from discord import app_commands
 
+import claims
 from transcripts import Transcript, build_transcript
 from utils import (
     MAX_FILES_PER_MESSAGE,
@@ -397,7 +401,7 @@ class SubmissionView(GameView):
     Top row: Game link | Creator Dashboard | Owner Discord | Close Submission."""
 
     def __init__(self, data: dict, proof_name: str, rec: dict, uid: str):
-        super().__init__(data, [], detailed=True)  # the proof lives in the top container, not with the thumbnails
+        super().__init__(data, [], detailed=True, claimed=True)  # the proof lives in the top container, not with the thumbnails
 
         row = [
             discord.ui.Button(
@@ -605,6 +609,7 @@ async def _close_ticket(client, channel, closed_by, uid: Optional[str]):
             if uid in _games:
                 _games[uid].update(closed_at=int(time.time()), closed_by=closed_by.id, channel_id=None, message_id=None)
                 _save()
+        await claims.release(uid)  # the game can be messaged again
     try:
         await channel.delete(reason=f"Submission closed by {closed_by}")
     except discord.HTTPException as e:
@@ -728,6 +733,7 @@ async def submit_game(
             _games[uid]["channel_id"] = ticket.id
             _games[uid]["message_id"] = message.id
             _save()
+    await claims.claim_for_ticket(uid, interaction.user.id, ticket.id)  # locks the game until the ticket closes
 
     try:
         await message.pin()
@@ -829,6 +835,7 @@ async def remove_game(interaction: discord.Interaction, game: str):
         if not _save():
             _games[key] = rec
             return await interaction.followup.send("Couldn't save the change (disk error). Nothing was removed.", ephemeral=True)
+    await claims.release(key)
 
     await interaction.followup.send(
         f"🗑️ Removed **{rec['name']}** (submitted by <@{rec['scout_id']}>). {ticket_note}It can be submitted again.",
