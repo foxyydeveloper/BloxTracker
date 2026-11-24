@@ -41,8 +41,8 @@ from utils import GameView, RateLimited, build_game_data_batch, collect_links, p
 #   "keywords": ["a", "b"]  the game name contains ANY of these (not case sensitive, "+1" works too)
 # A game is only ever posted if it has a Discord link on the GAME or its GROUP.
 FEEDS = [
- {"channel_id": 1574613976262901871, "ccu": (300,2000), "visits": (0,2500000), "keywords": "", "days_old": (0,60)},
- {"channel_id": 1574613942636908634, "ccu": (20,1000), "visits": (0,1500000), "keywords": "", "days_old": (0,60)}
+ {"channel_id": 1574613976262901871, "ccu": (300, 2000), "visits": (0, 2_500_000), "days_old": (0, 60)},
+ {"channel_id": 1574613942636908634, "ccu": (20, 1000), "visits": (0, 1_500_000), "days_old": (0, 60)}
 ]
 FILTERS = ("ccu", "visits", "days_old", "keywords")
 
@@ -51,8 +51,8 @@ FILTERS = ("ccu", "visits", "days_old", "keywords")
 # You can use <game_name> and <game_link> in the text; they are replaced for each game.
 # Leave a channel out, or write "" , and its games get no extra container.
 PROMPTS = {
-    1574613976262901871: "``*Hey there! Nice to meet you! ^ ^\nI'm reaching out from Ape Studios, are you by any chance, open to selling full game or % equity shares of <game_name>?*\n\n**Game link:** <game_link>\n**Studio Portfolio:** https://apestudios.gg/``",
-    1574613942636908634: "``*Hey there! Nice to meet you! ^ ^\nI'm reaching out from [Studio Name], are you by any chance, open to selling full game or % equity shares of <game_name>?*\n\n**Game link:** <game_link>\n**Studio Portfolio:** https://www.nitegameslab.com/``",
+    1574613976262901871: "*Hey there! Nice to meet you! ^ ^\nI'm reaching out from Ape Studios, are you by any chance, open to selling full game or % equity shares of <game_name>?*\n\n**Game link:** <game_link>\n**Studio Portfolio:** https://apestudios.gg/",
+    1574613942636908634: "*Hey there! Nice to meet you! ^ ^\nI'm reaching out from NiteGames, are you by any chance, open to selling full game or % equity shares of <game_name>?*\n\n**Game link:** <game_link>\n**Studio Portfolio:** https://www.nitegameslab.com/",
     # Example:
     # 123456789012345678: "Hey! I saw <game_name> (<game_link>) and I'd love to talk about a partnership.",
 }
@@ -70,10 +70,17 @@ def _validate_feeds():
         unknown = set(feed) - {"channel_id", *FILTERS}
         if unknown:
             raise ValueError(f"FEEDS {cid}: unknown setting(s) {sorted(unknown)}")
-        if "keywords" in feed:  # cleaned BEFORE the check below: blank keywords must not become 'match everything'
-            feed["keywords"] = tuple(dict.fromkeys(k.strip().lower() for k in feed["keywords"] if k and k.strip()))
-            if not feed["keywords"]:
+        if "keywords" in feed:  # cleaned BEFORE the filter check below: blank keywords must not become 'match everything'
+            kw = feed["keywords"]
+            if isinstance(kw, str):  # "word" -> ["word"]; "" -> nothing
+                kw = [kw]
+            words = tuple(dict.fromkeys(k.strip().lower() for k in (kw or ()) if isinstance(k, str) and k.strip()))
+            if words:
+                feed["keywords"] = words
+            elif kw:  # they wrote something, but nothing usable
                 raise ValueError(f"FEEDS {cid}: 'keywords' has no usable words")
+            else:  # empty = no keyword filter
+                del feed["keywords"]
         for name in ("ccu", "visits", "days_old"):
             if name in feed:
                 rng = feed[name]
@@ -90,6 +97,7 @@ def _validate_feeds():
 
 
 _validate_feeds()
+print(f"[feed] active channels: {[f['channel_id'] for f in FEEDS]}")  # proves which FEEDS this process runs
 FEED_KEYWORDS = [k for feed in FEEDS for k in feed.get("keywords", ())]
 
 
