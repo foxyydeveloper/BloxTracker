@@ -29,6 +29,18 @@ FINISH_WORDS = {"skip", "done"}
 TOTAL_COLLECT_SECONDS = 600  # hard cap: the interaction's follow-up token dies after 15 minutes
 
 
+async def _lag_watchdog():
+    """Prints a line whenever the event loop was blocked: a blocked loop is what makes buttons answer
+    too late ("didn't respond in time"), so this shows exactly when and for how long it happens."""
+    loop = asyncio.get_running_loop()
+    while True:
+        start = loop.time()
+        await asyncio.sleep(0.5)
+        lag = loop.time() - start - 0.5
+        if lag > 0.75:
+            print(f"[lag] the bot was frozen for {lag:.1f}s (buttons pressed now would fail)")
+
+
 class BloxBot(commands.Bot):
     def __init__(self):
         intents = discord.Intents.default()
@@ -43,6 +55,7 @@ class BloxBot(commands.Bot):
         self._cookie_checked = False
         self.feed_task = None
         self.claims_task = None
+        self.lag_task = None
 
     async def setup_hook(self):
         # Sync once at startup (on_ready can fire many times and syncing there is rate limited)
@@ -54,6 +67,7 @@ class BloxBot(commands.Bot):
             traceback.print_exc()
         self.claims_task = await claims.start(self)  # before the feed, so its first cards show the right buttons
         self.feed_task = start_feed(self)
+        self.lag_task = asyncio.get_running_loop().create_task(_lag_watchdog(), name="lag-watchdog")
 
     async def on_ready(self):
         print(f"Logged in as {self.user}")
@@ -63,7 +77,7 @@ class BloxBot(commands.Bot):
             await check_cookie()  # prints if the Roblox cookie works
 
     async def close(self):
-        tasks = [t for t in (self.feed_task, self.claims_task) if t]
+        tasks = [t for t in (self.feed_task, self.claims_task, self.lag_task) if t]
         for task in tasks:
             task.cancel()
         await asyncio.gather(*tasks, return_exceptions=True)  # let them finish their cleanup

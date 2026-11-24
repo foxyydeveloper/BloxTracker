@@ -20,6 +20,7 @@ import json
 import os
 import re
 import time
+import traceback
 from io import BytesIO
 from typing import Optional
 
@@ -351,24 +352,50 @@ class CloseSubmissionButton(discord.ui.DynamicItem[discord.ui.Button], template=
         return cls(match["uid"])
 
     async def callback(self, interaction: discord.Interaction):
+        # Acknowledge FIRST: Discord shows "didn't respond in time" if there is no answer within 3 seconds.
+        await interaction.response.defer(ephemeral=True)
         rec = _games.get(self.uid)
         if rec is None or rec.get("channel_id") != interaction.channel_id:
-            return await interaction.response.send_message("This submission is no longer open.", ephemeral=True)
+            return await interaction.followup.send("This submission is no longer open.", ephemeral=True)
         if not can_manage(interaction.user, rec):
-            return await interaction.response.send_message(
+            return await interaction.followup.send(
                 "Only the scout who submitted this, or staff, can close it.", ephemeral=True
             )
-        await interaction.response.send_message(
+        await interaction.followup.send(
             "Close this submission? A transcript is saved first, then the channel is deleted.",
             view=ConfirmClose(self.uid),
             ephemeral=True,
         )
+
+    async def on_error(self, interaction: discord.Interaction, error: Exception):
+        # Without this a crash in the callback is invisible and the user only sees "didn't respond in time".
+        print(f"[submit] close button crashed: {error!r}")
+        traceback.print_exception(type(error), error, error.__traceback__)
+        text = "Something went wrong closing this submission. Check the bot console."
+        try:
+            if interaction.response.is_done():
+                await interaction.followup.send(text, ephemeral=True)
+            else:
+                await interaction.response.send_message(text, ephemeral=True)
+        except discord.HTTPException:
+            pass
 
 
 class ConfirmClose(discord.ui.View):
     def __init__(self, uid: str):
         super().__init__(timeout=60)
         self.uid = uid
+
+    async def on_error(self, interaction: discord.Interaction, error: Exception, item) -> None:
+        print(f"[submit] close confirmation crashed: {error!r}")
+        traceback.print_exception(type(error), error, error.__traceback__)
+        try:
+            if interaction.response.is_done():
+                await interaction.followup.send("Something went wrong. Check the bot console.", ephemeral=True)
+            else:
+                await interaction.response.send_message("Something went wrong. Check the bot console.", ephemeral=True)
+        except discord.HTTPException:
+            pass
 
     @discord.ui.button(label="Yes, close it", style=discord.ButtonStyle.danger)
     async def confirm(self, interaction: discord.Interaction, button: discord.ui.Button):

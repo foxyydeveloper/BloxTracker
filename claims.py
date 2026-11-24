@@ -281,5 +281,17 @@ class MessagedButton(discord.ui.DynamicItem[discord.ui.Button], template=r"claim
         await interaction.followup.send(text, ephemeral=True)
 
 
+    async def on_error(self, interaction: discord.Interaction, error: Exception):
+        print(f"[claims] Messaged button crashed: {error!r}")
+        traceback.print_exception(type(error), error, error.__traceback__)
+        try:
+            if interaction.response.is_done():
+                await interaction.followup.send("Something went wrong. Try again.", ephemeral=True)
+            else:
+                await interaction.response.send_message("Something went wrong. Try again.", ephemeral=True)
+        except discord.HTTPException:
+            pass
+
+
 def register(bot):
     bot.add_dynamic_items(MessagedButton)  # keeps the buttons working after a restart
