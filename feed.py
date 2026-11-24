@@ -38,7 +38,7 @@ from utils import GameView, RateLimited, build_game_data_batch, collect_links, p
 #   "ccu":      (min, max)  players right now, inclusive
 #   "visits":   (min, max)  total visits, inclusive
 #   "days_old": (min, max)  game age in days, inclusive
-#   "keywords": ["a", "b"]  the game name contains ANY of these (not case sensitive, "+1" works too)
+#   "keywords": ["a", "b"]  the game name contains ANY of these (capitals never matter, "+1" works too)
 # A game is only ever posted if it has a Discord link on the GAME or its GROUP.
 FEEDS = [
  {"channel_id": 1574613976262901871, "ccu": (300, 2000), "visits": (0, 2_500_000), "days_old": (0, 60)},
@@ -76,7 +76,7 @@ def _validate_feeds():
             kw = feed["keywords"]
             if isinstance(kw, str):  # "word" -> ["word"]; "" -> nothing
                 kw = [kw]
-            words = tuple(dict.fromkeys(k.strip().lower() for k in (kw or ()) if isinstance(k, str) and k.strip()))
+            words = tuple(dict.fromkeys(k.strip().casefold() for k in (kw or ()) if isinstance(k, str) and k.strip()))
             if words:
                 feed["keywords"] = words
             elif kw:  # they wrote something, but nothing usable
@@ -159,7 +159,7 @@ PRIORITY_KEYWORDS = [
     "discord", "join our discord", "community", "server", "group", "[free]", "[2026]", "reborn",
     "remake", "classic", "revamp", "v2", "chapter 1", "season 1", "event", "[event]",
 ]
-PRIORITY_KEYWORDS = list(dict.fromkeys(FEED_KEYWORDS + PRIORITY_KEYWORDS))  # your feed keywords get searched too
+PRIORITY_KEYWORDS = list(dict.fromkeys(k.casefold() for k in FEED_KEYWORDS + PRIORITY_KEYWORDS))  # your feed keywords get searched too
 
 SEARCH_KEYWORDS = [
     # Roblox staples
@@ -421,7 +421,7 @@ def _matches(g: dict, feed: dict, age: float) -> bool:
     if "days_old" in feed and not _in_range(age, feed["days_old"]):
         return False
     if feed.get("keywords"):
-        name = (g.get("name") or "").lower()
+        name = (g.get("name") or "").casefold()  # keywords are stored casefolded, so Ragdoll == ragdoll == RAGDOLL
         if not any(k in name for k in feed["keywords"]):
             return False
     return True

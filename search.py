@@ -7,7 +7,7 @@ Where the games come from:
   * a short live discovery of its own (chart sorts + keyword searches, SEARCH_SECONDS long).
 The best matches (highest CCU first) are re-checked live right before they are shown, so the
 numbers on the cards are current. Results are posted as the same game cards the feed uses, only
-visible to the person who ran the command.
+visible to the person who ran the command (unless ephemeral is set to False).
 """
 
 import asyncio
@@ -36,6 +36,8 @@ MAX_KEYWORDS = 5  # keywords used per command (more would only slow the search d
 COOLDOWN_SECONDS = 30  # per user
 REQUIRE_DISCORD = False  # True = only show games with a Discord link on the game or its group (like the feed)
 SEND_DELAY = 0.3  # seconds between cards
+
+BLANK_WORDS = {"null", "none"}  # typed into an optional input, they mean "leave it blank"
 
 _lock: Optional[asyncio.Lock] = None  # one live search at a time, so /search can't flood Roblox
 
@@ -66,9 +68,16 @@ def parse_range(text: str, name: str, example: str) -> tuple:
     return low, high
 
 
+def is_blank(text: Optional[str]) -> bool:
+    """True for an empty input or when the user typed null / none (= leave this input out)."""
+    return not text or not text.strip() or text.strip().casefold() in BLANK_WORDS
+
+
 def parse_keywords(text: Optional[str]) -> tuple:
-    """'+1 ragdoll' -> ('+1', 'ragdoll'). Separated by spaces (commas are ignored)."""
-    words = [w for w in re.split(r"[\s,]+", (text or "").lower()) if w]
+    """'+1 Ragdoll' -> ('+1', 'ragdoll'). Separated by spaces (commas are ignored), capitals never matter."""
+    if is_blank(text):
+        return ()
+    words = [w for w in re.split(r"[\s,]+", text.casefold()) if w]
     words = tuple(dict.fromkeys(words))
     if len(words) > MAX_KEYWORDS:
         raise InputError(f"Use at most {MAX_KEYWORDS} keywords (you gave {len(words)}).")
@@ -148,7 +157,7 @@ def _fits(game: dict, age: float, ccu, visits, days, keywords) -> bool:
     if days is not None and not _in_range(age, days):
         return False
     if keywords:
-        name = (game.get("name") or "").lower()
+        name = (game.get("name") or "").casefold()
         if not any(k in name for k in keywords):
             return False
     return True
@@ -221,8 +230,9 @@ def _summary(shown: int, ccu, visits, days, keywords) -> str:
     limit=f"How many games to show (max {MAX_LIMIT})",
     ccu="Players right now, as a range. Example: 1000-1500",
     visits="Total visits, as a range. Example: 0-1500000",
-    days_old="(Optional) Game age in days, as a range. Example: 0-60",
-    keywords="(Optional) Words in the game name, separated by a space. Example: +1 ragdoll",
+    days_old="(Optional) Game age in days, as a range. Example: 0-60 (type null to leave blank)",
+    keywords="(Optional) Words in the game name, separated by a space. Example: +1 ragdoll (type null to leave blank)",
+    ephemeral="Only you can see the results (default: yes). Set to False to post them for everyone",
 )
 @app_commands.checks.cooldown(1, COOLDOWN_SECONDS)
 @scouts_only()
@@ -233,18 +243,19 @@ async def search_command(
     visits: str,
     days_old: Optional[str] = None,
     keywords: Optional[str] = None,
+    ephemeral: bool = True,
 ):
     # Validate before doing any work, so a typo is answered instantly
     try:
         ccu_rng = parse_range(ccu, "CCU", "1000-1500")
         visits_rng = parse_range(visits, "Visits", "0-1500000")
-        days_rng = parse_range(days_old, "Days old", "0-60") if days_old and days_old.strip() else None
+        days_rng = None if is_blank(days_old) else parse_range(days_old, "Days old", "0-60")
         words = parse_keywords(keywords)
     except InputError as e:
         await interaction.response.send_message(str(e), ephemeral=True)
         return
 
-    await interaction.response.defer(ephemeral=True)  # the search takes longer than Discord's 3 seconds
+    await interaction.response.defer(ephemeral=ephemeral)  # the search takes longer than Discord's 3 seconds
 
     global _lock
     if _lock is None:
@@ -273,7 +284,7 @@ async def search_command(
     await interaction.edit_original_response(content=_summary(len(shown), ccu_rng, visits_rng, days_rng, words))
     for data in shown:
         try:
-            await interaction.followup.send(view=GameView(data), ephemeral=True)
+            await interaction.followup.send(view=GameView(data), ephemeral=ephemeral)
         except discord.HTTPException as e:
             print(f"[search] couldn't send {data['universe_id']}: HTTP {e.status} {e.text}")
         await asyncio.sleep(SEND_DELAY)
