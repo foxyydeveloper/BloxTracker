@@ -42,7 +42,9 @@ from utils import GameView, RateLimited, build_game_data_batch, collect_links, p
 # A game is only ever posted if it has a Discord link on the GAME or its GROUP.
 FEEDS = [
  {"channel_id": 1574613976262901871, "ccu": (300, 2000), "visits": (0, 2_500_000), "days_old": (0, 60)},
- {"channel_id": 1574613942636908634, "ccu": (20, 1000), "visits": (0, 1_500_000), "days_old": (0, 60)}
+ {"channel_id": 1574613942636908634, "ccu": (20, 1000), "visits": (0, 1_500_000), "days_old": (0, 60)},
+ {"channel_id": 1574736478959829053, "ccu": (10,1000), "visits": (0,1000000), "keywords": ["+1"], "days_old": (0,60)},
+ {"channel_id": 1574736511314690208, "ccu": (10,1000), "visits": (0,1500000), "keywords": ["ragdoll"], "days_old": (0,60)},
 ]
 FILTERS = ("ccu", "visits", "days_old", "keywords")
 
