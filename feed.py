@@ -53,7 +53,7 @@ FILTERS = ("ccu", "visits", "days_old", "keywords")
 # You can use <game_name> and <game_link> in the text; they are replaced for each game.
 # Leave a channel out, or write "" , and its games get no extra container.
 PROMPTS = {
-    1574613976262901871: "``*Hey there! Nice to meet you! ^ ^\nI'm reaching out from Ape Studios, are you by any chance, open to selling full game or % equity shares of <game_name>?*\n\n**Game link:** <game_link>\n**Studio Portfolio:** https://apestudios.gg/``",
+    1574613976262901871: "``<game_link>``",
     1574613942636908634: "``*Hey there! Nice to meet you! ^ ^\nI'm reaching out from NiteGames, are you by any chance, open to selling full game or % equity shares of <game_name>?*\n\n**Game link:** <game_link>\n**Studio Portfolio:** https://www.nitegameslab.com/``",
     1574736478959829053: "``*Hey there! Nice to meet you!\nYour game meets my interest, by any chance are you open to selling full game or % equity shares maybe? Let me know if you have any questions in mind!*\nGame link: <game_link>``",
     1574736511314690208: "``*Hey there! Nice to meet you!\nYour game meets my interest, by any chance are you open to selling full game or % equity shares maybe? Let me know if you have any questions in mind!*\nGame link: <game_link>``",
