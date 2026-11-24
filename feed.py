@@ -63,16 +63,34 @@ PROMPTS = {
 
 
 def _validate_feeds():
+    seen_channels = set()
     for feed in FEEDS:
-        if "channel_id" not in feed:
-            raise ValueError(f"FEEDS entry without a channel_id: {feed}")
+        cid = feed.get("channel_id")
+        if not isinstance(cid, int) or isinstance(cid, bool):
+            raise ValueError(f"FEEDS entry needs an integer channel_id: {feed}")
+        if cid in seen_channels:
+            raise ValueError(f"FEEDS: channel {cid} is listed twice (merge the two entries)")
+        seen_channels.add(cid)
         unknown = set(feed) - {"channel_id", *FILTERS}
         if unknown:
-            raise ValueError(f"FEEDS {feed['channel_id']}: unknown setting(s) {sorted(unknown)}")
+            raise ValueError(f"FEEDS {cid}: unknown setting(s) {sorted(unknown)}")
+        if "keywords" in feed:  # cleaned BEFORE the check below: blank keywords must not become 'match everything'
+            feed["keywords"] = tuple(dict.fromkeys(k.strip().lower() for k in feed["keywords"] if k and k.strip()))
+            if not feed["keywords"]:
+                raise ValueError(f"FEEDS {cid}: 'keywords' has no usable words")
+        for name in ("ccu", "visits", "days_old"):
+            if name in feed:
+                rng = feed[name]
+                ok = (
+                    isinstance(rng, (tuple, list))
+                    and len(rng) == 2
+                    and all(isinstance(x, (int, float)) and not isinstance(x, bool) for x in rng)
+                    and rng[0] <= rng[1]
+                )
+                if not ok:
+                    raise ValueError(f"FEEDS {cid}: '{name}' must be (min, max) with min <= max, got {rng!r}")
         if not any(feed.get(f) for f in FILTERS):
-            raise ValueError(f"FEEDS {feed['channel_id']}: add at least one of {', '.join(FILTERS)}")
-        if "keywords" in feed:
-            feed["keywords"] = tuple(k.strip().lower() for k in feed["keywords"] if k.strip())
+            raise ValueError(f"FEEDS {cid}: add at least one of {', '.join(FILTERS)}")
 
 
 _validate_feeds()
@@ -106,8 +124,6 @@ NO_DISCORD_TTL = 6 * 3600  # a game found without a Discord link is not re-check
 HAS_DISCORD_TTL = 24 * 3600  # a Discord link found for a game is reused for this long
 PENDING_TTL = 30 * 60  # matches that couldn't be checked yet are retried this long
 MAX_PENDING = 1000
-NONMATCH_TTL_NEW = 60  # a game under 3 days old that matches no feed yet is looked at again after this long
-NONMATCH_TTL = 300  # older games that match no feed yet: looked at again after this long
 
 DISCORD_TAGS = ("Game", "Group")  # where a Discord link must have been found for a game to be posted
 EXPLORE_URL = "https://apis.roblox.com/explore-api/v1"
@@ -232,7 +248,6 @@ _has_discord = {}  # universe id -> (epoch time, links)   games found WITH a Dis
 _no_discord = {}  # universe id -> epoch time             games found WITHOUT any Discord link
 _pending = {}  # universe id -> epoch time first seen    matches not checked yet (rate limit / check budget)
 _never = {}  # universe ids too old / too many visits for EVERY feed: they can never match again (ordered set)
-_nonmatch = {}  # universe id -> epoch time to look again (matches no feed right now, but CCU moves)
 _cache_dirty = False
 _never_dirty = False
 
@@ -277,11 +292,16 @@ def _load_never():
     print(f"[feed] loaded {len(_never)} permanently rejected games (they are skipped, saving requests)")
 
 
-def _save_never():
+async def _save_never():
     global _never_dirty
     if _never_dirty:
-        payload = {"max_age": MAX_AGE_DAYS, "max_visits": MAX_VISITS, "ids": list(_never)[-300_000:]}
-        _never_dirty = not _write_json(NEVER_FILE, payload)
+        _never_dirty = False  # a failed write sets it again below
+        ids = list(_never)[-300_000:]
+        for old in list(_never)[:-300_000]:  # keep memory bounded too
+            del _never[old]
+        payload = {"max_age": MAX_AGE_DAYS, "max_visits": MAX_VISITS, "ids": ids}
+        if not await asyncio.to_thread(_write_json, NEVER_FILE, payload):
+            _never_dirty = True
 
 
 def _load_discord_cache():
@@ -291,23 +311,27 @@ def _load_discord_cache():
     if not isinstance(data, dict):
         return
     now = time.time()
-    try:
-        for k, v in (data.get("has") or {}).items():
+    for k, v in (data.get("has") or {}).items():
+        try:
             links = _game_or_group(v["links"])
             if links and now - v["t"] < HAS_DISCORD_TTL:
                 _has_discord[int(k)] = (v["t"], links)
-        for k, t in (data.get("none") or {}).items():
+        except (KeyError, TypeError, ValueError, AttributeError):
+            continue
+    for k, t in (data.get("none") or {}).items():
+        try:
             if now - t < NO_DISCORD_TTL:
                 _no_discord[int(k)] = t
-    except (KeyError, TypeError, ValueError):
-        pass
+        except (TypeError, ValueError):
+            continue
     print(f"[feed] loaded Discord cache: {len(_has_discord)} with Discord, {len(_no_discord)} without")
 
 
-def _save_discord_cache():
+async def _save_discord_cache():
     global _cache_dirty
     if not _cache_dirty:
         return
+    _cache_dirty = False  # a failed write sets it again below
     now = time.time()
     has = {u: e for u, e in _has_discord.items() if now - e[0] < HAS_DISCORD_TTL}
     none = {u: t for u, t in _no_discord.items() if now - t < NO_DISCORD_TTL}
@@ -321,7 +345,8 @@ def _save_discord_cache():
         "has": {str(u): {"t": t, "links": links} for u, (t, links) in has.items()},
         "none": {str(u): t for u, t in none.items()},
     }
-    _cache_dirty = not _write_json(DISCORD_CACHE_FILE, payload)
+    if not await asyncio.to_thread(_write_json, DISCORD_CACHE_FILE, payload):
+        _cache_dirty = True
 
 
 def _load_posted() -> dict:
@@ -376,48 +401,35 @@ def _matches(g: dict, feed: dict, age: float) -> bool:
     return True
 
 
-def _should_skip(uid, now: float) -> bool:
-    """True for games that can't be new matches, so we don't waste a details request on them."""
-    if uid in _never:
-        return True
-    until = _nonmatch.get(uid)
-    return bool(until and now < until)
+def _should_skip(uid) -> bool:
+    """True only for games that can NEVER match again (too old / too many visits for every feed).
+    Everything else is fetched again on every scan: CCU moves, so a game that fit no channel a minute
+    ago may fit one now."""
+    return uid in _never
 
 
-def _note_games(games: list, now_dt: datetime):
-    """After a details lookup: remember which games are hopeless (permanent) or not matching yet (short)."""
+def _note_games(aged: list):
+    """After a details lookup: remember the games that are permanently hopeless."""
     global _never_dirty
-    t = time.time()
-    for uid in [u for u, until in _nonmatch.items() if until < t]:
-        del _nonmatch[uid]
-    for g in games:
-        uid = g.get("id")
-        if uid is None:
-            continue
-        try:
-            age = _age_days(g["created"], now_dt)
-        except (KeyError, TypeError, ValueError):
-            continue
+    for g, age in aged:
         if age > MAX_AGE_DAYS or g.get("visits", 0) > MAX_VISITS:
-            _never[uid] = None
-            _nonmatch.pop(uid, None)
+            _never[g["id"]] = None
             _never_dirty = True
-        elif not any(_matches(g, fd, age) for fd in FEEDS):
-            _nonmatch[uid] = t + (NONMATCH_TTL_NEW if age < 3 else NONMATCH_TTL)
 
 
 # --------------------------------------------------------------- discovery
 
 
 def _walk(obj):
-    """Yields every dict inside a JSON structure, outer ones first."""
-    if isinstance(obj, dict):
-        yield obj
-        for v in obj.values():
-            yield from _walk(v)
-    elif isinstance(obj, list):
-        for v in obj:
-            yield from _walk(v)
+    """Yields every dict inside a JSON structure (iterative: no recursion limit, no generator chains)."""
+    stack = [obj]
+    while stack:
+        cur = stack.pop()
+        if isinstance(cur, dict):
+            yield cur
+            stack.extend(v for v in cur.values() if isinstance(v, (dict, list)))
+        elif isinstance(cur, list):
+            stack.extend(v for v in cur if isinstance(v, (dict, list)))
 
 
 def _universe_ids(obj) -> list:
@@ -585,19 +597,23 @@ async def fetch_game_details(ids: list) -> list:
 # --------------------------------------------------------------- filtering
 
 
-def pick_games(games: list, feed: dict, seen: set, now: datetime) -> list:
-    """Games matching a feed's ranges that weren't posted there yet, highest CCU first."""
-    picks = []
+def _with_ages(games: list, now: datetime) -> list:
+    """[(game, age in days)] - the age is worked out once per game, not once per channel."""
+    out = []
     for g in games:
-        uid = g.get("id")
-        if uid is None or str(uid) in seen:
+        if g.get("id") is None:
             continue
         try:
-            age = _age_days(g["created"], now)
+            out.append((g, _age_days(g["created"], now)))
         except (KeyError, TypeError, ValueError):
             continue
-        if _matches(g, feed, age):
-            picks.append(g)
+    return out
+
+
+def pick_games(aged: list, feed: dict, seen: set) -> list:
+    """Games that fit this channel's ranges and weren't posted there yet, highest CCU first.
+    Every game is tested against every channel, so one game can go to several channels."""
+    picks = [g for g, age in aged if str(g["id"]) not in seen and _matches(g, feed, age)]
     picks.sort(key=lambda g: g.get("playing", 0), reverse=True)
     return picks
 
@@ -710,6 +726,8 @@ def _pick_with_discord(matches: list, links_by_id: dict) -> list:
 
 async def send_game(bot, channel_id: int, data: dict):
     channel = bot.get_channel(channel_id) or await bot.fetch_channel(channel_id)
+    if not hasattr(channel, "send"):
+        raise RuntimeError(f"channel {channel_id} can't receive messages")
     prompt = PROMPTS.get(channel_id, "")
     await channel.send(view=GameView(data, prompt=prompt), allowed_mentions=discord.AllowedMentions.none())
 
@@ -742,7 +760,7 @@ async def _post_all(bot, selected: list, datas: dict):
     try:
         await asyncio.gather(*(post_channel(k, items) for k, items in by_channel.items()))
     finally:
-        await asyncio.to_thread(_write_json, POSTED_FILE, _posted)
+        await asyncio.to_thread(_write_json, POSTED_FILE, {k: list(v) for k, v in _posted.items()})
 
 
 # -------------------------------------------------------------------- scan
@@ -766,24 +784,25 @@ async def _run_cycle(bot, post: bool) -> dict:
 
     ids = await discover_universe_ids(report)
     t_now = time.time()
-    fresh = [i for i in ids if not _should_skip(i, t_now)]  # skip games that are too old / already ruled out
+    fresh = [i for i in ids if not _should_skip(i)]  # only games that can never match again are skipped
     to_fetch = list(dict.fromkeys(fresh + _pending_ids(t_now)))  # plus last scan's unchecked matches
     games = await fetch_game_details(to_fetch)
     now = datetime.now(timezone.utc)
-    _note_games(games, now)
+    aged = _with_ages(games, now)
+    _note_games(aged)
     sorts_read = sum(n for n, _ in report["charts"].values())
     report.update(found=len(ids), details=len(games), skipped=len(ids) - len(fresh))
     print(
         f"[feed] read {sorts_read} sorts + {report['searches']} searches "
         f"({report['sorts_failed'] + report['searches_failed']} failed): found {len(ids)} games, "
-        f"{len(ids) - len(fresh)} skipped, {len(games)} with details | pacing {utils.gate_report()}"
+        f"{len(ids) - len(fresh)} skipped (can never match), {len(games)} with details | pacing {utils.gate_report()}"
     )
 
     per_feed = []  # (feed, channel key, matches)
     for feed in FEEDS:
         key = str(feed["channel_id"])
         seen = {str(x) for x in _posted.get(key, [])}
-        per_feed.append((feed, key, pick_games(games, feed, seen, now)))
+        per_feed.append((feed, key, pick_games(aged, feed, seen)))
 
     # check candidates in parallel, taking turns between channels so each gets a share; answers are cached 24h
     candidates = _interleave([matches for _, _, matches in per_feed])
@@ -824,8 +843,8 @@ async def _run_cycle(bot, post: bool) -> dict:
                 d["links"] = links_by_id[uid]
         await _post_all(bot, selected, datas)
 
-    _save_discord_cache()
-    _save_never()
+    await _save_discord_cache()
+    await _save_never()
     report["warnings"] = list(utils.LAST_WARNINGS)
     return report
 
@@ -843,7 +862,7 @@ def format_report(report: dict) -> str:
         f"Searches: {report['searches']} → {report['search_games']} games"
         + (f" ({report['searches_failed']} failed)" if report["searches_failed"] else "")
     )
-    lines.append(f"Games found: {report['found']} ({report.get('skipped', 0)} skipped as known-bad, details for {report['details']})")
+    lines.append(f"Games found: {report['found']} ({report.get('skipped', 0)} skipped as can-never-match, details for {report['details']})")
     lines.append("Pacing: " + utils.gate_report())
     if report.get("discord_check"):
         c, ok, bad, cached, none, waiting = report["discord_check"]

@@ -1,5 +1,6 @@
 import asyncio
 import os
+import time
 import traceback
 
 import discord
@@ -25,6 +26,7 @@ PER_MESSAGE_LIMIT = 10  # Discord's max attachments per message
 START_TIMEOUT = 120  # seconds to wait for the first upload
 IDLE_TIMEOUT = 60  # seconds to wait for a follow-up message after each upload (type "done" to finish instantly)
 FINISH_WORDS = {"skip", "done"}
+TOTAL_COLLECT_SECONDS = 600  # hard cap: the interaction's follow-up token dies after 15 minutes
 
 
 class BloxBot(commands.Bot):
@@ -61,9 +63,10 @@ class BloxBot(commands.Bot):
             await check_cookie()  # prints if the Roblox cookie works
 
     async def close(self):
-        for task in (self.feed_task, self.claims_task):
-            if task:
-                task.cancel()
+        tasks = [t for t in (self.feed_task, self.claims_task) if t]
+        for task in tasks:
+            task.cancel()
+        await asyncio.gather(*tasks, return_exceptions=True)  # let them finish their cleanup
         await claims.close()
         await close_session()
         await super().close()
@@ -89,7 +92,11 @@ async def collect_images(interaction: discord.Interaction) -> list:
 
     images = []
     timeout = START_TIMEOUT
+    hard_deadline = time.monotonic() + TOTAL_COLLECT_SECONDS
     while len(images) < MAX_LOG_IMAGES:
+        timeout = min(timeout, hard_deadline - time.monotonic())
+        if timeout <= 0:
+            break
         try:
             msg = await bot.wait_for("message", check=check, timeout=timeout)
         except asyncio.TimeoutError:

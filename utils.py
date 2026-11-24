@@ -332,7 +332,9 @@ async def check_cookie():
         return
     print(f"[cookie] loaded ({len(_roblox_cookie())} characters; a full cookie is roughly 750+)")
     try:
-        async with get_session().get("https://users.roblox.com/v1/users/authenticated", headers=headers) as r:
+        async with get_session().get(
+            "https://users.roblox.com/v1/users/authenticated", headers=headers, allow_redirects=False
+        ) as r:
             if r.status == 200:
                 print(f"[cookie] OK, logged in as {(await r.json()).get('name')}")
             else:
@@ -349,8 +351,11 @@ def parse_iso(iso: str) -> datetime:
     return datetime.fromisoformat(re.sub(r"\.\d+", "", iso).replace("Z", "+00:00")).astimezone(timezone.utc)
 
 
-def _ts(iso: str) -> str:
-    return f"<t:{int(parse_iso(iso).timestamp())}:D>"
+def _ts(iso) -> str:
+    try:
+        return f"<t:{int(parse_iso(iso).timestamp())}:D>"
+    except (TypeError, ValueError):
+        return "N/A"
 
 
 def _genre_text(game: dict) -> str:
@@ -665,14 +670,24 @@ async def fetch_game_data(link: str, with_links: bool = False, thumbs: int = 0) 
     return result
 
 
+EXTRAS_CHUNK = 50  # ids per votes / icons / screenshots request (the endpoints cap the list)
+
+
 async def build_game_data_batch(games: list, owner_links: bool = False) -> dict:
     """universe id -> game data (same shape as fetch_game_data) for many games at once.
-    One request each for votes, icons and screenshots covers every game."""
-    ids = ",".join(str(g["id"]) for g in games)
-    (vote_map, icon_map, thumb_map), all_links = await asyncio.gather(
-        _fetch_extras(ids, THUMBNAILS),
+    Votes, icons and screenshots are fetched in chunks of EXTRAS_CHUNK ids, all chunks side by side."""
+    if not games:
+        return {}
+    chunks = [games[i : i + EXTRAS_CHUNK] for i in range(0, len(games), EXTRAS_CHUNK)]
+    extras, all_links = await asyncio.gather(
+        asyncio.gather(*(_fetch_extras(",".join(str(g["id"]) for g in c), THUMBNAILS) for c in chunks)),
         asyncio.gather(*(collect_links(g, owner_links=owner_links) for g in games)),  # mostly cached
     )
+    vote_map, icon_map, thumb_map = {}, {}, {}
+    for v, i, t in extras:
+        vote_map.update(v)
+        icon_map.update(i)
+        thumb_map.update(t)
     return {g["id"]: _game_data(g, vote_map, icon_map, thumb_map, links) for g, links in zip(games, all_links)}
 
 
@@ -702,7 +717,7 @@ class GameView(discord.ui.LayoutView):
 
         # Container 1: name, universe id, genre (+ icon on the right)
         header_lines = [
-            f"**{discord.utils.escape_markdown(game['name'])}**",
+            f"**{discord.utils.escape_markdown(str(game.get('name') or 'Unknown'))}**",
             f"**Universe ID**: `{data['universe_id']}`",
             f"**Genre**: {_genre_text(game)}",
         ]
@@ -719,18 +734,18 @@ class GameView(discord.ui.LayoutView):
 
         # Container 2: stats
         stat_lines = [
-            f"**Active Players:** {game['playing']:,}",
-            f"**Total Visits:** {game['visits']:,}",
-            f"**Favourites:** {game['favoritedCount']:,}",
+            f"**Active Players:** {game.get('playing', 0):,}",
+            f"**Total Visits:** {game.get('visits', 0):,}",
+            f"**Favourites:** {game.get('favoritedCount', 0):,}",
             f"**Likes:** {data['up']:,} • **Dislikes:** {data['down']:,}",
             f"**Like Ratio:** {data['ratio']}",
         ]
         if detailed:
             price = game.get("price")
-            stat_lines.append(f"**Max Players:** {game['maxPlayers']}")
+            stat_lines.append(f"**Max Players:** {game.get('maxPlayers', 'N/A')}")
             stat_lines.append(f"**Price:** {f'{price:,} Robux' if price else 'Free'}")
-        stat_lines.append(f"**Created on:** {_ts(game['created'])}")
-        stat_lines.append(f"**Updated on:** {_ts(game['updated'])}")
+        stat_lines.append(f"**Created on:** {_ts(game.get('created'))}")
+        stat_lines.append(f"**Updated on:** {_ts(game.get('updated'))}")
         self.add_item(discord.ui.Container(discord.ui.TextDisplay("\n".join(stat_lines))))
 
         # Container 3: images
@@ -770,7 +785,9 @@ def fill_prompt(prompt: str, game: dict) -> str:
     prompt = (prompt or "").strip()
     if not prompt:
         return ""
-    text = prompt.replace("<game_name>", str(game.get("name") or "")).replace("<game_link>", _game_url(game))
+    values = {"<game_name>": str(game.get("name") or ""), "<game_link>": _game_url(game)}
+    # one pass, so a game NAME containing "<game_link>" can't be rewritten by the second replacement
+    text = re.sub(r"<game_name>|<game_link>", lambda m: values[m.group(0)], prompt)
     return text[:4000]  # Discord's limit for one text display
 
 
