@@ -40,12 +40,7 @@ from utils import GameView, RateLimited, build_game_data_batch, collect_links, p
 #   "days_old": (min, max)  game age in days, inclusive
 #   "keywords": ["a", "b"]  the game name contains ANY of these (capitals never matter, "+1" works too)
 # A game is only ever posted if it has a Discord link on the GAME or its GROUP.
-FEEDS = [
- {"channel_id": 1574613976262901871, "ccu": (300, 2000), "visits": (0, 2_500_000), "days_old": (0, 60)},
- {"channel_id": 1574613942636908634, "ccu": (20, 1000), "visits": (0, 1_500_000), "days_old": (0, 60)},
- {"channel_id": 1574736478959829053, "ccu": (10,1000), "visits": (0,1000000), "keywords": ["+1"], "days_old": (0,60)},
- {"channel_id": 1574736511314690208, "ccu": (10,1000), "visits": (0,1500000), "keywords": ["ragdoll"], "days_old": (0,60)},
-]
+FEEDS = []
 FILTERS = ("ccu", "visits", "days_old", "keywords")
 
 # ------------------------------------------------------------------ prompts
@@ -53,10 +48,6 @@ FILTERS = ("ccu", "visits", "days_old", "keywords")
 # You can use <game_name> and <game_link> in the text; they are replaced for each game.
 # Leave a channel out, or write "" , and its games get no extra container.
 PROMPTS = {
-    1574613976262901871: "``<game_link>``",
-    1574613942636908634: "``*Hey there! Nice to meet you! ^ ^\nI'm reaching out from NiteGames, are you by any chance, open to selling full game or % equity shares of <game_name>?*\n\n**Game link:** <game_link>\n**Studio Portfolio:** https://www.nitegameslab.com/``",
-    1574736478959829053: "``*Hey there! Nice to meet you!\nYour game meets my interest, by any chance are you open to selling full game or % equity shares maybe? Let me know if you have any questions in mind!*\nGame link: <game_link>``",
-    1574736511314690208: "``*Hey there! Nice to meet you!\nYour game meets my interest, by any chance are you open to selling full game or % equity shares maybe? Let me know if you have any questions in mind!*\nGame link: <game_link>``",
     # Example:
     # 123456789012345678: "Hey! I saw <game_name> (<game_link>) and I'd love to talk about a partnership.",
 }
