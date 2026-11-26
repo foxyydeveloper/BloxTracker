@@ -40,7 +40,11 @@ from utils import GameView, RateLimited, build_game_data_batch, collect_links, p
 #   "days_old": (min, max)  game age in days, inclusive
 #   "keywords": ["a", "b"]  the game name contains ANY of these (capitals never matter, "+1" works too)
 # A game is only ever posted if it has a Discord link on the GAME or its GROUP.
-FEEDS = [{"channel_id": 1575356043418927175, "ccu": (400,3000), "visits": (0,2000000), "keywords": ["anime", "+1"], "days_old": (0,60)}]
+FEEDS = [{"channel_id": 1575356043418927175, "ccu": (400,3000), "visits": (0,2000000), "keywords": ["anime", "+1"], "days_old": (0,60)},
+        {"channel_id": 1575363970423070842, "ccu": (20,100), "visits": (0,100000), "days_old": (0,30)},
+        {"channel_id": 1575364097476927619, "ccu": (100,500), "visits": (0,1500000), "days_old": (0,30)},
+        {"channel_id": 1575364134185336872, "ccu": (500,5000), "visits": (0,3000000), "days_old": (0,60)},
+        {"channel_id": 1575364167278399588, "ccu": (5000,10000), "visits": (0,10000000), "days_old": (0,60)},]
 FILTERS = ("ccu", "visits", "days_old", "keywords")
 
 # ------------------------------------------------------------------ prompts
