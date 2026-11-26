@@ -45,7 +45,8 @@ FEEDS = [{"channel_id": 1575356043418927175, "ccu": (400,3000), "visits": (0,200
         {"channel_id": 1575364097476927619, "ccu": (100,500), "visits": (0,1500000), "days_old": (0,30)},
         {"channel_id": 1575364134185336872, "ccu": (500,5000), "visits": (0,3000000), "days_old": (0,60)},
         {"channel_id": 1575364167278399588, "ccu": (5000,10000), "visits": (0,10000000), "days_old": (0,60)},
-        {"channel_id": 1575369547190378526, "ccu": (400,10000), "visits": (0,2000000), "days_old": (0,60)},]
+        {"channel_id": 1575369547190378526, "ccu": (400,10000), "visits": (0,2000000), "days_old": (0,60)},
+        {"channel_id": 1575391928244117564, "ccu": (50,1500), "visits": (20000,1000000), "days_old": (0,60)},]
 FILTERS = ("ccu", "visits", "days_old", "keywords")
 
 # ------------------------------------------------------------------ prompts
@@ -53,7 +54,8 @@ FILTERS = ("ccu", "visits", "days_old", "keywords")
 # You can use <game_name> and <game_link> in the text; they are replaced for each game.
 # Leave a channel out, or write "" , and its games get no extra container.
 PROMPTS = {
-    1575356043418927175: "``*Hey there! Nice to meet you! ^ ^\nI'm reaching out from MockyBird Studios, are you by any chance, open to selling full game or % equity shares of <game_name>?*\n\n**Game link:** <game_link>\n**Studio Portfolio:** https://www.mockbyrd.com/``"
+    1575356043418927175: "``*Hey there! Nice to meet you! ^ ^\nI'm reaching out from MockyBird Studios, are you by any chance, open to selling full game or % equity shares of <game_name>?*\n\n**Game link:** <game_link>\n**Studio Portfolio:** https://www.mockbyrd.com/``",
+    1575391928244117564: ""``*Hey there! Nice to meet you! ^ ^\nI'm reaching out from Adaptis, are you by any chance, open to selling full game or % equity shares of <game_name>?*\n\n**Game link:** <game_link>\n**Studio Portfolio:** https://adaptis.vc/``"",
     # Example:
     # 123456789012345678: "Hey! I saw <game_name> (<game_link>) and I'd love to talk about a partnership.",
 }
