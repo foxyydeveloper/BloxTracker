@@ -55,7 +55,7 @@ FILTERS = ("ccu", "visits", "days_old", "keywords")
 # Leave a channel out, or write "" , and its games get no extra container.
 PROMPTS = {
     1575356043418927175: "``*Hey there! Nice to meet you! ^ ^\nI'm reaching out from MockyBird Studios, are you by any chance, open to selling full game or % equity shares of <game_name>?*\n\n**Game link:** <game_link>\n**Studio Portfolio:** https://www.mockbyrd.com/``",
-    1575391928244117564: ""``*Hey there! Nice to meet you! ^ ^\nI'm reaching out from Adaptis, are you by any chance, open to selling full game or % equity shares of <game_name>?*\n\n**Game link:** <game_link>\n**Studio Portfolio:** https://adaptis.vc/``"",
+    1575391928244117564: "``*Hey there! Nice to meet you! ^ ^\nI'm reaching out from Adaptis, are you by any chance, open to selling full game or % equity shares of <game_name>?*\n\n**Game link:** <game_link>\n**Studio Portfolio:** https://adaptis.vc/``",
     # Example:
     # 123456789012345678: "Hey! I saw <game_name> (<game_link>) and I'd love to talk about a partnership.",
 }
