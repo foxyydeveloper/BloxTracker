@@ -40,7 +40,7 @@ from utils import GameView, RateLimited, build_game_data_batch, collect_links, p
 #   "days_old": (min, max)  game age in days, inclusive
 #   "keywords": ["a", "b"]  the game name contains ANY of these (capitals never matter, "+1" works too)
 # A game is only ever posted if it has a Discord link on the GAME or its GROUP.
-FEEDS = []
+FEEDS = [{"channel_id": 1575356043418927175, "ccu": (400,3000), "visits": (0,2000000), "keywords": ["anime", "+1"], "days_old": (0,60)}]
 FILTERS = ("ccu", "visits", "days_old", "keywords")
 
 # ------------------------------------------------------------------ prompts
@@ -48,6 +48,7 @@ FILTERS = ("ccu", "visits", "days_old", "keywords")
 # You can use <game_name> and <game_link> in the text; they are replaced for each game.
 # Leave a channel out, or write "" , and its games get no extra container.
 PROMPTS = {
+    1575356043418927175: "``*Hey there! Nice to meet you! ^ ^\nI'm reaching out from MockyBird Studios, are you by any chance, open to selling full game or % equity shares of <game_name>?*\n\n**Game link:** <game_link>\n**Studio Portfolio:** https://www.mockbyrd.com/``"
     # Example:
     # 123456789012345678: "Hey! I saw <game_name> (<game_link>) and I'd love to talk about a partnership.",
 }
