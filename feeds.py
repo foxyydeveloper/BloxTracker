@@ -39,7 +39,7 @@ import database as db
 # ============================================================ 1. SETTINGS
 
 ADMIN_ID = 1546479900377223240  # the only person who can use admin commands
-SCOUT_ROLE_ID = 1574388698403835986  # role allowed to use scout commands (0 = everyone)
+SCOUT_ROLE_ID = 1574382494143221943  # the ONLY role that can use the bot's commands and buttons (the admin always can)
 STAFF_ROLE_ID = 1573289357123784835  # role that can see and close every ticket (0 = only admin / Manage Channels)
 
 # Every feed needs a "channel_id" and AT LEAST ONE filter; a game must pass all the filters a feed has.
@@ -74,6 +74,9 @@ SEND_DELAY = 0.25  # seconds between result cards
 WATCH_INTERVAL = 15 * 60  # CCU is sampled at :00 :15 :30 :45 (and alarms checked)
 MAX_WATCHES = 300
 MAX_ALARMS_PER_USER = 10
+MAX_REMINDERS_PER_USER = 25
+MAX_REMIND_HOURS = 720  # 30 days
+REMIND_POLL = 15  # seconds between checks for due reminders
 
 # --- feed scanning
 SCAN_GAP_SECONDS = 3  # pause between scans
@@ -1687,9 +1690,76 @@ async def alarms_command(interaction: discord.Interaction, cancel: Optional[int]
     await interaction.response.send_message("\n".join(lines) + "\nCancel one with `/alarms cancel:<number>`.", ephemeral=True)
 
 
+# ---- /remind: "ping me in X hours Y minutes with this message"
+
+
+async def _fire_reminders(bot):
+    for r in await db.pop_due_reminders(int(time.time())):
+        text = f"⏰ <@{r['user_id']}> **Reminder:** {r['message']}\n-# set <t:{r['at']}:R>"
+        pings = discord.AllowedMentions(users=[discord.Object(r["user_id"])])  # only the owner is pinged, never @everyone
+        try:
+            channel = bot.get_channel(r["channel_id"]) or await bot.fetch_channel(r["channel_id"])
+            await channel.send(text, allowed_mentions=pings)
+        except Exception:  # channel gone or not writable: try a DM
+            try:
+                await (await bot.fetch_user(r["user_id"])).send(text)
+            except Exception as e:
+                print(f"[remind] couldn't notify {r['user_id']}: {e!r}")
+
+
+async def _remind_loop(bot):
+    await bot.wait_until_ready()
+    while True:  # reminders live in the database, so ones that came due while the bot was offline fire on startup
+        try:
+            await _fire_reminders(bot)
+        except asyncio.CancelledError:
+            raise
+        except Exception:
+            traceback.print_exc()
+        await asyncio.sleep(REMIND_POLL)
+
+
+@app_commands.command(name="remind", description="Get pinged after X hours and Y minutes with your message")
+@app_commands.describe(hours="Hours from now", minutes="Minutes from now", message="What to remind you about")
+@scouts_only()
+async def remind_command(
+    interaction: discord.Interaction,
+    hours: app_commands.Range[int, 0, MAX_REMIND_HOURS],
+    minutes: app_commands.Range[int, 0, 59],
+    message: app_commands.Range[str, 1, 500],
+):
+    seconds = hours * 3600 + minutes * 60
+    if seconds <= 0 or seconds > MAX_REMIND_HOURS * 3600:
+        return await interaction.response.send_message(f"Pick a time between 1 minute and {MAX_REMIND_HOURS // 24} days.", ephemeral=True)
+    if len(await db.reminders(interaction.user.id)) >= MAX_REMINDERS_PER_USER:
+        return await interaction.response.send_message(f"You already have {MAX_REMINDERS_PER_USER} reminders. Cancel one with `/reminders`.", ephemeral=True)
+    due = int(time.time()) + seconds
+    rid = await db.add_reminder(interaction.user.id, interaction.channel_id, due, message)
+    await interaction.response.send_message(
+        f"⏰ Reminder **#{rid}** set. I'll ping you here <t:{due}:R> (<t:{due}:f>).", ephemeral=True
+    )
+
+
+@app_commands.command(name="reminders", description="List your reminders, or cancel one")
+@app_commands.describe(cancel="The reminder number to cancel")
+@scouts_only()
+async def reminders_command(interaction: discord.Interaction, cancel: Optional[int] = None):
+    user = interaction.user
+    if cancel is not None:
+        done = await db.delete_reminder(cancel, None if is_admin(user.id) else user.id)
+        return await interaction.response.send_message(f"🗑️ Reminder #{cancel} cancelled." if done else f"You have no reminder #{cancel}.", ephemeral=True)
+    rows = await db.reminders(user.id)
+    if not rows:
+        return await interaction.response.send_message("You have no reminders. Set one with `/remind`.", ephemeral=True)
+    lines = [f"**#{r['id']}** · <t:{r['due']}:R> · {discord.utils.escape_markdown(r['message'][:80])}" for r in rows]
+    await interaction.response.send_message("\n".join(lines) + "\nCancel one with `/reminders cancel:<number>`.", ephemeral=True)
+
+
 @unwatch_command.autocomplete("game")
 @watchlist_command.autocomplete("game")
 async def _watched_games(interaction: discord.Interaction, current: str):
+    if not is_scout(interaction.user):
+        return []
     return [app_commands.Choice(name=w["name"][:100], value=str(w["uid"])) for w in await db.find_watches(current)]
 
 
@@ -1723,12 +1793,13 @@ async def feedscan(interaction: discord.Interaction, post: bool = False):
 
 def register(bot):
     bot.add_dynamic_items(MessagedButton)  # keeps the Messaged buttons working after a restart
-    for cmd in (stats, feedscan, search_command, watch_command, unwatch_command, watchlist_command, alarm_command, alarms_command):
+    for cmd in (stats, feedscan, search_command, watch_command, unwatch_command, watchlist_command, alarm_command, alarms_command, remind_command, reminders_command):
         bot.tree.add_command(cmd)
 
 
 def start(bot) -> list:
-    """Starts the endless feed scan and the CCU sampler. Keep the tasks (main.py cancels them on shutdown)."""
+    """Starts the endless feed scan, the CCU sampler and the reminder checker. Keep the tasks (main.py cancels them on shutdown)."""
     print(f"[feed] active channels: {[f['channel_id'] for f in FEEDS]}")
     loop = asyncio.get_running_loop()
-    return [loop.create_task(_feed_loop(bot), name="feed-loop"), loop.create_task(_watch_loop(bot), name="watch-loop")]
+    return [loop.create_task(_feed_loop(bot), name="feed-loop"), loop.create_task(_watch_loop(bot), name="watch-loop"),
+            loop.create_task(_remind_loop(bot), name="remind-loop")]

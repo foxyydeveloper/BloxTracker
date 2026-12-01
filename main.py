@@ -29,12 +29,21 @@ async def _lag_watchdog():
             print(f"[lag] the bot was frozen for {lag:.1f}s (buttons pressed now would fail)")
 
 
+class RoleLockedTree(app_commands.CommandTree):
+    """Every slash command goes through this check: only members with SCOUT_ROLE_ID (and the admin) get in."""
+
+    async def interaction_check(self, interaction: discord.Interaction) -> bool:
+        if feeds.is_scout(interaction.user):
+            return True
+        raise app_commands.CheckFailure("Only members with the scout role can use this bot.")
+
+
 class BloxBot(commands.Bot):
     def __init__(self):
         intents = discord.Intents.default()
         intents.message_content = True  # /log reads "done" and image uploads
         # nothing the bot posts pings anyone by default (game names can contain @everyone); sends that need a ping say so
-        super().__init__(command_prefix=commands.when_mentioned, intents=intents, allowed_mentions=discord.AllowedMentions.none())
+        super().__init__(command_prefix=commands.when_mentioned, intents=intents, tree_cls=RoleLockedTree, allowed_mentions=discord.AllowedMentions.none())
         self.tasks: list = []
         self._ready_once = False
 

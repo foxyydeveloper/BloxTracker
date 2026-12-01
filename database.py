@@ -10,6 +10,7 @@ mirrored in memory and written through, so drawing a card or running a scan neve
     posted         games already posted in each feed channel
     games          compact pool of recently seen games, filtered with SQL by /search
     watches, samples, alarms    /watch CCU history and /alarm
+    reminders      /remind
 
 Nothing in here imports discord or roblox code, so every other module can import it freely.
 To move to MySQL/Postgres later, only this file has to change.
@@ -66,6 +67,10 @@ CREATE TABLE IF NOT EXISTS alarms (
     id INTEGER PRIMARY KEY AUTOINCREMENT, uid INTEGER NOT NULL, user_id INTEGER NOT NULL,
     channel_id INTEGER NOT NULL, above INTEGER NOT NULL, threshold INTEGER NOT NULL, at INTEGER NOT NULL);
 CREATE INDEX IF NOT EXISTS alarms_uid ON alarms(uid);
+CREATE TABLE IF NOT EXISTS reminders (
+    id INTEGER PRIMARY KEY AUTOINCREMENT, user_id INTEGER NOT NULL, channel_id INTEGER NOT NULL,
+    due INTEGER NOT NULL, message TEXT NOT NULL, at INTEGER NOT NULL);
+CREATE INDEX IF NOT EXISTS reminders_due ON reminders(due);
 CREATE TABLE IF NOT EXISTS meta (key TEXT PRIMARY KEY, value TEXT);
 """
 
@@ -503,6 +508,35 @@ async def delete_alarms(ids, user_id: Optional[int] = None) -> int:
     if user_id is None:
         return await execute(f"DELETE FROM alarms WHERE id IN ({marks})", ids)
     return await execute(f"DELETE FROM alarms WHERE user_id = ? AND id IN ({marks})", [user_id] + ids)
+
+
+# ------------------------------------------------------------------ /remind
+
+
+async def add_reminder(user_id: int, channel_id: int, due: int, message: str) -> int:
+    return await transact(lambda c: c.execute(
+        "INSERT INTO reminders (user_id, channel_id, due, message, at) VALUES (?, ?, ?, ?, ?)",
+        (user_id, channel_id, due, message, int(time.time())),
+    ).lastrowid)
+
+
+async def reminders(user_id: int) -> list:
+    return await query("SELECT * FROM reminders WHERE user_id = ? ORDER BY due", (user_id,))
+
+
+async def pop_due_reminders(now: int) -> list:
+    """Reminders that are due, removed in the same transaction (so each one fires exactly once)."""
+    def work(c):
+        rows = [dict(r) for r in c.execute("SELECT * FROM reminders WHERE due <= ? ORDER BY due", (now,))]
+        c.execute("DELETE FROM reminders WHERE due <= ?", (now,))
+        return rows
+    return await transact(work)
+
+
+async def delete_reminder(rid: int, user_id: Optional[int] = None) -> bool:
+    if user_id is None:
+        return bool(await execute("DELETE FROM reminders WHERE id = ?", (rid,)))
+    return bool(await execute("DELETE FROM reminders WHERE id = ? AND user_id = ?", (rid, user_id)))
 
 
 # ------------------------------------------------------------------ housekeeping
