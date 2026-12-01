@@ -1,0 +1,1734 @@
+"""Everything Roblox-facing: settings, the Roblox client, game cards, the auto feed, /search, /watch and /alarm.
+
+Layout of this file
+    1. SETTINGS         IDs, feed channels, prompts          <- the part you edit
+    2. Roblox client    paced HTTP, cookie, Discord-link lookup, game data
+    3. Game card        GameView + the "Messaged" button
+    4. Discovery        chart sorts + keyword searches (shared by the feed and /search)
+    5. Feed             scan -> match -> Discord check -> post
+    6. /search
+    7. /watch, /alarm   CCU history and alerts
+    8. /stats, /feedscan, register(), start()
+
+Rate limits: every Roblox API has its own adaptive speed limit (halves on a 429, creeps up while all is
+well) and a 429 pauses that whole API, so one limit hit can't snowball. Scans are time boxed.
+"""
+
+import asyncio
+import itertools
+import math
+import os
+import random
+import re
+import time
+import traceback
+import uuid
+from collections import defaultdict, deque
+from dataclasses import dataclass, field
+from datetime import datetime, timezone
+from functools import lru_cache
+from typing import Optional
+from urllib.parse import quote, urlparse
+
+import aiohttp
+import discord
+from discord import app_commands
+
+import database as db
+
+# ============================================================ 1. SETTINGS
+
+ADMIN_ID = 1546479900377223240  # the only person who can use admin commands
+SCOUT_ROLE_ID = 1574388698403835986  # role allowed to use scout commands (0 = everyone)
+STAFF_ROLE_ID = 1573289357123784835  # role that can see and close every ticket (0 = only admin / Manage Channels)
+
+# Every feed needs a "channel_id" and AT LEAST ONE filter; a game must pass all the filters a feed has.
+#   "ccu" / "visits" / "days_old": (min, max), inclusive      "keywords": game name contains ANY (+1 works too)
+# A game is only ever posted if it has a Discord link on the GAME or its GROUP.
+FEEDS = [
+    {"channel_id": 1575356043418927175, "ccu": (400, 3000), "visits": (0, 2000000), "keywords": ["anime", "+1"], "days_old": (0, 60)},
+    {"channel_id": 1575363970423070842, "ccu": (20, 100), "visits": (0, 100000), "days_old": (0, 30)},
+    {"channel_id": 1575364097476927619, "ccu": (100, 500), "visits": (0, 1500000), "days_old": (0, 30)},
+    {"channel_id": 1575364134185336872, "ccu": (500, 5000), "visits": (0, 3000000), "days_old": (0, 60)},
+    {"channel_id": 1575364167278399588, "ccu": (5000, 10000), "visits": (0, 10000000), "days_old": (0, 60)},
+    {"channel_id": 1575369547190378526, "ccu": (400, 10000), "visits": (0, 2000000), "days_old": (0, 60)},
+    {"channel_id": 1575391928244117564, "ccu": (50, 1500), "visits": (20000, 1000000), "days_old": (0, 60)},
+]
+
+# Extra text under every game posted in a channel. <game_name> and <game_link> are filled in per game.
+PROMPTS = {
+    1575356043418927175: "``*Hey there! Nice to meet you! ^ ^\nI'm reaching out from MockyBird Studios, are you by any chance, open to selling full game or % equity shares of <game_name>?*\n\n**Game link:** <game_link>\n**Studio Portfolio:** https://www.mockbyrd.com/``",
+    1575391928244117564: "``*Hey there! Nice to meet you! ^ ^\nI'm reaching out from Adaptis, are you by any chance, open to selling full game or % equity shares of <game_name>?*\n\n**Game link:** <game_link>\n**Studio Portfolio:** https://adaptis.vc/``",
+}
+
+# --- /search
+MAX_LIMIT = 100  # most games one /search can return
+SEARCH_SECONDS = 15  # live discovery time, only used when the saved games don't fill the limit
+SEARCH_CHECK_SECONDS = 45  # Discord-checking time per pass
+SEARCH_POOL = 1500  # saved games re-checked live per search
+SEARCH_COOLDOWN = 30  # seconds, per user
+MAX_KEYWORDS = 5
+SEND_DELAY = 0.25  # seconds between result cards
+
+# --- /watch and /alarm
+WATCH_INTERVAL = 15 * 60  # CCU is sampled at :00 :15 :30 :45 (and alarms checked)
+MAX_WATCHES = 300
+MAX_ALARMS_PER_USER = 10
+
+# --- feed scanning
+SCAN_GAP_SECONDS = 3  # pause between scans
+DISCOVERY_SECONDS = 20  # each scan reads charts + searches for this long
+EXPLORE_WORKERS, SEARCH_WORKERS = 4, 3  # chart sorts / keyword searches read side by side
+MAX_PAUSE = 8  # a worker leaves the scan if its API is paused longer than this (after a 429)
+SORT_LIST_TTL, MAX_SORTS = 30 * 60, 60
+POSTS_PER_CYCLE = 25  # max new games posted per channel per scan
+POST_DELAY = 0.2
+DETAILS_CHUNK = 50  # Roblox rejects more than 50 universe ids per request
+DETAILS_REQUEST_BUDGET = 200
+DETAILS_CONCURRENCY = 6
+MAX_DISCORD_CHECKS = 300  # games checked for Discord per scan
+CHECK_SECONDS = 30
+CHECK_WORKERS = 8
+STRIKE_LIMIT = 15  # this many failed checks in a row ends the scan's checking
+PENDING_TTL, MAX_PENDING = 30 * 60, 1000  # matches that couldn't be checked yet are retried this long
+
+DISCORD_TAGS = ("Game", "Group")  # where a Discord link must be found for a game to count
+EXPLORE_URL = "https://apis.roblox.com/explore-api/v1"
+SEARCH_URL = "https://apis.roblox.com/search-api/omni-search"
+FALLBACK_SORTS = ["top-trending", "up-and-coming", "top-playing-now", "top-revisited", "fun-with-friends"]
+FILTERS = ("ccu", "visits", "days_old", "keywords")
+
+
+def _words(text: str) -> list:
+    return list(dict.fromkeys(w.strip().casefold() for w in text.replace("\n", " ").split(",") if w.strip()))
+
+
+# Charts differ per device and country, so scans read different variants and see many more games over time.
+CHART_VARIANTS = (
+    [(d, "all") for d in ("computer", "phone", "console", "tablet")]
+    + [("computer", c) for c in "us gb br de fr mx id ph tr ca au".split()]
+    + [("phone", c) for c in "us gb br de id ph".split()]
+    + [("computer", c) for c in "es it ru jp kr th vn pl nl in ar co cl sa za".split()]
+)
+
+# Words in the titles of brand-new games; one in three searches uses these
+PRIORITY_KEYWORDS = _words("""new, [new], update, [update], beta, alpha, early access, release, just released, new game,
+    2026, 2027, [2026], [2027], codes, free, [free], v1, v2, demo, test, playtest, wip, unreleased, launch, official,
+    grand opening, day 1, soon, fresh, discord, join our discord, community, server, group, reborn, remake, classic,
+    revamp, chapter 1, season 1, event, [event]""")
+
+SEARCH_KEYWORDS = _words("""simulator, tycoon, obby, tower defense, rng, idle, clicker, incremental, merge, anime, brainrot,
+    grow, steal, pet, egg hatch, gacha, lucky block, luck, spin, trading, collect, upgrade, rebirth, battlegrounds,
+    fighting, sword, swordfight, boxing, wrestling, martial arts, ninja, samurai, anime fighters, brawl, arena, pvp,
+    duel, assassin, hunters, raid, boss, dungeon, gladiator, superhero, shooter, fps, gun, sniper, war, military, army,
+    tank, plane, helicopter, battle royale, zombie, apocalypse, rpg, adventure, quest, fantasy, medieval, kingdom,
+    dragon, magic, wizard, knight, loot, treasure, legend, heroes, open world, sandbox, building, build, craft, mining,
+    survival, island, castle, base, horror, scary, backrooms, haunted, ghost, creepy, monster, nightmare, scp,
+    murder mystery, escape, mystery, detective, story, roleplay, hangout, social, avatar, dress up, fashion, hair,
+    family, school, city, town, house, cafe, restaurant, hotel, camping, vacation, beach, party, dance, music,
+    concert, karaoke, party games, minigames, obstacle, parkour, tag, hide and seek, prop hunt, color block,
+    squid game, floor is lava, trivia, quiz, sports, soccer, football, basketball, baseball, volleyball, tennis,
+    golf, hockey, skate, skateboard, bmx, bike, rugby, cricket, fishing, hunting, racing, driving, car, drift,
+    truck, bus, train, motorcycle, boat, naval, pirate, ship, flying, flight, airport, farming, farm, garden,
+    cooking, bakery, pizza, delivery, shop, store, supermarket, mall, factory, lumber, bee, lawn, cleaning,
+    construction, hospital, police, prison, fire, firefighter, taxi, space, alien, robot, mech, cyberpunk,
+    futuristic, galaxy, planet, laser, strategy, puzzle, maze, logic, escape room, card, board game, chess, math,
+    learn, typing, coding, education, drawing, art, dinosaur, shark, cat, dog, slime, tamer, creature, wolf, bear,
+    fox, bunny, fantasy pets, western, cowboy, desert, ocean, jungle, winter, christmas, halloween, summer""")
+
+
+def _validate_feeds():
+    seen = set()
+    for feed in FEEDS:
+        cid = feed.get("channel_id")
+        if not isinstance(cid, int) or isinstance(cid, bool):
+            raise ValueError(f"FEEDS entry needs an integer channel_id: {feed}")
+        if cid in seen:
+            raise ValueError(f"FEEDS: channel {cid} is listed twice (merge the two entries)")
+        seen.add(cid)
+        if unknown := set(feed) - {"channel_id", *FILTERS}:
+            raise ValueError(f"FEEDS {cid}: unknown setting(s) {sorted(unknown)}")
+        if "keywords" in feed:  # cleaned before the filter check: blank keywords must not mean 'match everything'
+            kw = [feed["keywords"]] if isinstance(feed["keywords"], str) else (feed["keywords"] or ())
+            words = tuple(dict.fromkeys(k.strip().casefold() for k in kw if isinstance(k, str) and k.strip()))
+            if words:
+                feed["keywords"] = words
+            elif kw:
+                raise ValueError(f"FEEDS {cid}: 'keywords' has no usable words")
+            else:
+                del feed["keywords"]
+        for name in ("ccu", "visits", "days_old"):
+            rng = feed.get(name)
+            if name in feed and not (
+                isinstance(rng, (tuple, list)) and len(rng) == 2 and rng[0] <= rng[1]
+                and all(isinstance(x, (int, float)) and not isinstance(x, bool) for x in rng)
+            ):
+                raise ValueError(f"FEEDS {cid}: '{name}' must be (min, max) with min <= max, got {rng!r}")
+        if not any(feed.get(f) for f in FILTERS):
+            raise ValueError(f"FEEDS {cid}: add at least one of {', '.join(FILTERS)}")
+
+
+_validate_feeds()
+PRIORITY_KEYWORDS = list(dict.fromkeys(PRIORITY_KEYWORDS + [k for f in FEEDS for k in f.get("keywords", ())]))
+# A game older / more visited than EVERY feed allows can never match again.
+MAX_AGE_DAYS = max(f["days_old"][1] if "days_old" in f else math.inf for f in FEEDS)
+MAX_VISITS = max(f["visits"][1] if "visits" in f else math.inf for f in FEEDS)
+
+
+# ---- permissions
+
+
+def is_admin(user_id: int) -> bool:
+    return bool(ADMIN_ID) and user_id == ADMIN_ID
+
+
+def is_scout(user) -> bool:
+    if not SCOUT_ROLE_ID or is_admin(user.id):
+        return True
+    return isinstance(user, discord.Member) and user.get_role(SCOUT_ROLE_ID) is not None
+
+
+def admin_only():
+    """Only ADMIN_ID (server owners and admins are NOT enough)."""
+
+    async def check(interaction: discord.Interaction) -> bool:
+        if is_admin(interaction.user.id):
+            return True
+        raise app_commands.CheckFailure("This command is admin-only.")
+
+    return app_commands.check(check)
+
+
+def scouts_only():
+    async def check(interaction: discord.Interaction) -> bool:
+        if is_scout(interaction.user):
+            return True
+        raise app_commands.CheckFailure("Only scouts can use this command.")
+
+    return app_commands.check(check)
+
+
+# ============================================================ 2. ROBLOX CLIENT
+
+PLACE_RE = re.compile(r"roblox\.com/(?:[a-z]{2}(?:-[a-z]{2,4})?/)?games/(\d{1,20})", re.I)
+DISCORD_RE = re.compile(
+    r"(?:https?://)?(?:www\.)?(?:discord\.gg|discord(?:app)?\.com/invite)/([A-Za-z0-9-]{2,32})", re.I
+)
+THUMBNAILS = 4  # screenshots on game cards (0 = none)
+REQUEST_TIMEOUT = 15
+GAME_TTL = 60  # repeated lookups of one game reuse the result this long
+DAY = 24 * 3600
+EXTRAS_CHUNK = 50  # ids per votes / icons / screenshots request
+
+
+class GameStatsError(Exception):
+    pass
+
+
+class RateLimited(GameStatsError):
+    pass
+
+
+class TTLCache:
+    """A dict whose entries expire, with a size cap. get() returns None on a miss."""
+
+    def __init__(self, ttl: float, max_size: int):
+        self.ttl, self.max_size, self._data = ttl, max_size, {}
+
+    def get(self, key):
+        hit = self._data.get(key)
+        return hit[1] if hit and time.monotonic() - hit[0] < self.ttl else None
+
+    def put(self, key, value):
+        if len(self._data) >= self.max_size:
+            now = time.monotonic()
+            self._data = {k: v for k, v in self._data.items() if now - v[0] < self.ttl}
+            if len(self._data) >= self.max_size:
+                self._data.clear()
+        self._data[key] = (time.monotonic(), value)
+
+
+_GAME_CACHE = TTLCache(GAME_TTL, 200)
+_SOCIAL_CACHE = TTLCache(DAY, 5000)  # ("game" | "group", id) -> social link entries
+_GROUP_CACHE = TTLCache(DAY, 5000)
+_BIO_CACHE = TTLCache(DAY, 5000)
+LAST_WARNINGS = deque(maxlen=50)  # recent problems from optional lookups, shown by /feedscan
+_warned_no_cookie = False
+
+
+def warn(msg: str):
+    print(msg)
+    LAST_WARNINGS.append(msg)
+
+
+class _Gate:
+    """Adaptive pacing for one Roblox API: requests per second, evenly spaced, never in bursts.
+    Speeds up while requests succeed; on a 429 it halves, remembers 70% of the old speed as 'safe', and
+    pauses EVERY request to that API (even ones already waiting) until Retry-After has passed."""
+
+    def __init__(self, start: float, floor: float, ceiling: float):
+        self.rate, self.floor, self.ceiling, self.safe = start, floor, ceiling, ceiling
+        self._next = self._blocked_until = self._last_cut = 0.0
+        self._streak = 0
+
+    def penalty(self) -> float:
+        return max(0.0, self._blocked_until - time.monotonic())
+
+    async def wait(self):
+        while True:
+            now = time.monotonic()
+            if now < self._blocked_until:
+                await asyncio.sleep(self._blocked_until - now)
+                continue
+            start = max(now, self._next)  # reserve a slot (no await between read and write, so no race)
+            self._next = start + 1 / self.rate
+            if start > now:
+                await asyncio.sleep(start - now)
+            if time.monotonic() >= self._blocked_until:  # a 429 may have landed while we slept
+                return
+
+    def ok(self):
+        self._streak += 1
+        if self._streak >= 20:
+            self._streak = 0
+            self.rate = min(self.ceiling, self.rate * (1.25 if self.rate < self.safe else 1.03))
+
+    def limited(self, wait: float):
+        now = time.monotonic()
+        self._streak = 0
+        if now - self._last_cut > 2:  # parallel requests share one 429: cut once, not N times
+            self.safe = max(self.floor, self.rate * 0.7)
+            self.rate = max(self.floor, self.rate * 0.5)
+            self._last_cut = now
+        self._blocked_until = max(self._blocked_until, now + wait)
+
+
+# name -> (start, slowest, fastest) in requests per second
+_GATES = {
+    "explore": _Gate(1.0, 0.15, 4), "search": _Gate(1.0, 0.15, 3), "games": _Gate(4.0, 0.5, 12),
+    "thumbs": _Gate(3.0, 0.5, 8), "groups": _Gate(3.0, 0.3, 8), "users": _Gate(3.0, 0.3, 8), "other": _Gate(3.0, 0.3, 8),
+}
+_GATE_HOSTS = (
+    ("explore-api", "explore"), ("search-api", "search"), ("//games.roblox.com", "games"),
+    ("//thumbnails.roblox.com", "thumbs"), ("//groups.roblox.com", "groups"), ("//users.roblox.com", "users"),
+)
+
+
+def _gate_for(url: str) -> _Gate:
+    return _GATES[next((name for needle, name in _GATE_HOSTS if needle in url), "other")]
+
+
+def gate_report() -> str:
+    return ", ".join(f"{k} {g.rate:.1f}/s" for k, g in _GATES.items() if k != "other")
+
+
+_session: Optional[aiohttp.ClientSession] = None
+
+
+def get_session() -> aiohttp.ClientSession:
+    """One shared session so connections are reused. The dummy cookie jar stops Roblox cookies leaking into later requests."""
+    global _session
+    if _session is None or _session.closed:
+        _session = aiohttp.ClientSession(
+            timeout=aiohttp.ClientTimeout(total=REQUEST_TIMEOUT),
+            connector=aiohttp.TCPConnector(limit=40, ttl_dns_cache=300),
+            cookie_jar=aiohttp.DummyCookieJar(),
+        )
+    return _session
+
+
+async def close_session():
+    if _session is not None and not _session.closed:
+        await _session.close()
+
+
+def _retry_after(resp) -> float:
+    try:
+        wait = max(1.0, float(resp.headers.get("Retry-After", 4)))
+    except (TypeError, ValueError):
+        wait = 4.0
+    return wait + random.uniform(0, 1)  # jitter, so waiting requests don't all wake together
+
+
+async def request_json(url: str, headers: dict = None, retries: int = 2):
+    """GET json, paced per API. On HTTP 429 the whole API pauses for Retry-After (up to 15s) and the request retries."""
+    gate, session = _gate_for(url), get_session()
+    for attempt in range(retries + 1):
+        await gate.wait()
+        # a request carrying the Roblox cookie never follows redirects (the cookie must not travel elsewhere)
+        async with session.get(url, headers=headers, allow_redirects=not headers) as r:
+            if r.status == 429:
+                wait = _retry_after(r)
+                gate.limited(wait)
+                if attempt < retries and wait <= 15:
+                    continue
+                raise RateLimited(f"Roblox is rate limiting me, try again in about {int(wait)}s.")
+            r.raise_for_status()
+            gate.ok()
+            return await r.json(content_type=None)
+
+
+async def safe_json(url: str, label: str, headers: dict = None, retries: int = 2):
+    """For optional lookups. Returns the data, {} when Roblox says there is nothing (400/403/404), or None
+    when it failed for a temporary reason: None must never be treated as 'no Discord', only 'try again later'."""
+    try:
+        return await request_json(url, headers, retries)
+    except RateLimited as e:
+        warn(f"[{label}] {e}")
+    except aiohttp.ClientResponseError as e:
+        if e.status in (400, 403, 404):
+            return {}
+        warn(f"[{label}] HTTP {e.status}")
+    except asyncio.TimeoutError:
+        warn(f"[{label}] timed out")
+    except Exception as e:
+        warn(f"[{label}] failed: {e!r}")
+    return None
+
+
+# ---- Roblox cookie (needed to read game / group social links)
+
+ROBLOX_WARNING_PREFIX = (
+    "_|WARNING:-DO-NOT-SHARE-THIS.--Sharing-this-will-allow-someone-to-log-in-as-you-"
+    "and-to-steal-your-ROBUX-and-items.|_"
+)
+
+
+@lru_cache(maxsize=1)
+def _roblox_cookie() -> Optional[str]:
+    """ROBLOX_COOKIE env var, or the contents of roblox_cookie.txt next to this file. Forgiving about pasting:
+    strips quotes / spaces / line breaks, drops '.ROBLOSECURITY=' and adds Roblox's warning prefix if missing."""
+    cookie = os.getenv("ROBLOX_COOKIE")
+    if not cookie:
+        try:
+            with open(os.path.join(os.path.dirname(os.path.abspath(__file__)), "roblox_cookie.txt")) as f:
+                cookie = f.read()
+        except OSError:
+            return None
+    cookie = re.sub(r"\s+", "", cookie or "").strip("\"'")
+    if cookie.upper().startswith(".ROBLOSECURITY="):
+        cookie = cookie.split("=", 1)[1]
+    cookie = cookie.rstrip(";")
+    if cookie and not cookie.startswith("_|WARNING") and "|_" not in cookie:
+        cookie = ROBLOX_WARNING_PREFIX + cookie
+    return cookie or None
+
+
+def _cookie_headers() -> Optional[dict]:
+    cookie = _roblox_cookie()
+    return {"Cookie": f".ROBLOSECURITY={cookie}"} if cookie else None
+
+
+async def check_cookie():
+    """Startup self-test: prints whether the Roblox cookie is loaded and accepted."""
+    headers = _cookie_headers()
+    if not headers:
+        print("[cookie] NOT FOUND. Set ROBLOX_COOKIE or create roblox_cookie.txt next to main.py")
+        return
+    try:
+        async with get_session().get(
+            "https://users.roblox.com/v1/users/authenticated", headers=headers, allow_redirects=False
+        ) as r:
+            if r.status == 200:
+                print(f"[cookie] OK, logged in as {(await r.json()).get('name')}")
+            else:
+                print(f"[cookie] REJECTED by Roblox (HTTP {r.status}). Get a fresh cookie and don't log out of that account.")
+    except Exception as e:
+        print(f"[cookie] couldn't test it: {e}")
+
+
+# ---- small helpers
+
+
+def parse_iso(iso: str) -> datetime:
+    """Roblox timestamps ('2024-01-02T03:04:05.1234567Z') -> aware UTC datetime."""
+    return datetime.fromisoformat(re.sub(r"\.\d+", "", iso).replace("Z", "+00:00")).astimezone(timezone.utc)
+
+
+def _ts(iso) -> str:
+    try:
+        return f"<t:{int(parse_iso(iso).timestamp())}:D>"
+    except (TypeError, ValueError):
+        return "N/A"
+
+
+def _game_url(game: dict) -> str:
+    return f"https://www.roblox.com/games/{game['rootPlaceId']}"
+
+
+# Custom emojis for the link buttons: key -> (emoji name, fallback). Found by name in every server the bot is in
+# AND in the bot's own application emojis (Developer Portal > your app > Emojis).
+EMOJI_SPEC = {"discord": ("DISCORD", "💬"), "roblox": ("ROBLOX", "🎮")}
+_EMOJIS: dict = {}
+
+
+async def load_emojis(bot):
+    pool = list(bot.emojis)
+    try:
+        pool += await bot.fetch_application_emojis()
+    except Exception as e:
+        print(f"[emoji] couldn't read application emojis: {e}")
+    by_name = {}
+    for e in pool:
+        by_name.setdefault(e.name.lower(), e)
+    for key, (name, _) in EMOJI_SPEC.items():
+        if e := by_name.get(name.lower()):
+            _EMOJIS[key] = discord.PartialEmoji(name=e.name, id=e.id, animated=getattr(e, "animated", False))
+    if missing := [n for k, (n, _) in EMOJI_SPEC.items() if k not in _EMOJIS]:
+        print(f"[emoji] not found: {', '.join(missing)} (using plain emojis instead)")
+
+
+def get_emoji(key: str):
+    return _EMOJIS.get(key) or EMOJI_SPEC[key][1]
+
+
+# ---- Discord links. A "link set" is {"group": {...}|None, "owner": {...}|None, "discord": [(url, tag)], "complete": bool}
+# where tag says where an invite was found: Game / Group / Owner.
+
+
+def _text_pairs(text: str, tag: str) -> list:
+    return [(f"https://discord.gg/{m.group(1)}", tag) for m in DISCORD_RE.finditer(text or "")]
+
+
+def _social_pairs(entries: list, tag: str) -> list:
+    """Discord links among Roblox social-link entries ({'type', 'url', 'title'})."""
+    pairs = []
+    for link in entries or []:
+        raw = (link.get("url") or "").strip()
+        if not raw:
+            continue
+        if invite := DISCORD_RE.search(raw):
+            pairs.append((f"https://discord.gg/{invite.group(1)}", tag))
+        elif (link.get("type") or "").lower() == "discord":
+            url = raw if raw.lower().startswith(("http://", "https://")) else f"https://{raw}"
+            host = (urlparse(url).hostname or "").lower()
+            if len(url) <= 512 and (host in ("discord.gg", "discord.com", "discordapp.com") or host.endswith((".discord.com", ".discordapp.com"))):
+                pairs.append((url, tag))  # anything else could break the link button and the whole post
+    return pairs
+
+
+def _dedupe(pairs: list) -> list:
+    seen, out = set(), []
+    for url, tag in pairs:
+        if url and url.lower() not in seen:
+            seen.add(url.lower())
+            out.append((url, tag))
+    return out
+
+
+async def _social_entries(kind: str, ident):
+    """Social links of a game or group (needs the cookie), cached a day. None = temporary failure (don't treat as 'none')."""
+    global _warned_no_cookie
+    if (cached := _SOCIAL_CACHE.get((kind, ident))) is not None:
+        return cached
+    headers = _cookie_headers()
+    if not headers:  # Roblox answers 401 to anonymous requests, so don't even try
+        if not _warned_no_cookie:
+            _warned_no_cookie = True
+            warn("[socials] skipped: set ROBLOX_COOKIE to read game/group social links")
+        return []
+    url = (
+        f"https://games.roblox.com/v1/games/{ident}/social-links/list"
+        if kind == "game" else f"https://groups.roblox.com/v1/groups/{ident}/social-links"
+    )
+    data = await safe_json(url, f"{kind}-socials (401 = bad/expired ROBLOX_COOKIE)", headers)
+    if data is None:
+        return None
+    entries = data.get("data") or []
+    _SOCIAL_CACHE.put((kind, ident), entries)
+    return entries
+
+
+async def _group_info(group_id):
+    if (cached := _GROUP_CACHE.get(group_id)) is not None:
+        return cached
+    info = await safe_json(f"https://groups.roblox.com/v1/groups/{group_id}", "group")
+    if info is not None:
+        _GROUP_CACHE.put(group_id, info)
+    return info
+
+
+async def _user_bio(user_id):
+    if (cached := _BIO_CACHE.get(user_id)) is not None:
+        return cached
+    info = await safe_json(f"https://users.roblox.com/v1/users/{user_id}", "user-bio")
+    if info is None:
+        return None
+    bio = info.get("description") or ""
+    _BIO_CACHE.put(user_id, bio)
+    return bio
+
+
+def _owner(user_id, name) -> dict:
+    return {"name": name or "Owner", "url": f"https://www.roblox.com/users/{user_id}/profile"}
+
+
+async def collect_links(game: dict, quick: bool = False, owner_links: bool = True) -> dict:
+    """The Roblox group, the owner and every Discord link of a game.
+
+    Sources, cheapest first: game description (free) -> game socials -> group socials -> group page -> owner's bio.
+    quick=True stops at the first Discord found; quick=False reads them all side by side.
+    owner_links=False ignores the owner's profile: only the GAME and its GROUP count.
+    "complete" is False when a lookup failed temporarily and no Discord was found, so 'no Discord' isn't certain.
+    """
+    creator = game.get("creator") or {}
+    creator_id = creator.get("id")
+    is_group = bool(creator_id) and creator.get("type") == "Group"
+    group = owner = owner_id = None
+    failed = False
+    if is_group:
+        group = {"name": creator.get("name") or "Group", "url": f"https://www.roblox.com/communities/{creator_id}"}
+    elif creator_id:
+        owner_id, owner = creator_id, _owner(creator_id, creator.get("name"))
+
+    async def game_socials():
+        nonlocal failed
+        if not game.get("id"):
+            return []
+        entries = await _social_entries("game", game["id"])
+        failed |= entries is None
+        return _social_pairs(entries, "Game")
+
+    async def group_socials():
+        nonlocal failed
+        if not is_group:
+            return []
+        entries = await _social_entries("group", creator_id)
+        failed |= entries is None
+        return _social_pairs(entries, "Group")
+
+    async def group_page():
+        nonlocal owner, owner_id, failed
+        if not is_group:
+            return []
+        info = await _group_info(creator_id)
+        if info is None:
+            failed = True
+            return []
+        group["name"] = info.get("name") or group["name"]
+        if (info.get("owner") or {}).get("userId"):
+            o = info["owner"]
+            owner_id, owner = o["userId"], _owner(o["userId"], o.get("username") or o.get("displayName"))
+        return _text_pairs(info.get("description"), "Group")
+
+    async def owner_bio():
+        nonlocal failed
+        if not (owner_links and owner_id):
+            return []
+        bio = await _user_bio(owner_id)
+        failed |= bio is None
+        return _text_pairs(bio, "Owner")
+
+    pairs = _text_pairs(game.get("description"), "Game")
+    if quick:
+        for source in (game_socials, group_socials, group_page, owner_bio):
+            if pairs:
+                break
+            pairs += await source()
+    else:
+        parallel = [game_socials(), group_socials(), group_page()]
+        if not is_group:  # the owner is already known, so their bio can load alongside the rest
+            parallel.append(owner_bio())
+        for part in await asyncio.gather(*parallel):
+            pairs += part
+        if is_group:  # the owner is only known once the group page is read
+            pairs += await owner_bio()
+    found = _dedupe(pairs)
+    return {"group": group, "owner": owner, "discord": found, "complete": bool(found) or not failed}
+
+
+def game_links(links) -> Optional[dict]:
+    """Only what the cache and the cards need, restricted to Discord invites on the game or its group (else None)."""
+    found = [(u, t) for u, t in (links or {}).get("discord", []) if t in DISCORD_TAGS]
+    return {"group": links.get("group"), "discord": found} if found else None
+
+
+# ---- game data
+
+_VOTES_URL = "https://games.roblox.com/v1/games/votes?universeIds={ids}"
+_ICONS_URL = "https://thumbnails.roblox.com/v1/games/icons?universeIds={ids}&size=512x512&format=Png"
+_THUMBS_URL = (
+    "https://thumbnails.roblox.com/v1/games/multiget/thumbnails"
+    "?universeIds={ids}&countPerUniverse={count}&defaults=true&size=768x432&format=Png&isCircular=false"
+)
+
+
+async def _nothing() -> dict:
+    return {}
+
+
+async def _fetch_extras(ids: str, thumbs: int):
+    """Votes, icons and screenshots for one or many universes at once -> three dicts keyed by universe id.
+    Optional: a failure just leaves gaps."""
+    votes, icons, shots = await asyncio.gather(
+        safe_json(_VOTES_URL.format(ids=ids), "votes"),
+        safe_json(_ICONS_URL.format(ids=ids), "icons"),
+        safe_json(_THUMBS_URL.format(ids=ids, count=thumbs), "thumbnails") if thumbs else _nothing(),
+    )
+    votes, icons, shots = votes or {}, icons or {}, shots or {}
+    return (
+        {v["id"]: v for v in votes.get("data", []) if "id" in v},
+        {i["targetId"]: i["imageUrl"] for i in icons.get("data", []) if i.get("imageUrl") and "targetId" in i},
+        {
+            e.get("universeId"): [
+                t["imageUrl"] for t in e.get("thumbnails", [])
+                if t.get("imageUrl") and t.get("state", "Completed") == "Completed"
+            ][:thumbs]
+            for e in shots.get("data", [])
+        },
+    )
+
+
+def _game_data(game: dict, vote_map: dict, icon_map: dict, thumb_map: dict, links: dict) -> dict:
+    uid = game["id"]
+    up, down = vote_map.get(uid, {}).get("upVotes", 0), vote_map.get(uid, {}).get("downVotes", 0)
+    return {
+        "universe_id": uid, "game": game, "up": up, "down": down,
+        "ratio": f"{up / (up + down) * 100:.1f}%" if up + down else "N/A",
+        "icon": icon_map.get(uid), "thumbs": thumb_map.get(uid, []), "links": links,
+    }
+
+
+async def fetch_game_data(link: str, with_links: bool = False, thumbs: int = 0) -> dict:
+    """Everything a game card needs for one Roblox game link."""
+    match = PLACE_RE.search(link)
+    if not match:
+        raise GameStatsError("That doesn't look like a valid Roblox game link.")
+    place_id = match.group(1)
+    key = (place_id, with_links, thumbs)
+    if (cached := _GAME_CACHE.get(key)) is not None:
+        return cached
+    extras = None
+    try:
+        universe = await request_json(f"https://apis.roblox.com/universes/v1/places/{place_id}/universe")
+        if not (universe_id := universe.get("universeId")):
+            raise GameStatsError("I couldn't find that game.")
+        # votes, icon and screenshots only need the universe id, so they load while the details do
+        extras = asyncio.create_task(_fetch_extras(str(universe_id), thumbs))
+        details = await request_json(f"https://games.roblox.com/v1/games?universeIds={universe_id}")
+        if not details.get("data"):
+            raise GameStatsError("I couldn't find that game.")
+        game = details["data"][0]
+        links = await collect_links(game) if with_links else {}
+        vote_map, icon_map, thumb_map = await extras
+    except aiohttp.ClientResponseError as e:
+        if e.status in (400, 404):
+            raise GameStatsError("I couldn't find that game.") from e
+        raise GameStatsError("Couldn't reach Roblox right now, try again later.") from e
+    except (aiohttp.ClientError, asyncio.TimeoutError) as e:
+        raise GameStatsError("Couldn't reach Roblox right now, try again later.") from e
+    finally:
+        if extras is not None and not extras.done():
+            extras.cancel()
+    result = _game_data(game, vote_map, icon_map, thumb_map, links)
+    _GAME_CACHE.put(key, result)
+    return result
+
+
+async def build_game_data_batch(games: list, links: dict = None) -> dict:
+    """universe id -> game data for many games at once. links = {universe id: link set} skips the link lookup
+    (used when the Discord check already found them); otherwise every game's links are collected (mostly cached)."""
+    if not games:
+        return {}
+    chunks = [games[i : i + EXTRAS_CHUNK] for i in range(0, len(games), EXTRAS_CHUNK)]
+    jobs = [asyncio.gather(*(_fetch_extras(",".join(str(g["id"]) for g in c), THUMBNAILS) for c in chunks))]
+    if links is None:
+        jobs.append(asyncio.gather(*(collect_links(g, owner_links=False) for g in games)))
+    results = await asyncio.gather(*jobs)
+    vote_map, icon_map, thumb_map = {}, {}, {}
+    for v, i, t in results[0]:
+        vote_map.update(v), icon_map.update(i), thumb_map.update(t)
+    per_game = results[1] if links is None else [links.get(g["id"]) or {} for g in games]
+    return {g["id"]: _game_data(g, vote_map, icon_map, thumb_map, lk) for g, lk in zip(games, per_game)}
+
+
+# ============================================================ 3. GAME CARD
+
+
+class MessagedButton(discord.ui.DynamicItem[discord.ui.Button], template=r"claim:(?P<uid>\d+)"):
+    """The 'Messaged' button: locks a game so two scouts never message the same owner.
+    Survives restarts: Discord only sends the custom_id, which carries the universe id."""
+
+    def __init__(self, uid, disabled: bool = False):
+        super().__init__(
+            discord.ui.Button(
+                style=discord.ButtonStyle.primary, label="Messaged", emoji="📨", custom_id=f"claim:{uid}", disabled=disabled
+            )
+        )
+        self.uid = str(uid)
+
+    @classmethod
+    async def from_custom_id(cls, interaction: discord.Interaction, item: discord.ui.Button, match):
+        return cls(match["uid"])
+
+    async def callback(self, interaction: discord.Interaction):
+        if not is_scout(interaction.user):
+            return await interaction.response.send_message("Only scouts can mark games as messaged.", ephemeral=True)
+        await interaction.response.defer()
+        status, rec = await db.claim(self.uid, interaction.user.id)
+        if status == "error":
+            return await interaction.followup.send("⚠️ Couldn't save the claim. Try again in a moment.", ephemeral=True)
+        try:  # grey out the button on the card that was clicked (cosmetic)
+            view = discord.ui.LayoutView.from_message(interaction.message)
+            for item in view.walk_children():
+                if getattr(item, "custom_id", None) == self.item.custom_id:
+                    item.disabled = True
+            view.stop()
+            await interaction.edit_original_response(view=view)
+        except Exception as e:
+            print(f"[claim] couldn't update the card: {e!r}")
+        if status == "ok":
+            text = f"✅ Marked as messaged. This game is locked for {db.CLAIM_TTL // 3600}h, or until its ticket closes."
+        else:
+            where = f" Ticket: <#{rec['ch']}>." if rec["ch"] else ""
+            text = f"⚠️ Already messaged by <@{rec['u']}> <t:{rec['t']}:R>.{where}"
+        await interaction.followup.send(text, ephemeral=True)
+
+    async def on_error(self, interaction: discord.Interaction, error: Exception):
+        traceback.print_exception(type(error), error, error.__traceback__)
+        try:
+            send = interaction.followup.send if interaction.response.is_done() else interaction.response.send_message
+            await send("Something went wrong. Try again.", ephemeral=True)
+        except discord.HTTPException:
+            pass
+
+
+def fill_prompt(prompt: str, game: dict) -> str:
+    """Replaces <game_name> and <game_link> in a prompt ('' = no extra container)."""
+    prompt = (prompt or "").strip()
+    values = {"<game_name>": str(game.get("name") or ""), "<game_link>": _game_url(game)}
+    # one pass, so a game NAME containing "<game_link>" can't be rewritten by the second replacement
+    return re.sub(r"<game_name>|<game_link>", lambda m: values[m.group(0)], prompt)[:4000] if prompt else ""
+
+
+class GameView(discord.ui.LayoutView):
+    """The game card used by /stats, /log, /search and the feed (Components V2): info, stats, images, links.
+    image_names are attachments sent with the message (the game's own screenshots follow them).
+    detailed=True adds creator, price and max players. claimed=None looks the game up in the claim system."""
+
+    def __init__(self, data: dict, image_names: list = (), detailed: bool = False, claimed: Optional[bool] = None, prompt: str = ""):
+        super().__init__()
+        game, links = data["game"], data.get("links") or {}
+        genre = game.get("genre_l1") or game.get("genre") or "N/A"
+        header = [
+            f"**{discord.utils.escape_markdown(str(game.get('name') or 'Unknown'))}**",
+            f"**Universe ID**: `{data['universe_id']}`",
+            f"**Genre**: {genre}" + (f" / {game['genre_l2']}" if game.get("genre_l2") else ""),
+        ]
+        if detailed:
+            creator = game.get("creator") or {}
+            header.append(f"**Creator**: {discord.utils.escape_markdown(str(creator.get('name', 'N/A')))} ({creator.get('type', 'N/A')})")
+        text = discord.ui.TextDisplay("\n".join(header))
+        self.add_item(discord.ui.Container(
+            discord.ui.Section(text, accessory=discord.ui.Thumbnail(data["icon"])) if data["icon"] else text
+        ))
+
+        stats = [
+            f"**Active Players:** {game.get('playing', 0):,}", f"**Total Visits:** {game.get('visits', 0):,}",
+            f"**Favourites:** {game.get('favoritedCount', 0):,}", f"**Likes:** {data['up']:,} • **Dislikes:** {data['down']:,}",
+            f"**Like Ratio:** {data['ratio']}",
+        ]
+        if detailed:
+            price = game.get("price")
+            stats += [f"**Max Players:** {game.get('maxPlayers', 'N/A')}", f"**Price:** {f'{price:,} Robux' if price else 'Free'}"]
+        stats += [f"**Created on:** {_ts(game.get('created'))}", f"**Updated on:** {_ts(game.get('updated'))}"]
+        self.add_item(discord.ui.Container(discord.ui.TextDisplay("\n".join(stats))))
+
+        media = [f"attachment://{n}" for n in image_names] + list(data.get("thumbs") or [])
+        if media:  # Discord allows 10 items per gallery
+            self.add_item(discord.ui.Container(*(
+                discord.ui.MediaGallery(*[discord.MediaGalleryItem(m) for m in media[i : i + 10]])
+                for i in range(0, len(media), 10)
+            )))
+
+        def button(label, url, emoji):
+            return discord.ui.Button(style=discord.ButtonStyle.link, label=label, url=url, emoji=get_emoji(emoji))
+
+        row = [button("ROBLOX [Game]", _game_url(game), "roblox")]
+        if links.get("group"):
+            row.append(button("ROBLOX [Group]", links["group"]["url"], "roblox"))
+        uid = data["universe_id"]
+        row.append(MessagedButton(uid, disabled=db.is_claimed(uid) if claimed is None else claimed))
+        rows = [discord.ui.ActionRow(*row)]
+        if discord_row := [button(f"DISCORD [{tag}]", url, "discord") for url, tag in (links.get("discord") or [])[:5]]:
+            rows.append(discord.ui.ActionRow(*discord_row))
+        self.add_item(discord.ui.Container(*rows))
+
+        if extra := fill_prompt(prompt, game):
+            self.add_item(discord.ui.Container(discord.ui.TextDisplay(extra)))
+
+
+# ============================================================ 4. DISCOVERY (shared by the feed and /search)
+
+
+class _Rotation:
+    """Endless shuffled rotation: every item gets a turn before any item repeats."""
+
+    def __init__(self, items):
+        self.items, self._queue = list(items), deque()
+
+    def next(self):
+        if not self._queue:
+            self._queue.extend(random.sample(self.items, len(self.items)))
+        return self._queue.popleft()
+
+
+_variants, _priority, _general = _Rotation(CHART_VARIANTS), _Rotation(PRIORITY_KEYWORDS), _Rotation(SEARCH_KEYWORDS)
+_search_turn = itertools.count()
+_dead_variants: set = set()
+_sort_cache: dict = {}  # (device, country) -> (monotonic time, [sort ids])
+_sort_queue: deque = deque()  # ((device, country), sort id) still to read; carries over between scans
+_sort_lock: Optional[asyncio.Lock] = None
+
+
+def _walk(obj):
+    """Every dict inside a JSON structure (iterative: no recursion limit)."""
+    stack = [obj]
+    while stack:
+        cur = stack.pop()
+        if isinstance(cur, dict):
+            yield cur
+            stack.extend(v for v in cur.values() if isinstance(v, (dict, list)))
+        elif isinstance(cur, list):
+            stack.extend(v for v in cur if isinstance(v, (dict, list)))
+
+
+def _universe_ids(obj) -> list:
+    return [d["universeId"] for d in _walk(obj) if isinstance(d.get("universeId"), (int, str))]
+
+
+def _game_sort_ids(obj) -> list:
+    return list(dict.fromkeys(
+        d["sortId"] for d in _walk(obj)
+        if isinstance(d.get("sortId"), str) and str(d.get("contentType", "Games")).lower() == "games"
+    ))
+
+
+async def _sort_ids_for(variant, qs: str):
+    """The sorts of one chart variant, cached. None if Roblox couldn't be asked right now."""
+    hit = _sort_cache.get(variant)
+    if hit and time.monotonic() - hit[0] < SORT_LIST_TTL:
+        return hit[1]
+    sorts = await safe_json(f"{EXPLORE_URL}/get-sorts?{qs}", "explore-sorts", retries=1)
+    if sorts is None:  # temporary failure: old list if there is one, else the basics
+        return hit[1] if hit else FALLBACK_SORTS
+    ids = _game_sort_ids(sorts)[:MAX_SORTS]
+    if not ids:
+        if variant != CHART_VARIANTS[0]:
+            _dead_variants.add(variant)  # this device/country gives nothing, stop asking
+        return []
+    _sort_cache[variant] = (time.monotonic(), ids)
+    return ids
+
+
+async def _next_sort_task(session_id: str):
+    """The next (variant, sort id) to read. When the queue runs dry the next chart variant is loaded."""
+    global _sort_lock
+    _sort_lock = _sort_lock or asyncio.Lock()
+    async with _sort_lock:
+        for _ in CHART_VARIANTS:
+            if _sort_queue:
+                break
+            variant = next((v for v in (_variants.next() for _ in CHART_VARIANTS) if v not in _dead_variants), CHART_VARIANTS[0])
+            ids = await _sort_ids_for(variant, f"sessionId={session_id}&device={variant[0]}&country={variant[1]}")
+            _sort_queue.extend((variant, s) for s in random.sample(ids, len(ids)))
+        return _sort_queue.popleft() if _sort_queue else None
+
+
+async def _explore_worker(deadline: float, session_id: str, found: list, report: dict):
+    """Reads chart sorts one after another until the time is up."""
+    while time.monotonic() < deadline and _GATES["explore"].penalty() < MAX_PAUSE:
+        task = await _next_sort_task(session_id)
+        if task is None:
+            return
+        (device, country), sort_id = task
+        url = f"{EXPLORE_URL}/get-sort-content?sessionId={session_id}&device={device}&country={country}&sortId={quote(sort_id)}"
+        content = await safe_json(url, f"sort:{sort_id}", retries=1)
+        if content is None:
+            report["sorts_failed"] += 1
+            continue
+        ids = _universe_ids(content)
+        found.extend(ids)
+        stats = report["charts"].setdefault(f"{device}/{country}", [0, 0])
+        stats[0] += 1
+        stats[1] += len(ids)
+
+
+async def _search_worker(deadline: float, session_id: str, found: list, report: dict, keywords=()):
+    """Runs keyword searches until the time is up: the given keywords first, then the endless rotation
+    (every 3rd search is a 'new game' word)."""
+    queue = list(keywords)
+    while time.monotonic() < deadline and _GATES["search"].penalty() < MAX_PAUSE:
+        kw = queue.pop(0) if queue else (_priority.next() if next(_search_turn) % 3 == 0 else _general.next())
+        result = await safe_json(f"{SEARCH_URL}?searchQuery={quote(kw)}&sessionId={session_id}&pageType=all", f"search:{kw}", retries=1)
+        if result is None:
+            report["searches_failed"] += 1
+            continue
+        ids = _universe_ids(result)
+        found.extend(ids)
+        report["searches"] += 1
+        report["search_games"] += len(ids)
+
+
+async def discover(seconds: float, explore_workers: int, search_workers: int, keywords=()) -> tuple:
+    """(universe ids, report) from chart sorts and keyword searches read side by side for `seconds`."""
+    report = {"charts": {}, "sorts_failed": 0, "searches": 0, "searches_failed": 0, "search_games": 0}
+    deadline, session_id, found = time.monotonic() + seconds, str(uuid.uuid4()), []  # one session id per run, like a browser
+    tasks = [asyncio.ensure_future(_explore_worker(deadline, session_id, found, report)) for _ in range(explore_workers)]
+    tasks += [
+        asyncio.ensure_future(_search_worker(deadline, session_id, found, report, keywords if i == 0 else ()))
+        for i in range(search_workers)
+    ]
+    # a worker can be stuck waiting out a 429 pause: give them a little time past the deadline, then stop them
+    _, pending = await asyncio.wait(tasks, timeout=seconds + 15)
+    for t in pending:
+        t.cancel()
+    for r in await asyncio.gather(*tasks, return_exceptions=True):
+        if isinstance(r, Exception) and not isinstance(r, asyncio.CancelledError):
+            warn(f"[discovery] worker crashed: {r!r}")
+    ids = []
+    for v in found:
+        try:
+            ids.append(int(v))
+        except (TypeError, ValueError):
+            pass
+    return list(dict.fromkeys(ids)), report
+
+
+async def _details_batch(ids: list, budget: dict, depth: int = 0) -> list:
+    """One details request. On HTTP 400 the batch is split in two and retried (isolates a bad id)."""
+    if budget["left"] <= 0:
+        return []
+    budget["left"] -= 1
+    try:
+        return (await request_json(f"https://games.roblox.com/v1/games?universeIds={','.join(map(str, ids))}")).get("data", [])
+    except RateLimited as e:
+        warn(f"[game-details] {e}")
+        budget["left"] = 0
+    except aiohttp.ClientResponseError as e:
+        if e.status == 400 and len(ids) > 1 and depth < 3:
+            mid = len(ids) // 2
+            halves = await asyncio.gather(_details_batch(ids[:mid], budget, depth + 1), _details_batch(ids[mid:], budget, depth + 1))
+            return halves[0] + halves[1]
+        warn(f"[game-details] HTTP {e.status}")
+    except Exception as e:
+        warn(f"[game-details] failed: {e!r}")
+    return []
+
+
+async def fetch_game_details(ids: list) -> list:
+    """Live CCU / visits / created date for many games (50 per request, a few requests at once)."""
+    budget, sem = {"left": DETAILS_REQUEST_BUDGET}, asyncio.Semaphore(DETAILS_CONCURRENCY)
+
+    async def one(chunk):
+        async with sem:
+            return await _details_batch(chunk, budget)
+
+    parts = await asyncio.gather(*(one(ids[i : i + DETAILS_CHUNK]) for i in range(0, len(ids), DETAILS_CHUNK)))
+    return [g for part in parts for g in part]
+
+
+async def ingest(games: list) -> list:
+    """Details just fetched -> [(game, age in days)]. Also saves them to the /search pool and remembers the games
+    that can never match any feed again (too old / too many visits)."""
+    now = time.time()
+    aged, rows, hopeless = [], [], []
+    for g in games:
+        try:
+            created = parse_iso(g["created"]).timestamp()
+        except (KeyError, TypeError, ValueError):
+            continue
+        if g.get("id") is None:
+            continue
+        age = (now - created) / 86400
+        aged.append((g, age))
+        rows.append((g["id"], (g.get("name") or "").casefold()[:100], g.get("playing", 0), g.get("visits", 0), int(created), int(now)))
+        if age > MAX_AGE_DAYS or g.get("visits", 0) > MAX_VISITS:
+            hopeless.append(g["id"])
+    db.add_never(hopeless)
+    try:
+        await db.save_games(rows)
+    except Exception as e:
+        warn(f"[db] couldn't save the game pool: {e!r}")
+    return aged
+
+
+# ============================================================ 5. FEED
+
+
+def _in_range(value, rng) -> bool:
+    return rng[0] <= value <= rng[1]
+
+
+def matches(g: dict, rules: dict, age: float) -> bool:
+    """Does a game pass a feed's (or a /search's) filters? Keywords are casefolded, so capitals never matter."""
+    if "ccu" in rules and not _in_range(g.get("playing", 0), rules["ccu"]):
+        return False
+    if "visits" in rules and not _in_range(g.get("visits", 0), rules["visits"]):
+        return False
+    if "days_old" in rules and not _in_range(age, rules["days_old"]):
+        return False
+    if rules.get("keywords"):
+        name = (g.get("name") or "").casefold()
+        return any(k in name for k in rules["keywords"])
+    return True
+
+
+def _ranked(aged, rules: dict, skip=()) -> list:
+    """Games that fit the rules and aren't in `skip`, highest CCU first."""
+    picks = [g for g, age in aged if g["id"] not in skip and matches(g, rules, age)]
+    picks.sort(key=lambda g: g.get("playing", 0), reverse=True)
+    return picks
+
+
+@dataclass
+class _Budget:
+    """What one batch of Discord checking may still use."""
+
+    checks: int = MAX_DISCORD_CHECKS
+    deadline: float = 0.0
+    found: int = 0
+    failed: int = 0
+    strikes: int = 0
+    known_none: int = 0
+    cached: int = 0
+    unchecked: set = field(default_factory=set)
+
+    @property
+    def spent(self) -> bool:
+        return self.checks <= 0 or self.strikes >= STRIKE_LIMIT or time.monotonic() > self.deadline
+
+
+async def _check_game(g: dict, links_by_id: dict, budget: _Budget):
+    """Quick Discord check (game, then its group), cached. A failed or rate-limited lookup never counts as
+    'no Discord': the game goes on the retry list and is checked again next time."""
+    uid = g["id"]
+    if uid in links_by_id:
+        return
+    if hit := db.discord_hit(uid):
+        links_by_id[uid] = hit
+        budget.cached += 1
+        return
+    if db.discord_none(uid):
+        budget.known_none += 1
+        return
+    if budget.spent:
+        budget.unchecked.add(uid)
+        return
+    budget.checks -= 1
+    links = await collect_links(g, quick=True, owner_links=False)
+    if found := game_links(links):
+        links_by_id[uid] = found
+        db.remember_discord(uid, found)
+        budget.found += 1
+        budget.strikes = 0
+    elif not links["complete"]:
+        budget.failed += 1
+        budget.strikes += 1
+        budget.unchecked.add(uid)
+    else:
+        budget.strikes = 0
+        db.remember_none(uid)
+
+
+async def _precheck(candidates: list, links_by_id: dict, budget: _Budget):
+    """Checks many candidate games at once (CHECK_WORKERS at a time)."""
+    sem = asyncio.Semaphore(CHECK_WORKERS)
+
+    async def worker(g):
+        async with sem:
+            await _check_game(g, links_by_id, budget)
+
+    results = await asyncio.gather(*(worker(g) for g in candidates), return_exceptions=True)
+    for g, r in zip(candidates, results):
+        if isinstance(r, Exception):
+            warn(f"[discord-check] {g.get('id')}: {r!r}")
+            budget.unchecked.add(g["id"])
+
+
+_pending: dict = {}  # universe id -> epoch first seen: matches that couldn't be Discord-checked yet
+_scan_lock: Optional[asyncio.Lock] = None
+
+
+def _pending_ids(now: float) -> list:
+    for uid in [u for u, first in _pending.items() if now - first > PENDING_TTL]:
+        del _pending[uid]
+    return list(_pending)
+
+
+def _update_pending(candidates: list, unchecked: set):
+    for g in candidates:
+        uid = g["id"]
+        if uid in unchecked:
+            if uid in _pending or len(_pending) < MAX_PENDING:
+                _pending.setdefault(uid, time.time())
+        else:
+            _pending.pop(uid, None)
+
+
+def _interleave(lists: list) -> list:
+    """Round-robin over each channel's match list so a busy channel can't use up the whole check budget."""
+    seen, out = set(), []
+    for i in range(max((len(lst) for lst in lists), default=0)):
+        for lst in lists:
+            if i < len(lst) and lst[i]["id"] not in seen:
+                seen.add(lst[i]["id"])
+                out.append(lst[i])
+    return out
+
+
+async def send_game(bot, channel_id: int, data: dict):
+    channel = bot.get_channel(channel_id) or await bot.fetch_channel(channel_id)
+    if not hasattr(channel, "send"):
+        raise RuntimeError(f"channel {channel_id} can't receive messages")
+    await channel.send(
+        view=GameView(data, prompt=PROMPTS.get(channel_id, "")), allowed_mentions=discord.AllowedMentions.none()
+    )
+
+
+async def _post_all(bot, selected: list, datas: dict):
+    """Channels run side by side (each has its own Discord rate limit); games within one channel go out one by one."""
+    by_channel = defaultdict(list)
+    for entry, game in selected:
+        by_channel[entry["channel_id"]].append((entry, game))
+
+    async def post_channel(cid, items):
+        for entry, game in items:
+            data = datas.get(game["id"])
+            if not data:
+                entry["errors"].append("missing data")
+                continue
+            if not game_links(data["links"]):
+                continue  # the full lookup found no game/group Discord after all: never post it
+            try:
+                await send_game(bot, cid, data)
+            except Exception as e:
+                print(f"[feed] failed to post {game.get('id')} to {cid}: {e}")
+                entry["errors"].append(str(e)[:80])
+                continue
+            entry["posted"].append(game.get("name", "?"))
+            db.mark_posted(cid, game["id"])
+            await asyncio.sleep(POST_DELAY)
+
+    try:
+        await asyncio.gather(*(post_channel(c, items) for c, items in by_channel.items()))
+    finally:
+        await db.flush()
+
+
+async def run_cycle(bot, post: bool = True) -> dict:
+    """One scan. With post=False nothing is posted or remembered (dry run). Returns a report."""
+    global _scan_lock
+    _scan_lock = _scan_lock or asyncio.Lock()
+    async with _scan_lock:  # a manual /feedscan never overlaps the timed scan
+        return await _run_cycle(bot, post)
+
+
+async def _run_cycle(bot, post: bool) -> dict:
+    LAST_WARNINGS.clear()
+    ids, report = await discover(DISCOVERY_SECONDS, EXPLORE_WORKERS, SEARCH_WORKERS)
+    fresh = [i for i in ids if not db.is_never(i)]  # only games that can never match again are skipped
+    games = await fetch_game_details(list(dict.fromkeys(fresh + _pending_ids(time.time()))))  # plus last scan's unchecked matches
+    aged = await ingest(games)
+    sorts_read = sum(n for n, _ in report["charts"].values())
+    report.update(found=len(ids), details=len(games), skipped=len(ids) - len(fresh), posted_mode=post, feeds=[])
+    print(
+        f"[feed] {sorts_read} sorts + {report['searches']} searches ({report['sorts_failed'] + report['searches_failed']} failed): "
+        f"{len(ids)} games, {report['skipped']} skipped, {len(games)} with details | {gate_report()}"
+    )
+
+    per_feed = [(f, _ranked(aged, f, db.posted_ids(f["channel_id"]))) for f in FEEDS]
+    candidates = _interleave([m for _, m in per_feed])  # take turns between channels so each gets a share
+    links_by_id: dict = {}  # universe id -> links, only games with a Discord on the game or group
+    budget = _Budget(deadline=time.monotonic() + CHECK_SECONDS)
+    await _precheck(candidates, links_by_id, budget)
+    _update_pending(candidates, budget.unchecked)
+
+    selected = []
+    for feed, found in per_feed:
+        chosen = [g for g in found if g["id"] in links_by_id][:POSTS_PER_CYCLE]
+        entry = {
+            "channel_id": feed["channel_id"], "matches_total": len(found), "with_discord": len(chosen), "posted": [],
+            "errors": [], "matches": [(g.get("name", "?"), g.get("playing", 0)) for g in found[:3]],
+        }
+        report["feeds"].append(entry)
+        selected += [(entry, g) for g in chosen]
+    used = MAX_DISCORD_CHECKS - budget.checks
+    report["discord_check"] = (used, budget.found, budget.failed, budget.cached, budget.known_none, len(_pending))
+    print(f"[feed] discord: {used} checked, {budget.found} found, {budget.cached} cached, {budget.known_none} known none, "
+          f"{budget.failed} failed, {len(_pending)} waiting | to post: {sum(e['with_discord'] for e in report['feeds'])}")
+
+    if post and selected:
+        unique = list({g["id"]: g for _, g in selected}.values())
+        datas = await build_game_data_batch(unique)  # full link lookup, mostly cached by now
+        for uid, d in datas.items():
+            if found := game_links(d["links"]):
+                db.remember_discord(uid, found)
+            elif uid in links_by_id:  # the full lookup failed this time, but the quick check had found one
+                d["links"] = links_by_id[uid]
+        await _post_all(bot, selected, datas)
+    await db.flush()
+    report["warnings"] = list(LAST_WARNINGS)
+    return report
+
+
+def format_report(r: dict) -> str:
+    lines = [f"**Feed scan** ({'posted' if r['posted_mode'] else 'dry run, nothing posted'})"]
+    sorts, games = sum(n for n, _ in r["charts"].values()), sum(g for _, g in r["charts"].values())
+    lines.append(f"Charts: {sorts} sorts over {len(r['charts'])} variants → {games} games" + (f" ({r['sorts_failed']} failed)" if r["sorts_failed"] else ""))
+    lines.append(f"Searches: {r['searches']} → {r['search_games']} games" + (f" ({r['searches_failed']} failed)" if r["searches_failed"] else ""))
+    lines.append(f"Games: {r['found']} found, {r['skipped']} skipped (can never match), details for {r['details']}")
+    lines.append("Pacing: " + gate_report())
+    if c := r.get("discord_check"):
+        lines.append(f"Discord: {c[0]} checked, {c[1]} found, {c[3]} cached, {c[4]} known none, {c[2]} failed, {c[5]} waiting")
+    for f in r["feeds"]:
+        line = f"#…{str(f['channel_id'])[-4:]}: {f['matches_total']} match(es), {f['with_discord']} with Discord"
+        if f["matches"]:
+            line += " → " + ", ".join(f"{n} ({c} CCU)" for n, c in f["matches"])
+        if f["posted"]:
+            line += " | posted: " + ", ".join(f["posted"])
+        if f["errors"]:
+            line += " | errors: " + "; ".join(f["errors"])
+        lines.append(line)
+    if r.get("warnings"):
+        lines.append("Warnings:\n" + "\n".join(r["warnings"][:8]))
+    return "\n".join(lines)[:1900]
+
+
+async def _feed_loop(bot):
+    """A plain loop, not tasks.loop: that starts the next scan right away when a scan ran long, with no pause."""
+    await bot.wait_until_ready()
+    await load_emojis(bot)  # so the very first post already has the custom emojis
+    while True:
+        try:
+            await run_cycle(bot)
+        except asyncio.CancelledError:
+            raise
+        except Exception:
+            traceback.print_exc()
+        await asyncio.sleep(SCAN_GAP_SECONDS)
+
+
+# ============================================================ 6. /search
+# Fast path: games the feed already saw (SQL on the saved pool) are re-checked live, then Discord-checked in
+# CCU order until the limit is filled. Only if that isn't enough does a live discovery run.
+# Every game shown always has a Discord link on the game or its group.
+
+_NUM = r"(\d[\d,_]*(?:\.\d+)?)\s*([kKmM]?)"
+_RANGE_RE = re.compile(rf"^\s*{_NUM}\s*(?:-|–|—|to)\s*{_NUM}\s*$")
+_MULT = {"": 1, "k": 1_000, "m": 1_000_000}
+BLANK_WORDS = {"null", "none"}  # typed into an optional input they mean "leave it blank"
+CHECK_BATCH = 40  # most games Discord-checked in one round
+_search_lock: Optional[asyncio.Lock] = None  # one live search at a time, so /search can't flood Roblox
+
+
+class InputError(Exception):
+    pass
+
+
+def _number(digits: str, suffix: str):
+    value = float(digits.replace(",", "").replace("_", "")) * _MULT[suffix.lower()]
+    return int(value) if value == int(value) else value
+
+
+def parse_range(text: str, name: str, example: str) -> tuple:
+    """'1000-1500' -> (1000, 1500). Also accepts '1,000 - 1,500', '1k-1.5m' and '10 to 20'."""
+    m = _RANGE_RE.match(text or "")
+    if not m:
+        raise InputError(f"**{name}** must look like a range, for example `{example}`.")
+    low, high = _number(m[1], m[2]), _number(m[3], m[4])
+    if low > high:
+        raise InputError(f"**{name}**: the first number can't be bigger than the second (you wrote `{text.strip()}`).")
+    return low, high
+
+
+def is_blank(text: Optional[str]) -> bool:
+    return not text or not text.strip() or text.strip().casefold() in BLANK_WORDS
+
+
+def parse_keywords(text: Optional[str]) -> tuple:
+    """'+1 Ragdoll' -> ('+1', 'ragdoll'). Separated by spaces or commas, capitals never matter."""
+    if is_blank(text):
+        return ()
+    words = tuple(dict.fromkeys(w for w in re.split(r"[\s,]+", text.casefold()) if w))
+    if len(words) > MAX_KEYWORDS:
+        raise InputError(f"Use at most {MAX_KEYWORDS} keywords (you gave {len(words)}).")
+    return words
+
+
+async def _take_with_discord(matches: list, limit: int, links_by_id: dict) -> list:
+    """Walks the matches (highest CCU first) and Discord-checks them in rounds until `limit` have a Discord
+    or the time / check budget runs out. Cached answers cost nothing."""
+    budget = _Budget(checks=MAX_DISCORD_CHECKS * 3, deadline=time.monotonic() + SEARCH_CHECK_SECONDS)
+    pos = 0
+    while pos < len(matches) and not budget.spent:
+        have = sum(1 for g in matches if g["id"] in links_by_id)
+        if have >= limit:
+            break
+        size = min(CHECK_BATCH, max(CHECK_WORKERS, (limit - have) * 2))  # check more per round when far from the limit
+        await _precheck(matches[pos : pos + size], links_by_id, budget)
+        pos += size
+    return [g for g in matches if g["id"] in links_by_id][:limit]
+
+
+async def find_games(limit: int, rules: dict, status=None) -> tuple:
+    """-> (games to show, {universe id: links}, info)."""
+    live: dict = {}  # universe id -> (game, age): always the freshest reading
+    links_by_id: dict = {}
+    keywords = rules.get("keywords", ())
+    info = {"pool": 0, "discovered": 0, "scanned": 0}
+
+    async def refresh(ids: list):
+        if ids:
+            for g, age in await ingest(await fetch_game_details(ids)):
+                live[g["id"]] = (g, age)
+
+    pool = await db.search_pool(rules["ccu"], rules["visits"], rules.get("days_old"), keywords, SEARCH_POOL)
+    info["pool"] = len(pool)
+    await refresh(pool)
+    picked = await _take_with_discord(_ranked(live.values(), rules), limit, links_by_id)
+
+    if len(picked) < limit:
+        if status:
+            await status(f"⏳ Found {len(picked)} of {limit} so far, searching Roblox for more...")
+        ids, _ = await discover(SEARCH_SECONDS, 3, 2, keywords)
+        # games the feed rejected for good are skipped, but only when this search can't want them either
+        days = rules.get("days_old")
+        skip_never = days is not None and days[1] <= MAX_AGE_DAYS and rules["visits"][1] <= MAX_VISITS
+        new = [i for i in ids if i not in live and not (skip_never and db.is_never(i))]
+        info["discovered"] = len(new)
+        await refresh(new)
+        picked = await _take_with_discord(_ranked(live.values(), rules), limit, links_by_id)
+
+    await db.flush()
+    info["scanned"] = len(live)
+    return picked, links_by_id, info
+
+
+def _fmt_range(rng: tuple) -> str:
+    return f"{rng[0]:,}–{rng[1]:,}"
+
+
+def _summary(shown: int, rules: dict) -> str:
+    parts = [f"CCU {_fmt_range(rules['ccu'])}", f"visits {_fmt_range(rules['visits'])}"]
+    if "days_old" in rules:
+        parts.append(f"age {_fmt_range(rules['days_old'])} days")
+    if rules.get("keywords"):
+        parts.append("keywords: " + ", ".join(f"`{k}`" for k in rules["keywords"]))
+    return f"🔎 **{shown} game{'s' if shown != 1 else ''}** with Discord · " + " · ".join(parts)
+
+
+@app_commands.command(name="search", description="Find Roblox games (with a Discord) by CCU, visits and age")
+@app_commands.describe(
+    limit=f"How many games to show (max {MAX_LIMIT})",
+    ccu="Players right now, as a range. Example: 1000-1500",
+    visits="Total visits, as a range. Example: 0-1500000",
+    days_old="(Optional) Game age in days, as a range. Example: 0-60 (type null to leave blank)",
+    keywords="(Optional) Words in the game name, separated by a space. Example: +1 ragdoll (type null to leave blank)",
+    ephemeral="Only you can see the results (default: yes). Set to False to post them for everyone",
+)
+@app_commands.checks.cooldown(1, SEARCH_COOLDOWN)
+@scouts_only()
+async def search_command(
+    interaction: discord.Interaction,
+    limit: app_commands.Range[int, 1, MAX_LIMIT],
+    ccu: str,
+    visits: str,
+    days_old: Optional[str] = None,
+    keywords: Optional[str] = None,
+    ephemeral: bool = True,
+):
+    try:  # validate before doing any work, so a typo is answered instantly
+        rules = {"ccu": parse_range(ccu, "CCU", "1000-1500"), "visits": parse_range(visits, "Visits", "0-1500000")}
+        if not is_blank(days_old):
+            rules["days_old"] = parse_range(days_old, "Days old", "0-60")
+        if words := parse_keywords(keywords):
+            rules["keywords"] = words
+    except InputError as e:
+        return await interaction.response.send_message(str(e), ephemeral=True)
+
+    await interaction.response.defer(ephemeral=ephemeral)
+
+    async def status(text: str):
+        await interaction.edit_original_response(content=text)
+
+    global _search_lock
+    _search_lock = _search_lock or asyncio.Lock()
+    if _search_lock.locked():
+        await status("⏳ Another search is running, yours is next...")
+    async with _search_lock:
+        try:
+            games, links_by_id, info = await find_games(limit, rules, status)
+            datas = await build_game_data_batch(games, links={g["id"]: links_by_id[g["id"]] for g in games})
+        except GameStatsError as e:
+            return await status(str(e))
+
+    if not games:
+        return await status(
+            f"No games with a Discord found.\n{_summary(0, rules)}\n"
+            f"I looked at {info['scanned']:,} games. Try a wider CCU / visits range or fewer keywords."
+        )
+    shown = [datas[g["id"]] for g in games if g["id"] in datas]
+    note = f"\nOnly {len(shown)} of the {limit} you asked for fit." if len(shown) < limit else ""
+    await status(_summary(len(shown), rules) + note)
+    for data in shown:
+        try:
+            await interaction.followup.send(view=GameView(data), ephemeral=ephemeral)
+        except discord.HTTPException as e:
+            print(f"[search] couldn't send {data['universe_id']}: HTTP {e.status} {e.text}")
+        await asyncio.sleep(SEND_DELAY)
+
+
+# ============================================================ 7. /watch and /alarm
+# Every WATCH_INTERVAL the CCU of all watched games is saved (one request per 50 games) and alarms are checked.
+
+SPARK = "▁▂▃▄▅▆▇█"
+
+
+def sparkline(values: list, width: int = 16) -> str:
+    """A tiny text graph; long series are averaged down to `width` bars."""
+    if not values:
+        return ""
+    n = len(values)
+    if n > width:
+        values = [sum(values[i * n // width : (i + 1) * n // width]) / ((i + 1) * n // width - i * n // width) for i in range(width)]
+    lo, hi = min(values), max(values)
+    return "".join(SPARK[int((v - lo) / (hi - lo) * 7)] if hi > lo else SPARK[3] for v in values)
+
+
+def _chunks(lines: list, limit: int = 1900) -> list:
+    out, cur = [], ""
+    for line in lines:
+        if cur and len(cur) + len(line) + 1 > limit:
+            out.append(cur)
+            cur = ""
+        cur += ("\n" if cur else "") + line
+    return out + ([cur] if cur else [])
+
+
+async def sample_watched(bot):
+    """Saves the CCU of every watched game, then fires any alarm whose condition is met."""
+    rows = await db.watches()
+    if not rows:
+        return
+    games = await fetch_game_details([w["uid"] for w in rows])
+    now = int(time.time())
+    ccu = {g["id"]: g.get("playing", 0) for g in games}
+    await db.add_samples([(uid, now, c) for uid, c in ccu.items()])
+    await _fire_alarms(bot, ccu)
+
+
+async def _fire_alarms(bot, ccu: dict):
+    due = []
+    for a in await db.alarms():
+        cur = ccu.get(a["uid"])
+        if cur is not None and (cur >= a["threshold"] if a["above"] else cur <= a["threshold"]):
+            due.append((a, cur))
+    if not due:
+        return
+    await db.delete_alarms([a["id"] for a, _ in due])  # first, so a failing send can never repeat forever
+    for a, cur in due:
+        text = (
+            f"⏰ <@{a['user_id']}> **{discord.utils.escape_markdown(a['name'])}** is at **{cur:,} CCU**, "
+            f"{'above' if a['above'] else 'below'} your {a['threshold']:,} alarm.\nhttps://www.roblox.com/games/{a['place_id']}"
+        )
+        pings = discord.AllowedMentions(users=[discord.Object(a["user_id"])])
+        try:
+            channel = bot.get_channel(a["channel_id"]) or await bot.fetch_channel(a["channel_id"])
+            await channel.send(text, allowed_mentions=pings)
+        except Exception:  # channel gone or not writable: try a DM
+            try:
+                await (await bot.fetch_user(a["user_id"])).send(text)
+            except Exception as e:
+                print(f"[alarm] couldn't notify {a['user_id']}: {e!r}")
+
+
+async def _watch_loop(bot):
+    await bot.wait_until_ready()
+    while True:
+        await asyncio.sleep(WATCH_INTERVAL - time.time() % WATCH_INTERVAL)  # on the clock: :00 :15 :30 :45
+        try:
+            await sample_watched(bot)
+        except asyncio.CancelledError:
+            raise
+        except Exception:
+            traceback.print_exc()
+
+
+async def _start_watching(game: dict, user_id: int) -> str:
+    """'added' | 'exists' | 'full'. A new game also gets its first sample right away."""
+    rows = await db.watches()
+    if any(w["uid"] == game["id"] for w in rows):
+        return "exists"
+    if len(rows) >= MAX_WATCHES:
+        return "full"
+    await db.add_watch(game["id"], game.get("name") or "Unknown", game["rootPlaceId"], user_id)
+    await db.add_samples([(game["id"], int(time.time()), game.get("playing", 0))])
+    return "added"
+
+
+@app_commands.command(name="watch", description="Track a game's CCU (saved every 15 minutes)")
+@app_commands.describe(link="The Roblox game link")
+@app_commands.checks.cooldown(1, 5.0)
+@scouts_only()
+async def watch_command(interaction: discord.Interaction, link: str):
+    await interaction.response.defer(ephemeral=True)
+    try:
+        game = (await fetch_game_data(link))["game"]
+    except GameStatsError as e:
+        return await interaction.followup.send(str(e), ephemeral=True)
+    name = discord.utils.escape_markdown(game.get("name") or "Unknown")
+    result = await _start_watching(game, interaction.user.id)
+    text = {
+        "added": f"👀 Now watching **{name}** ({game.get('playing', 0):,} CCU right now). Its CCU is saved every "
+                 f"{WATCH_INTERVAL // 60} minutes for {db.SAMPLE_KEEP // 86400} days. See it with `/watchlist`, get pinged with `/alarm`.",
+        "exists": f"Already watching **{name}** ({game.get('playing', 0):,} CCU right now). See it with `/watchlist`.",
+        "full": f"The watch list is full ({MAX_WATCHES} games). Remove one with `/unwatch` first.",
+    }[result]
+    await interaction.followup.send(text, ephemeral=True)
+
+
+@app_commands.command(name="unwatch", description="Stop watching a game (its saved CCU and alarms are deleted)")
+@app_commands.describe(game="Pick from the list")
+@scouts_only()
+async def unwatch_command(interaction: discord.Interaction, game: str):
+    removed = await db.remove_watch(game) if game.isdigit() else False
+    await interaction.response.send_message(
+        "🗑️ Stopped watching it, and deleted its saved CCU and alarms." if removed else "That game isn't on the watch list.",
+        ephemeral=True,
+    )
+
+
+@app_commands.command(name="watchlist", description="Show watched games: CCU now, peak and a 24h graph")
+@app_commands.describe(game="(Optional) Show one game in detail")
+@scouts_only()
+async def watchlist_command(interaction: discord.Interaction, game: Optional[str] = None):
+    await interaction.response.defer(ephemeral=True)
+    now = int(time.time())
+    rows = await db.watches()
+    if game is not None:
+        rows = [w for w in rows if str(w["uid"]) == game]
+    if not rows:
+        return await interaction.followup.send("Nothing watched yet. Start with `/watch`.", ephemeral=True)
+    samples = await db.samples_since(now - 7 * 86400)
+    lines = []
+    for w in rows:
+        week = samples.get(w["uid"], [])
+        day = [c for t, c in week if t >= now - 86400]
+        title = f"**{discord.utils.escape_markdown(w['name'])}**"
+        if not week:
+            lines.append(f"{title} · waiting for the first sample")
+        elif game is None:
+            lines.append(f"{title} · **{week[-1][1]:,}** now · 24h peak {max(day or [0]):,} · `{sparkline(day)}`")
+        else:
+            vals = [c for _, c in week]
+            lines += [
+                title, f"**Now:** {week[-1][1]:,} CCU (<t:{week[-1][0]}:R>)",
+                f"**24h:** peak {max(day):,} · low {min(day):,} · avg {sum(day) // len(day):,}\n`{sparkline(day, 24)}`",
+                f"**{len(vals)} samples ({(week[-1][0] - week[0][0]) / 86400:.1f} days):** peak {max(vals):,} · low {min(vals):,}\n`{sparkline(vals, 24)}`",
+            ]
+    for chunk in _chunks(lines):
+        await interaction.followup.send(chunk, ephemeral=True)
+
+
+@app_commands.command(name="alarm", description="Get pinged when a game's CCU goes above or below a number")
+@app_commands.describe(link="The Roblox game link", ccu="The CCU to be alerted at", direction="Alert when CCU goes above (default) or below it")
+@app_commands.choices(direction=[app_commands.Choice(name="above", value="above"), app_commands.Choice(name="below", value="below")])
+@app_commands.checks.cooldown(1, 5.0)
+@scouts_only()
+async def alarm_command(
+    interaction: discord.Interaction,
+    link: str,
+    ccu: app_commands.Range[int, 0, 10_000_000],
+    direction: Optional[app_commands.Choice[str]] = None,
+):
+    await interaction.response.defer(ephemeral=True)
+    above = direction is None or direction.value == "above"
+    try:
+        game = (await fetch_game_data(link))["game"]
+    except GameStatsError as e:
+        return await interaction.followup.send(str(e), ephemeral=True)
+    now_ccu, name = game.get("playing", 0), discord.utils.escape_markdown(game.get("name") or "Unknown")
+    if (now_ccu >= ccu) if above else (now_ccu <= ccu):
+        return await interaction.followup.send(
+            f"**{name}** is already {'above' if above else 'below'} {ccu:,} (it has {now_ccu:,} CCU right now).", ephemeral=True
+        )
+    if len(await db.alarms(interaction.user.id)) >= MAX_ALARMS_PER_USER:
+        return await interaction.followup.send(f"You already have {MAX_ALARMS_PER_USER} alarms. Cancel one with `/alarms`.", ephemeral=True)
+    if await _start_watching(game, interaction.user.id) == "full":  # an alarm needs the game on the watch list
+        return await interaction.followup.send(f"The watch list is full ({MAX_WATCHES} games), so I can't add this game.", ephemeral=True)
+    alarm_id = await db.add_alarm(game["id"], interaction.user.id, interaction.channel_id, above, ccu)
+    await interaction.followup.send(
+        f"⏰ Alarm **#{alarm_id}** set: I'll ping you in this channel when **{name}** goes {'above' if above else 'below'} "
+        f"**{ccu:,}** CCU (now {now_ccu:,}). I check every {WATCH_INTERVAL // 60} minutes, and each alarm fires once.",
+        ephemeral=True,
+    )
+
+
+@app_commands.command(name="alarms", description="List your CCU alarms, or cancel one")
+@app_commands.describe(cancel="The alarm number to cancel")
+@scouts_only()
+async def alarms_command(interaction: discord.Interaction, cancel: Optional[int] = None):
+    user = interaction.user
+    if cancel is not None:
+        done = await db.delete_alarms([cancel], None if is_admin(user.id) else user.id)
+        return await interaction.response.send_message(
+            f"🗑️ Alarm #{cancel} cancelled." if done else f"You have no alarm #{cancel}.", ephemeral=True
+        )
+    rows = await db.alarms(user.id)
+    if not rows:
+        return await interaction.response.send_message("You have no alarms. Set one with `/alarm`.", ephemeral=True)
+    latest = {uid: s[-1][1] for uid, s in (await db.samples_since(int(time.time()) - 3 * WATCH_INTERVAL)).items() if s}
+    lines = [
+        f"**#{a['id']}** · {discord.utils.escape_markdown(a['name'])} · {'above' if a['above'] else 'below'} {a['threshold']:,}"
+        + (f" (now {latest[a['uid']]:,})" if a["uid"] in latest else "")
+        for a in rows
+    ]
+    await interaction.response.send_message("\n".join(lines) + "\nCancel one with `/alarms cancel:<number>`.", ephemeral=True)
+
+
+@unwatch_command.autocomplete("game")
+@watchlist_command.autocomplete("game")
+async def _watched_games(interaction: discord.Interaction, current: str):
+    return [app_commands.Choice(name=w["name"][:100], value=str(w["uid"])) for w in await db.find_watches(current)]
+
+
+# ============================================================ 8. /stats, /feedscan, startup
+
+
+@app_commands.command(name="stats", description="Show public stats for a Roblox game")
+@app_commands.describe(link="The Roblox game link")
+@app_commands.checks.cooldown(1, 5.0)  # per user: spamming it would get the bot rate limited by Roblox
+async def stats(interaction: discord.Interaction, link: str):
+    await interaction.response.defer()
+    try:
+        data = await fetch_game_data(link, with_links=True, thumbs=THUMBNAILS)
+    except GameStatsError as e:
+        return await interaction.followup.send(str(e), ephemeral=True)
+    await interaction.followup.send(view=GameView(data, detailed=True))
+
+
+@app_commands.command(name="feedscan", description="Run a game feed scan now (admin only)")
+@app_commands.describe(post="Actually post the matches (default: just show what it found)")
+@admin_only()
+async def feedscan(interaction: discord.Interaction, post: bool = False):
+    await interaction.response.defer(ephemeral=True)
+    try:
+        report = await run_cycle(interaction.client, post=post)
+    except Exception as e:
+        traceback.print_exc()
+        return await interaction.followup.send(f"Scan failed: {e}", ephemeral=True)
+    await interaction.followup.send(format_report(report), ephemeral=True)
+
+
+def register(bot):
+    bot.add_dynamic_items(MessagedButton)  # keeps the Messaged buttons working after a restart
+    for cmd in (stats, feedscan, search_command, watch_command, unwatch_command, watchlist_command, alarm_command, alarms_command):
+        bot.tree.add_command(cmd)
+
+
+def start(bot) -> list:
+    """Starts the endless feed scan and the CCU sampler. Keep the tasks (main.py cancels them on shutdown)."""
+    print(f"[feed] active channels: {[f['channel_id'] for f in FEEDS]}")
+    loop = asyncio.get_running_loop()
+    return [loop.create_task(_feed_loop(bot), name="feed-loop"), loop.create_task(_watch_loop(bot), name="watch-loop")]

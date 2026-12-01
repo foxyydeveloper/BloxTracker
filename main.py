@@ -1,0 +1,99 @@
+"""Entry point. Run with the DISCORD_TOKEN environment variable set (and optionally ROBLOX_COOKIE / DB_PATH).
+
+    main.py      the bot, startup / shutdown, error handling, /ping
+    database.py  SQLite storage and queries
+    feeds.py     settings, Roblox client, game cards, auto feed, /search /watch /alarm /stats /feedscan
+    tickets.py   /submit-game /remove-game /transcript /log and the transcript renderer
+"""
+
+import asyncio
+import os
+import traceback
+
+import discord
+from discord import app_commands
+from discord.ext import commands
+
+import database as db
+import feeds
+import tickets
+
+
+async def _lag_watchdog():
+    """Prints a line whenever the event loop was blocked (that is what makes buttons answer too late)."""
+    loop = asyncio.get_running_loop()
+    while True:
+        start = loop.time()
+        await asyncio.sleep(0.5)
+        if (lag := loop.time() - start - 0.5) > 0.75:
+            print(f"[lag] the bot was frozen for {lag:.1f}s (buttons pressed now would fail)")
+
+
+class BloxBot(commands.Bot):
+    def __init__(self):
+        intents = discord.Intents.default()
+        intents.message_content = True  # /log reads "done" and image uploads
+        # nothing the bot posts pings anyone by default (game names can contain @everyone); sends that need a ping say so
+        super().__init__(command_prefix=commands.when_mentioned, intents=intents, allowed_mentions=discord.AllowedMentions.none())
+        self.tasks: list = []
+        self._ready_once = False
+
+    async def setup_hook(self):
+        await db.init(never_limits=(feeds.MAX_AGE_DAYS, feeds.MAX_VISITS))
+        try:  # sync once at startup (on_ready fires many times and syncing there is rate limited)
+            synced = await self.tree.sync()
+            print(f"[startup] synced {len(synced)} commands: {', '.join(c.name for c in synced)}")
+        except Exception:  # a failed sync must not stop the bot from starting
+            print("[startup] command sync FAILED (the old commands stay registered):")
+            traceback.print_exc()
+        loop = asyncio.get_running_loop()
+        self.tasks = [loop.create_task(db.maintenance_loop(), name="db-maintenance"),
+                      loop.create_task(_lag_watchdog(), name="lag-watchdog"), *feeds.start(self)]
+
+    async def on_ready(self):
+        print(f"Logged in as {self.user}")
+        await feeds.load_emojis(self)
+        if not self._ready_once:  # on_ready can fire many times
+            self._ready_once = True
+            await feeds.check_cookie()
+            await tickets.reconcile(self)
+
+    async def close(self):
+        for task in self.tasks:
+            task.cancel()
+        await asyncio.gather(*self.tasks, return_exceptions=True)  # let them finish their cleanup
+        await feeds.close_session()
+        await db.close()  # saves anything not yet written
+        await super().close()
+
+
+bot = BloxBot()
+feeds.register(bot)
+tickets.register(bot)
+
+
+@bot.tree.error
+async def on_app_command_error(interaction: discord.Interaction, error: app_commands.AppCommandError):
+    if isinstance(error, app_commands.CheckFailure):
+        text = str(error) or "You can't use this command."
+    elif isinstance(error, app_commands.CommandOnCooldown):
+        text = f"Slow down: try again in {error.retry_after:.0f}s."
+    else:  # show errors in the console AND to the user instead of silently hanging
+        print("".join(traceback.format_exception(type(error), error, error.__traceback__)))
+        text = "Something went wrong. Check the bot console for details."
+    try:
+        send = interaction.followup.send if interaction.response.is_done() else interaction.response.send_message
+        await send(text, ephemeral=True)
+    except discord.HTTPException:
+        pass
+
+
+@bot.tree.command(name="ping", description="Check if the bot is alive")
+async def ping(interaction: discord.Interaction):
+    await interaction.response.send_message("Pong!")
+
+
+if __name__ == "__main__":
+    if not (token := os.getenv("DISCORD_TOKEN")):
+        raise SystemExit("Set the DISCORD_TOKEN environment variable first.")
+    bot.run(token)

@@ -1,0 +1,3 @@
+discord.py>=2.6
+aiohttp
+Pillow>=9.1
