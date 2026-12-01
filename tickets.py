@@ -3,8 +3,7 @@
 Every submission opens a private ticket channel named after the game. Closing it (or /remove-game) saves a
 transcript (a Discord-looking PDF drawn in memory with Pillow, nothing is hosted) to #scout-transcripts and DMs
 it to the scout before the channel is deleted. Tickets go into the "tickets" category; when it is full (50
-channels) a numbered one is made. A submitted game is also locked in the claim system (its Messaged button is
-greyed out everywhere) until the ticket is closed or the game is removed.
+channels) a numbered one is made. A game with an open ticket can't be submitted again.
 """
 
 import asyncio
@@ -1067,7 +1066,7 @@ class SubmissionView(GameView):
     """The normal game card with a submission header on top: Game link | Creator Dashboard | Owner Discord | Close."""
 
     def __init__(self, data: dict, proof_name: str, rec: dict):
-        super().__init__(data, [], detailed=True, claimed=True)  # the proof lives in the top container
+        super().__init__(data, [], detailed=True)  # the proof lives in the top container
         uid = rec["uid"]
         link = lambda label, url, emoji: discord.ui.Button(style=discord.ButtonStyle.link, label=label, url=url, emoji=get_emoji(emoji))
         row = [
@@ -1199,7 +1198,7 @@ async def _close_ticket(client, channel, closed_by, uid: Optional[int]):
             "that I can post in, or have the scout open DMs), so the channel was left open."
         )
     if rec:
-        await db.close_submission(uid, closed_by.id)  # the game can be messaged and submitted again
+        await db.close_submission(uid, closed_by.id)  # the game can be submitted again
     try:
         await channel.delete(reason=f"Submission closed by {closed_by}")
     except discord.HTTPException as e:
@@ -1306,7 +1305,7 @@ async def submit_game(
         print(f"[tickets] opening ticket for {uid} failed: {e!r}")
         return await reply("Couldn't open the ticket, so the game was NOT saved. Check my permissions or try again.")
 
-    await db.attach_ticket(uid, ticket.id, interaction.user.id)  # locks the game until the ticket closes
+    await db.attach_ticket(uid, ticket.id)  # the game stays blocked for new submissions until the ticket closes
     try:
         await message.pin()
         await ticket.send(

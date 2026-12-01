@@ -1,9 +1,8 @@
 """All storage for the bot: one SQLite file (standard library, no server, no extra install).
 
-Replaces Firebase and the old JSON files. Hot lookups (claims, Discord checks, posted games) are
+Replaces Firebase and the old JSON files. Hot lookups (Discord checks, posted games) are
 mirrored in memory and written through, so drawing a card or running a scan never waits on the disk.
 
-    claims         "Messaged" locks and ticket locks
     submissions    scouted games and their tickets
     discord_cache  games checked for a Discord link
     never          games too old / too visited for every feed
@@ -29,7 +28,6 @@ BASE_DIR = os.path.dirname(os.path.abspath(__file__))
 DB_PATH = os.getenv("DB_PATH") or os.path.join(BASE_DIR, "bot.db")
 
 # ------------------------------------------------------------------ retention
-CLAIM_TTL = 72 * 3600  # a "Messaged" claim without a ticket expires after this
 DISCORD_HAS_TTL = 24 * 3600  # a Discord link found for a game is reused this long
 DISCORD_NONE_TTL = 6 * 3600  # a game found without Discord is not re-checked this long
 POOL_KEEP = 24 * 3600  # /search pool: games not seen for this long are dropped
@@ -41,8 +39,7 @@ MAINTENANCE_SECONDS = 600
 POOL_CCU_SLACK = (0.6, 1.5)  # pool CCU may be minutes old: look at a wider CCU band, then re-check live
 
 SCHEMA = """
-CREATE TABLE IF NOT EXISTS claims (
-    uid INTEGER PRIMARY KEY, user_id INTEGER NOT NULL, at INTEGER NOT NULL, channel_id INTEGER);
+DROP TABLE IF EXISTS claims;  -- the old Messaged / claim system is gone
 CREATE TABLE IF NOT EXISTS submissions (
     uid INTEGER PRIMARY KEY, name TEXT NOT NULL, place_id INTEGER NOT NULL, owner_id INTEGER, owner_name TEXT,
     owner_discord_id INTEGER NOT NULL, deal TEXT NOT NULL, scout_id INTEGER NOT NULL, submitted_at INTEGER NOT NULL,
@@ -113,7 +110,6 @@ async def execute_many(sql: str, rows) -> None:
 
 # ------------------------------------------------------------------ memory mirrors
 
-_claims: dict = {}  # uid -> {"u": user id, "t": epoch, "ch": ticket channel id or None}
 _has: dict = {}  # uid -> (epoch, links)   games found WITH a Discord link
 _none: dict = {}  # uid -> epoch           games found without one
 _never: set = set()
@@ -121,14 +117,6 @@ _posted: dict = {}  # channel id -> set of uids
 _dirty_discord: set = set()
 _never_new: list = []
 _posted_new: list = []
-_claims_lock: Optional[asyncio.Lock] = None
-
-
-def _alock() -> asyncio.Lock:
-    global _claims_lock
-    if _claims_lock is None:
-        _claims_lock = asyncio.Lock()
-    return _claims_lock
 
 
 def _connect():
@@ -149,8 +137,6 @@ async def init(never_limits: tuple = (float("inf"), float("inf"))):
     await transact(_import_legacy)
     now = time.time()
 
-    for r in await query("SELECT uid, user_id, at, channel_id FROM claims"):
-        _claims[r["uid"]] = {"u": r["user_id"], "t": r["at"], "ch": r["channel_id"]}
     for r in await query("SELECT uid, found_at, links FROM discord_cache"):
         if r["links"] is None:
             if now - r["found_at"] < DISCORD_NONE_TTL:
@@ -172,7 +158,7 @@ async def init(never_limits: tuple = (float("inf"), float("inf"))):
         [("never_age", repr(max_age)), ("never_visits", repr(max_visits))],
     )
     print(
-        f"[db] {DB_PATH}: {len(_claims)} claims, {len(_has)}+{len(_none)} Discord checks, "
+        f"[db] {DB_PATH}: {len(_has)}+{len(_none)} Discord checks, "
         f"{len(_never)} rejected games, {sum(map(len, _posted.values()))} posted games"
     )
 
@@ -213,45 +199,6 @@ async def close():
     await flush()
     if _conn is not None:
         await asyncio.to_thread(_conn.close)
-
-
-# ------------------------------------------------------------------ claims ("Messaged" + tickets)
-
-
-def claim_info(uid) -> Optional[dict]:
-    """The live claim on a game or None. Memory only, so it is safe while drawing cards."""
-    rec = _claims.get(int(uid))
-    if rec and (rec["ch"] or time.time() - rec["t"] < CLAIM_TTL):  # ticket claims last until the ticket closes
-        return rec
-    return None
-
-
-def is_claimed(uid) -> bool:
-    return claim_info(uid) is not None
-
-
-async def claim(uid, user_id: int):
-    """Marks a game as messaged: ("ok", rec) / ("taken", rec of the winner) / ("error", None)."""
-    uid = int(uid)
-    async with _alock():
-        rec = claim_info(uid)
-        if rec:
-            return "taken", rec
-        rec = {"u": user_id, "t": int(time.time()), "ch": None}
-        try:
-            await execute("INSERT OR REPLACE INTO claims VALUES (?, ?, ?, NULL)", (uid, user_id, rec["t"]))
-        except sqlite3.Error as e:
-            print(f"[db] claim failed: {e!r}")
-            return "error", None
-        _claims[uid] = rec
-        return "ok", rec
-
-
-async def claim_for_ticket(uid, user_id: int, channel_id: int):
-    uid, rec = int(uid), {"u": user_id, "t": int(time.time()), "ch": channel_id}
-    async with _alock():
-        await execute("INSERT OR REPLACE INTO claims VALUES (?, ?, ?, ?)", (uid, user_id, rec["t"], channel_id))
-        _claims[uid] = rec
 
 
 # ------------------------------------------------------------------ submissions
@@ -307,31 +254,19 @@ async def abort_submission(uid):
     await execute("DELETE FROM submissions WHERE uid = ? AND channel_id IS NULL AND closed_at IS NULL", (int(uid),))
 
 
-async def attach_ticket(uid, channel_id: int, user_id: int):
-    """The ticket exists: remember its channel and lock the game until the ticket closes."""
+async def attach_ticket(uid, channel_id: int):
+    """The ticket exists: remember its channel (the game can't be submitted again until it closes)."""
     await execute("UPDATE submissions SET channel_id = ? WHERE uid = ?", (channel_id, int(uid)))
-    await claim_for_ticket(uid, user_id, channel_id)
 
 
 async def close_submission(uid, closed_by: int):
-    """Ticket closed: the game can be messaged and submitted again."""
-    uid = int(uid)
-    await transact(lambda c: (
-        c.execute("UPDATE submissions SET closed_at = ?, closed_by = ?, channel_id = NULL WHERE uid = ?",
-                  (int(time.time()), closed_by, uid)),
-        c.execute("DELETE FROM claims WHERE uid = ?", (uid,)),
-    ))
-    _claims.pop(uid, None)
+    """Ticket closed: the game can be submitted again."""
+    await execute("UPDATE submissions SET closed_at = ?, closed_by = ?, channel_id = NULL WHERE uid = ?",
+                  (int(time.time()), closed_by, int(uid)))
 
 
 async def delete_submission(uid) -> bool:
-    uid = int(uid)
-    removed = await transact(lambda c: (
-        c.execute("DELETE FROM claims WHERE uid = ?", (uid,)),
-        c.execute("DELETE FROM submissions WHERE uid = ?", (uid,)).rowcount,
-    )[1])
-    _claims.pop(uid, None)
-    return bool(removed)
+    return bool(await execute("DELETE FROM submissions WHERE uid = ?", (int(uid),)))
 
 
 # ------------------------------------------------------------------ Discord link cache (memory + flush)
@@ -544,14 +479,10 @@ async def delete_reminder(rid: int, user_id: Optional[int] = None) -> bool:
 
 async def maintenance():
     now = int(time.time())
-    expired = [u for u, r in _claims.items() if not r["ch"] and now - r["t"] >= CLAIM_TTL]
-    for u in expired:
-        _claims.pop(u, None)
     for cache, ttl in ((_has, DISCORD_HAS_TTL), (_none, DISCORD_NONE_TTL)):
         for u in [u for u, v in cache.items() if now - (v[0] if isinstance(v, tuple) else v) >= ttl]:
             del cache[u]
     await transact(lambda c: [
-        c.execute("DELETE FROM claims WHERE channel_id IS NULL AND at < ?", (now - CLAIM_TTL,)),
         c.execute("DELETE FROM games WHERE seen < ?", (now - POOL_KEEP,)),
         c.execute("DELETE FROM samples WHERE ts < ?", (now - SAMPLE_KEEP,)),
         c.execute("DELETE FROM posted WHERE at < ?", (now - POSTED_KEEP,)),
@@ -561,8 +492,6 @@ async def maintenance():
         c.execute("DELETE FROM submissions WHERE channel_id IS NULL AND closed_at IS NULL AND submitted_at < ?",
                   (now - STALE_SUBMISSION,)),
     ])
-    if expired:
-        print(f"[db] {len(expired)} claim(s) expired")
 
 
 async def maintenance_loop():

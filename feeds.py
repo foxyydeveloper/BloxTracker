@@ -3,7 +3,7 @@
 Layout of this file
     1. SETTINGS         IDs, feed channels, prompts          <- the part you edit
     2. Roblox client    paced HTTP, cookie, Discord-link lookup, game data
-    3. Game card        GameView + the "Messaged" button
+    3. Game card        GameView
     4. Discovery        chart sorts + keyword searches (shared by the feed and /search)
     5. Feed             scan -> match -> Discord check -> post
     6. /search
@@ -39,7 +39,7 @@ import database as db
 # ============================================================ 1. SETTINGS
 
 ADMIN_ID = 1546479900377223240  # the only person who can use admin commands
-SCOUT_ROLE_ID = 1574382494143221943  # the ONLY role that can use the bot's commands and buttons (the admin always can)
+SCOUT_ROLE_ID = 1574382494143221943  # the ONLY role that can use the bot's commands (the admin always can)
 STAFF_ROLE_ID = 1573289357123784835  # role that can see and close every ticket (0 = only admin / Manage Channels)
 
 # Every feed needs a "channel_id" and AT LEAST ONE filter; a game must pass all the filters a feed has.
@@ -748,54 +748,6 @@ async def build_game_data_batch(games: list, links: dict = None) -> dict:
 # ============================================================ 3. GAME CARD
 
 
-class MessagedButton(discord.ui.DynamicItem[discord.ui.Button], template=r"claim:(?P<uid>\d+)"):
-    """The 'Messaged' button: locks a game so two scouts never message the same owner.
-    Survives restarts: Discord only sends the custom_id, which carries the universe id."""
-
-    def __init__(self, uid, disabled: bool = False):
-        super().__init__(
-            discord.ui.Button(
-                style=discord.ButtonStyle.primary, label="Messaged", emoji="📨", custom_id=f"claim:{uid}", disabled=disabled
-            )
-        )
-        self.uid = str(uid)
-
-    @classmethod
-    async def from_custom_id(cls, interaction: discord.Interaction, item: discord.ui.Button, match):
-        return cls(match["uid"])
-
-    async def callback(self, interaction: discord.Interaction):
-        if not is_scout(interaction.user):
-            return await interaction.response.send_message("Only scouts can mark games as messaged.", ephemeral=True)
-        await interaction.response.defer()
-        status, rec = await db.claim(self.uid, interaction.user.id)
-        if status == "error":
-            return await interaction.followup.send("⚠️ Couldn't save the claim. Try again in a moment.", ephemeral=True)
-        try:  # grey out the button on the card that was clicked (cosmetic)
-            view = discord.ui.LayoutView.from_message(interaction.message)
-            for item in view.walk_children():
-                if getattr(item, "custom_id", None) == self.item.custom_id:
-                    item.disabled = True
-            view.stop()
-            await interaction.edit_original_response(view=view)
-        except Exception as e:
-            print(f"[claim] couldn't update the card: {e!r}")
-        if status == "ok":
-            text = f"✅ Marked as messaged. This game is locked for {db.CLAIM_TTL // 3600}h, or until its ticket closes."
-        else:
-            where = f" Ticket: <#{rec['ch']}>." if rec["ch"] else ""
-            text = f"⚠️ Already messaged by <@{rec['u']}> <t:{rec['t']}:R>.{where}"
-        await interaction.followup.send(text, ephemeral=True)
-
-    async def on_error(self, interaction: discord.Interaction, error: Exception):
-        traceback.print_exception(type(error), error, error.__traceback__)
-        try:
-            send = interaction.followup.send if interaction.response.is_done() else interaction.response.send_message
-            await send("Something went wrong. Try again.", ephemeral=True)
-        except discord.HTTPException:
-            pass
-
-
 def fill_prompt(prompt: str, game: dict) -> str:
     """Replaces <game_name> and <game_link> in a prompt ('' = no extra container)."""
     prompt = (prompt or "").strip()
@@ -807,9 +759,9 @@ def fill_prompt(prompt: str, game: dict) -> str:
 class GameView(discord.ui.LayoutView):
     """The game card used by /stats, /log, /search and the feed (Components V2): info, stats, images, links.
     image_names are attachments sent with the message (the game's own screenshots follow them).
-    detailed=True adds creator, price and max players. claimed=None looks the game up in the claim system."""
+    detailed=True adds creator, price and max players."""
 
-    def __init__(self, data: dict, image_names: list = (), detailed: bool = False, claimed: Optional[bool] = None, prompt: str = ""):
+    def __init__(self, data: dict, image_names: list = (), detailed: bool = False, prompt: str = ""):
         super().__init__()
         game, links = data["game"], data.get("links") or {}
         genre = game.get("genre_l1") or game.get("genre") or "N/A"
@@ -850,8 +802,6 @@ class GameView(discord.ui.LayoutView):
         row = [button("ROBLOX [Game]", _game_url(game), "roblox")]
         if links.get("group"):
             row.append(button("ROBLOX [Group]", links["group"]["url"], "roblox"))
-        uid = data["universe_id"]
-        row.append(MessagedButton(uid, disabled=db.is_claimed(uid) if claimed is None else claimed))
         rows = [discord.ui.ActionRow(*row)]
         if discord_row := [button(f"DISCORD [{tag}]", url, "discord") for url, tag in (links.get("discord") or [])[:5]]:
             rows.append(discord.ui.ActionRow(*discord_row))
@@ -1792,7 +1742,6 @@ async def feedscan(interaction: discord.Interaction, post: bool = False):
 
 
 def register(bot):
-    bot.add_dynamic_items(MessagedButton)  # keeps the Messaged buttons working after a restart
     for cmd in (stats, feedscan, search_command, watch_command, unwatch_command, watchlist_command, alarm_command, alarms_command, remind_command, reminders_command):
         bot.tree.add_command(cmd)
 
