@@ -242,6 +242,9 @@ class TTLCache:
         hit = self._data.get(key)
         return hit[1] if hit and time.monotonic() - hit[0] < self.ttl else None
 
+    def drop(self, key):
+        self._data.pop(key, None)
+
     def put(self, key, value):
         if len(self._data) >= self.max_size:
             now = time.monotonic()
@@ -724,6 +727,7 @@ async def fetch_game_data(link: str, with_links: bool = False, thumbs: int = 0) 
         if extras is not None and not extras.done():
             extras.cancel()
     result = _game_data(game, vote_map, icon_map, thumb_map, links)
+    await _attach_growth({result["universe_id"]: result})
     _GAME_CACHE.put(key, result)
     return result
 
@@ -742,7 +746,47 @@ async def build_game_data_batch(games: list, links: dict = None) -> dict:
     for v, i, t in results[0]:
         vote_map.update(v), icon_map.update(i), thumb_map.update(t)
     per_game = results[1] if links is None else [links.get(g["id"]) or {} for g in games]
-    return {g["id"]: _game_data(g, vote_map, icon_map, thumb_map, lk) for g, lk in zip(games, per_game)}
+    datas = {g["id"]: _game_data(g, vote_map, icon_map, thumb_map, lk) for g, lk in zip(games, per_game)}
+    await _attach_growth(datas)
+    return datas
+
+
+# ---- CCU growth (from the saved watch samples)
+
+
+def growth_pct(now_ccu, base) -> Optional[float]:
+    """% change from `base` to `now_ccu`; None when there is no usable baseline."""
+    if base is None or base <= 0:
+        return None
+    return (now_ccu - base) / base * 100
+
+
+def fmt_growth(pct: Optional[float]) -> str:
+    return "N/A" if pct is None else f"{'▲' if pct >= 0 else '▼'} {abs(pct):.1f}%"
+
+
+def growth_from_samples(samples: list, now: float) -> tuple:
+    """(1d %, 7d %) from [(epoch, ccu)] oldest first; the newest sample is 'now'."""
+    if not samples:
+        return None, None
+    cur, out = samples[-1][1], []
+    for days, tol in zip(db.GROWTH_DAYS, db.GROWTH_TOL):
+        target = now - days * 86400
+        t, c = min(samples, key=lambda s: abs(s[0] - target))
+        out.append(growth_pct(cur, c) if abs(t - target) <= tol else None)
+    return tuple(out)
+
+
+async def _attach_growth(datas: dict):
+    """data['growth'] = (1d %, 7d %) for every game that has saved history. Optional: never raises."""
+    try:
+        base = await db.growth_baselines(list(datas))
+    except Exception as e:
+        warn(f"[growth] {e!r}")
+        return
+    for uid, d in datas.items():
+        now_ccu = d["game"].get("playing", 0)
+        d["growth"] = tuple(growth_pct(now_ccu, b) for b in base.get(uid, (None, None)))
 
 
 # ============================================================ 3. GAME CARD
@@ -783,6 +827,9 @@ class GameView(discord.ui.LayoutView):
             f"**Favourites:** {game.get('favoritedCount', 0):,}", f"**Likes:** {data['up']:,} • **Dislikes:** {data['down']:,}",
             f"**Like Ratio:** {data['ratio']}",
         ]
+        growth = data.get("growth")
+        if growth and any(x is not None for x in growth):
+            stats.append(f"**CCU Growth:** 1d {fmt_growth(growth[0])} • 7d {fmt_growth(growth[1])}")
         if detailed:
             price = game.get("price")
             stats += [f"**Max Players:** {game.get('maxPlayers', 'N/A')}", f"**Price:** {f'{price:,} Robux' if price else 'Free'}"]
@@ -865,7 +912,7 @@ async def _sort_ids_for(variant, qs: str):
     sorts = await safe_json(f"{EXPLORE_URL}/get-sorts?{qs}", "explore-sorts", retries=1)
     if sorts is None:  # temporary failure: old list if there is one, else the basics
         return hit[1] if hit else FALLBACK_SORTS
-    ids = _game_sort_ids(sorts)[:MAX_SORTS]
+    ids = (await asyncio.to_thread(_game_sort_ids, sorts))[:MAX_SORTS]
     if not ids:
         if variant != CHART_VARIANTS[0]:
             _dead_variants.add(variant)  # this device/country gives nothing, stop asking
@@ -900,7 +947,7 @@ async def _explore_worker(deadline: float, session_id: str, found: list, report:
         if content is None:
             report["sorts_failed"] += 1
             continue
-        ids = _universe_ids(content)
+        ids = await asyncio.to_thread(_universe_ids, content)  # big JSON walk: keep it off the event loop
         found.extend(ids)
         stats = report["charts"].setdefault(f"{device}/{country}", [0, 0])
         stats[0] += 1
@@ -917,7 +964,7 @@ async def _search_worker(deadline: float, session_id: str, found: list, report: 
         if result is None:
             report["searches_failed"] += 1
             continue
-        ids = _universe_ids(result)
+        ids = await asyncio.to_thread(_universe_ids, result)
         found.extend(ids)
         report["searches"] += 1
         report["search_games"] += len(ids)
@@ -985,24 +1032,38 @@ async def ingest(games: list) -> list:
     """Details just fetched -> [(game, age in days)]. Also saves them to the /search pool and remembers the games
     that can never match any feed again (too old / too many visits)."""
     now = time.time()
-    aged, rows, hopeless = [], [], []
-    for g in games:
-        try:
-            created = parse_iso(g["created"]).timestamp()
-        except (KeyError, TypeError, ValueError):
-            continue
-        if g.get("id") is None:
-            continue
-        age = (now - created) / 86400
-        aged.append((g, age))
-        rows.append((g["id"], (g.get("name") or "").casefold()[:100], g.get("playing", 0), g.get("visits", 0), int(created), int(now)))
-        if age > MAX_AGE_DAYS or g.get("visits", 0) > MAX_VISITS:
-            hopeless.append(g["id"])
+
+    def crunch():  # thousands of games: parse dates and build rows off the event loop
+        aged, rows, hopeless = [], [], []
+        for g in games:
+            try:
+                created = parse_iso(g["created"]).timestamp()
+            except (KeyError, TypeError, ValueError):
+                continue
+            if g.get("id") is None:
+                continue
+            age = (now - created) / 86400
+            aged.append((g, age))
+            rows.append((g["id"], (g.get("name") or "").casefold()[:100], g.get("playing", 0), g.get("visits", 0), int(created), int(now)))
+            if age > MAX_AGE_DAYS or g.get("visits", 0) > MAX_VISITS:
+                hopeless.append(g["id"])
+        return aged, rows, hopeless
+
+    aged, rows, hopeless = await asyncio.to_thread(crunch)
     db.add_never(hopeless)
     try:
         await db.save_games(rows)
     except Exception as e:
         warn(f"[db] couldn't save the game pool: {e!r}")
+    try:  # every game above the minimum CCU joins the watch list (its CCU is then sampled every 15 minutes)
+        track = [
+            (g["id"], (g.get("name") or "Unknown")[:100], g["rootPlaceId"], g.get("playing", 0))
+            for g, _age in aged if g.get("playing", 0) > db.AUTO_TRACK_MIN_CCU and g.get("rootPlaceId")
+        ]
+        if added := await db.auto_track(track):
+            print(f"[track] auto-tracking {added} new game(s) above {db.AUTO_TRACK_MIN_CCU} CCU")
+    except Exception as e:
+        warn(f"[track] couldn't auto-track: {e!r}")
     return aged
 
 
@@ -1220,6 +1281,11 @@ async def _run_cycle(bot, post: bool) -> dict:
             elif uid in links_by_id:  # the full lookup failed this time, but the quick check had found one
                 d["links"] = links_by_id[uid]
         await _post_all(bot, selected, datas)
+    if post:  # /remind-on-discord: tell people whose game has linked a Discord since they asked
+        try:
+            await check_discord_reminders(bot, links_by_id)
+        except Exception:
+            traceback.print_exc()
     await db.flush()
     report["warnings"] = list(LAST_WARNINGS)
     return report
@@ -1511,9 +1577,12 @@ async def _watch_loop(bot):
 async def _start_watching(game: dict, user_id: int) -> str:
     """'added' | 'exists' | 'full'. A new game also gets its first sample right away."""
     rows = await db.watches()
-    if any(w["uid"] == game["id"] for w in rows):
+    if known := next((w for w in rows if w["uid"] == game["id"]), None):
+        if known["added_by"] == 0:  # only auto-tracked so far: now it is this person's (and never auto-removed)
+            await db.claim_watch(game["id"], user_id)
+            return "added"
         return "exists"
-    if len(rows) >= MAX_WATCHES:
+    if sum(1 for w in rows if w["added_by"] != 0) >= MAX_WATCHES:  # auto-tracked games don't count
         return "full"
     await db.add_watch(game["id"], game.get("name") or "Unknown", game["rootPlaceId"], user_id)
     await db.add_samples([(game["id"], int(time.time()), game.get("playing", 0))])
@@ -1559,27 +1628,36 @@ async def watchlist_command(interaction: discord.Interaction, game: Optional[str
     await interaction.response.defer(ephemeral=True)
     now = int(time.time())
     rows = await db.watches()
+    auto = sum(1 for w in rows if w["added_by"] == 0)
     if game is not None:
         rows = [w for w in rows if str(w["uid"]) == game]
+    else:  # the auto-tracked games (30+ CCU) would flood the list: they are reachable by name or with /ccu-graph
+        rows = [w for w in rows if w["added_by"] != 0]
     if not rows:
-        return await interaction.followup.send("Nothing watched yet. Start with `/watch`.", ephemeral=True)
-    samples = await db.samples_since(now - 7 * 86400)
+        hint = f" ({auto:,} games are auto-tracked, graph one with `/ccu-graph`.)" if auto else ""
+        return await interaction.followup.send("Nothing watched yet. Start with `/watch`." + hint, ephemeral=True)
+    samples = await db.samples_since(now - 8 * 86400, [w["uid"] for w in rows])
     lines = []
     for w in rows:
-        week = samples.get(w["uid"], [])
+        history = samples.get(w["uid"], [])
+        week = [s for s in history if s[0] >= now - 7 * 86400]
         day = [c for t, c in week if t >= now - 86400]
+        g1, g7 = growth_from_samples(history, now)
+        growth = f"1d {fmt_growth(g1)} · 7d {fmt_growth(g7)}"
         title = f"**{discord.utils.escape_markdown(w['name'])}**"
         if not week:
             lines.append(f"{title} · waiting for the first sample")
         elif game is None:
-            lines.append(f"{title} · **{week[-1][1]:,}** now · 24h peak {max(day or [0]):,} · `{sparkline(day)}`")
+            lines.append(f"{title} · **{week[-1][1]:,}** now · {growth} · 24h peak {max(day or [week[-1][1]]):,} · `{sparkline(day)}`")
         else:
-            vals = [c for _, c in week]
+            vals, day = [c for _, c in week], day or [week[-1][1]]
             lines += [
-                title, f"**Now:** {week[-1][1]:,} CCU (<t:{week[-1][0]}:R>)",
+                title, f"**Now:** {week[-1][1]:,} CCU (<t:{week[-1][0]}:R>)", f"**Growth:** {growth}",
                 f"**24h:** peak {max(day):,} · low {min(day):,} · avg {sum(day) // len(day):,}\n`{sparkline(day, 24)}`",
                 f"**{len(vals)} samples ({(week[-1][0] - week[0][0]) / 86400:.1f} days):** peak {max(vals):,} · low {min(vals):,}\n`{sparkline(vals, 24)}`",
             ]
+    if game is None and auto:
+        lines.append(f"-# + {auto:,} auto-tracked games above {db.AUTO_TRACK_MIN_CCU} CCU. Graph any of them with `/ccu-graph`.")
     for chunk in _chunks(lines):
         await interaction.followup.send(chunk, ephemeral=True)
 
@@ -1631,7 +1709,10 @@ async def alarms_command(interaction: discord.Interaction, cancel: Optional[int]
     rows = await db.alarms(user.id)
     if not rows:
         return await interaction.response.send_message("You have no alarms. Set one with `/alarm`.", ephemeral=True)
-    latest = {uid: s[-1][1] for uid, s in (await db.samples_since(int(time.time()) - 3 * WATCH_INTERVAL)).items() if s}
+    latest = {
+        uid: s[-1][1]
+        for uid, s in (await db.samples_since(int(time.time()) - 3 * WATCH_INTERVAL, [a["uid"] for a in rows])).items() if s
+    }
     lines = [
         f"**#{a['id']}** · {discord.utils.escape_markdown(a['name'])} · {'above' if a['above'] else 'below'} {a['threshold']:,}"
         + (f" (now {latest[a['uid']]:,})" if a["uid"] in latest else "")
@@ -1705,12 +1786,134 @@ async def reminders_command(interaction: discord.Interaction, cancel: Optional[i
     await interaction.response.send_message("\n".join(lines) + "\nCancel one with `/reminders cancel:<number>`.", ephemeral=True)
 
 
-@unwatch_command.autocomplete("game")
 @watchlist_command.autocomplete("game")
 async def _watched_games(interaction: discord.Interaction, current: str):
     if not is_scout(interaction.user):
         return []
     return [app_commands.Choice(name=w["name"][:100], value=str(w["uid"])) for w in await db.find_watches(current)]
+
+
+@unwatch_command.autocomplete("game")
+async def _manual_watches(interaction: discord.Interaction, current: str):
+    if not is_scout(interaction.user):
+        return []
+    return [app_commands.Choice(name=w["name"][:100], value=str(w["uid"])) for w in await db.find_watches(current, manual_only=True)]
+
+
+# ---- /remind-on-discord: "ping me when this game links a Discord". Checked by the feed loop.
+
+MAX_DISCORD_WAITS_PER_USER = 15
+DISCORD_RECHECK_SECONDS = 10 * 60  # each waited-on game is re-read (fresh, not from the 24h cache) this often
+_discord_checked: dict = {}  # universe id -> monotonic time of the last live check
+
+
+def _forget_social(game: dict):
+    """Drop the cached social links / group page of a game so the next read sees a newly added Discord."""
+    _SOCIAL_CACHE.drop(("game", game.get("id")))
+    creator = game.get("creator") or {}
+    if creator.get("type") == "Group" and creator.get("id"):
+        _SOCIAL_CACHE.drop(("group", creator["id"]))
+        _GROUP_CACHE.drop(creator["id"])
+
+
+async def _notify_discord(bot, game: dict, links: dict):
+    uid = game["id"]
+    rows = await db.pop_discord_waiting(uid)  # removed first, so a failing send can never repeat
+    if not rows:
+        return
+    db.remember_discord(uid, links)
+    data = (await build_game_data_batch([game], links={uid: links}))[uid]
+    name = discord.utils.escape_markdown(game.get("name") or "Unknown")
+    for r in rows:
+        text = f"💬 <@{r['user_id']}> **{name}** just linked a Discord!"
+        pings = discord.AllowedMentions(users=[discord.Object(r["user_id"])])
+        try:
+            channel = bot.get_channel(r["channel_id"]) or await bot.fetch_channel(r["channel_id"])
+            await channel.send(text, allowed_mentions=pings)
+            await channel.send(view=GameView(data), allowed_mentions=discord.AllowedMentions.none())
+        except Exception:  # channel gone or not writable: try a DM
+            try:
+                user = await bot.fetch_user(r["user_id"])
+                await user.send(text)
+                await user.send(view=GameView(data))
+            except Exception as e:
+                print(f"[discord-remind] couldn't notify {r['user_id']}: {e!r}")
+
+
+async def check_discord_reminders(bot, known: Optional[dict] = None):
+    """Called by every feed scan. `known` = games this scan already found a Discord for (free). Every other
+    waited-on game is looked up live at most every DISCORD_RECHECK_SECONDS."""
+    waiting = await db.discord_waiting_uids()
+    for uid in [u for u in _discord_checked if u not in waiting]:
+        del _discord_checked[uid]
+    known = {u: lk for u, lk in (known or {}).items() if u in waiting}
+    now = time.monotonic()
+    due = [u for u in waiting if u in known or now - _discord_checked.get(u, -1e9) >= DISCORD_RECHECK_SECONDS]
+    if not due:
+        return
+    by_id = {g["id"]: g for g in await fetch_game_details(due)}
+    found = {u: lk for u, lk in known.items() if u in by_id}
+    sem = asyncio.Semaphore(4)
+
+    async def look(game):
+        async with sem:
+            _forget_social(game)
+            links = game_links(await collect_links(game, quick=True, owner_links=False))
+            _discord_checked[game["id"]] = time.monotonic()
+            if links:
+                found[game["id"]] = links
+
+    results = await asyncio.gather(*(look(by_id[u]) for u in due if u in by_id and u not in found), return_exceptions=True)
+    for r in results:
+        if isinstance(r, Exception):
+            warn(f"[discord-remind] check failed: {r!r}")
+    for uid, links in found.items():
+        await _notify_discord(bot, by_id[uid], links)
+
+
+@app_commands.command(name="remind-on-discord", description="Ping me when this game links a Discord (it has none yet)")
+@app_commands.describe(link="The Roblox game link")
+@app_commands.checks.cooldown(1, 5.0)
+@scouts_only()
+async def remind_on_discord_command(interaction: discord.Interaction, link: str):
+    await interaction.response.defer(ephemeral=True)
+    try:
+        data = await fetch_game_data(link, with_links=True)
+    except GameStatsError as e:
+        return await interaction.followup.send(str(e), ephemeral=True)
+    game = data["game"]
+    name = discord.utils.escape_markdown(game.get("name") or "Unknown")
+    if found := game_links(data["links"]):
+        tags = ", ".join(sorted({t for _, t in found["discord"]}))
+        return await interaction.followup.send(
+            f"**{name}** already has a Discord linked ({tags}), so there's nothing to wait for.\n{found['discord'][0][0]}", ephemeral=True
+        )
+    result = await db.add_discord_wait(
+        game["id"], interaction.user.id, interaction.channel_id, game.get("name") or "Unknown", game["rootPlaceId"], MAX_DISCORD_WAITS_PER_USER
+    )
+    await interaction.followup.send({
+        "added": f"💬 I'll ping you in this channel when **{name}** links a Discord (on the game or its group). "
+                 f"I check every {DISCORD_RECHECK_SECONDS // 60} minutes alongside the feed, for up to {db.DISCORD_REMIND_KEEP // 86400} days.",
+        "exists": f"You're already waiting for **{name}**. See your list with `/discord-reminders`.",
+        "full": f"You already have {MAX_DISCORD_WAITS_PER_USER} Discord reminders. Cancel one with `/discord-reminders`.",
+    }[result], ephemeral=True)
+
+
+@app_commands.command(name="discord-reminders", description="List your Discord reminders, or cancel one")
+@app_commands.describe(cancel="The reminder number to cancel")
+@scouts_only()
+async def discord_reminders_command(interaction: discord.Interaction, cancel: Optional[int] = None):
+    user = interaction.user
+    if cancel is not None:
+        done = await db.delete_discord_wait(cancel, None if is_admin(user.id) else user.id)
+        return await interaction.response.send_message(
+            f"🗑️ Discord reminder #{cancel} cancelled." if done else f"You have no Discord reminder #{cancel}.", ephemeral=True
+        )
+    rows = await db.discord_waiting(user.id)
+    if not rows:
+        return await interaction.response.send_message("You have no Discord reminders. Set one with `/remind-on-discord`.", ephemeral=True)
+    lines = [f"**#{r['id']}** · {discord.utils.escape_markdown(r['name'])} · waiting since <t:{r['at']}:R>" for r in rows]
+    await interaction.response.send_message("\n".join(lines) + "\nCancel one with `/discord-reminders cancel:<number>`.", ephemeral=True)
 
 
 # ============================================================ 8. /stats, /feedscan, startup
@@ -1742,7 +1945,8 @@ async def feedscan(interaction: discord.Interaction, post: bool = False):
 
 
 def register(bot):
-    for cmd in (stats, feedscan, search_command, watch_command, unwatch_command, watchlist_command, alarm_command, alarms_command, remind_command, reminders_command):
+    for cmd in (stats, feedscan, search_command, watch_command, unwatch_command, watchlist_command, alarm_command, alarms_command,
+                remind_command, reminders_command, remind_on_discord_command, discord_reminders_command):
         bot.tree.add_command(cmd)
 
 

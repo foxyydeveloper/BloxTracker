@@ -36,6 +36,12 @@ SAMPLE_KEEP = 14 * 86400  # /watch CCU samples
 NEVER_MAX = 300_000  # permanently rejected game ids kept
 STALE_SUBMISSION = 300  # a submission that never got a ticket (crash) stops blocking after this
 MAINTENANCE_SECONDS = 600
+AUTO_TRACK_MIN_CCU = 30  # games seen above this many players are tracked automatically
+AUTO_TRACK_GRACE = 3 * 86400  # an auto-tracked game that stays at/below the minimum this long is dropped
+MAX_AUTO_TRACK = 3000
+DISCORD_REMIND_KEEP = 30 * 86400  # /remind-on-discord waits this long for a game to link a Discord
+GROWTH_DAYS = (1, 7)
+GROWTH_TOL = (2 * 3600, 6 * 3600)  # how far from "exactly 1d / 7d ago" a saved sample may be
 POOL_CCU_SLACK = (0.6, 1.5)  # pool CCU may be minutes old: look at a wider CCU band, then re-check live
 
 SCHEMA = """
@@ -54,12 +60,16 @@ CREATE TABLE IF NOT EXISTS games (
     uid INTEGER PRIMARY KEY, name TEXT NOT NULL, ccu INTEGER NOT NULL, visits INTEGER NOT NULL,
     created INTEGER NOT NULL, seen INTEGER NOT NULL);
 CREATE INDEX IF NOT EXISTS games_ccu ON games(ccu);
+CREATE INDEX IF NOT EXISTS games_seen ON games(seen);
+CREATE INDEX IF NOT EXISTS never_at ON never(at);
+CREATE INDEX IF NOT EXISTS posted_at ON posted(at);
 CREATE TABLE IF NOT EXISTS watches (
     uid INTEGER PRIMARY KEY, name TEXT NOT NULL, place_id INTEGER NOT NULL, added_by INTEGER NOT NULL,
     added_at INTEGER NOT NULL);
 CREATE TABLE IF NOT EXISTS samples (
     uid INTEGER NOT NULL, ts INTEGER NOT NULL, ccu INTEGER NOT NULL, PRIMARY KEY (uid, ts)
 ) WITHOUT ROWID;
+CREATE INDEX IF NOT EXISTS samples_ts ON samples(ts);
 CREATE TABLE IF NOT EXISTS alarms (
     id INTEGER PRIMARY KEY AUTOINCREMENT, uid INTEGER NOT NULL, user_id INTEGER NOT NULL,
     channel_id INTEGER NOT NULL, above INTEGER NOT NULL, threshold INTEGER NOT NULL, at INTEGER NOT NULL);
@@ -68,6 +78,10 @@ CREATE TABLE IF NOT EXISTS reminders (
     id INTEGER PRIMARY KEY AUTOINCREMENT, user_id INTEGER NOT NULL, channel_id INTEGER NOT NULL,
     due INTEGER NOT NULL, message TEXT NOT NULL, at INTEGER NOT NULL);
 CREATE INDEX IF NOT EXISTS reminders_due ON reminders(due);
+CREATE TABLE IF NOT EXISTS discord_waiting (
+    id INTEGER PRIMARY KEY AUTOINCREMENT, uid INTEGER NOT NULL, user_id INTEGER NOT NULL, channel_id INTEGER NOT NULL,
+    name TEXT NOT NULL, place_id INTEGER NOT NULL, at INTEGER NOT NULL, UNIQUE(uid, user_id));
+CREATE INDEX IF NOT EXISTS discord_waiting_uid ON discord_waiting(uid);
 CREATE TABLE IF NOT EXISTS meta (key TEXT PRIMARY KEY, value TEXT);
 """
 
@@ -124,6 +138,8 @@ def _connect():
     conn.row_factory = sqlite3.Row
     conn.execute("PRAGMA journal_mode=WAL")
     conn.execute("PRAGMA synchronous=NORMAL")
+    conn.execute("PRAGMA temp_store=MEMORY")
+    conn.execute("PRAGMA cache_size=-32768")  # 32 MB page cache
     conn.executescript(SCHEMA)
     conn.commit()
     return conn
@@ -388,23 +404,28 @@ async def add_watch(uid, name: str, place_id, user_id: int) -> bool:
 
 
 async def remove_watch(uid) -> bool:
-    """Stops watching and deletes the game's samples and alarms."""
+    """Stops watching and deletes the game's samples and alarms. Auto-tracked games (added_by = 0) can't be removed."""
     uid = int(uid)
-    return bool(await transact(lambda c: (
-        c.execute("DELETE FROM samples WHERE uid = ?", (uid,)),
-        c.execute("DELETE FROM alarms WHERE uid = ?", (uid,)),
-        c.execute("DELETE FROM watches WHERE uid = ?", (uid,)).rowcount,
-    )[2]))
+
+    def work(c):
+        if not c.execute("DELETE FROM watches WHERE uid = ? AND added_by != 0", (uid,)).rowcount:
+            return 0
+        c.execute("DELETE FROM samples WHERE uid = ?", (uid,))
+        c.execute("DELETE FROM alarms WHERE uid = ?", (uid,))
+        return 1
+
+    return bool(await transact(work))
 
 
 async def watches() -> list:
     return await query("SELECT * FROM watches ORDER BY added_at")
 
 
-async def find_watches(text: str, limit: int = 25) -> list:
+async def find_watches(text: str, limit: int = 25, manual_only: bool = False) -> list:
     text = text.lower().strip()
     return await query(
-        "SELECT uid, name FROM watches WHERE ? = '' OR instr(lower(name), ?) > 0 ORDER BY name LIMIT ?", (text, text, limit)
+        "SELECT uid, name FROM watches WHERE (? = '' OR instr(lower(name), ?) > 0) AND (? = 0 OR added_by != 0) "
+        "ORDER BY (added_by = 0), name LIMIT ?", (text, text, int(manual_only), limit)
     )
 
 
@@ -413,10 +434,18 @@ async def add_samples(rows):
     await execute_many("INSERT OR REPLACE INTO samples VALUES (?, ?, ?)", rows)
 
 
-async def samples_since(since: int) -> dict:
-    """uid -> [(epoch, ccu)] oldest first, for every watched game."""
+async def samples_since(since: int, uids=None) -> dict:
+    """uid -> [(epoch, ccu)] oldest first, for every watched game (or only `uids`)."""
     out: dict = {}
-    for r in await query("SELECT uid, ts, ccu FROM samples WHERE ts >= ? ORDER BY uid, ts", (since,)):
+    if uids is None:
+        sql, args = "SELECT uid, ts, ccu FROM samples WHERE ts >= ? ORDER BY uid, ts", [since]
+    else:
+        uids = [int(u) for u in uids]
+        if not uids:
+            return out
+        sql = f"SELECT uid, ts, ccu FROM samples WHERE ts >= ? AND uid IN ({', '.join('?' * len(uids))}) ORDER BY uid, ts"
+        args = [since] + uids
+    for r in await query(sql, args):
         out.setdefault(r["uid"], []).append((r["ts"], r["ccu"]))
     return out
 
@@ -474,6 +503,121 @@ async def delete_reminder(rid: int, user_id: Optional[int] = None) -> bool:
     return bool(await execute("DELETE FROM reminders WHERE id = ? AND user_id = ?", (rid, user_id)))
 
 
+# ------------------------------------------------------------------ auto-tracking, growth, /remind-on-discord
+
+
+async def watch(uid) -> Optional[dict]:
+    return await _one("SELECT * FROM watches WHERE uid = ?", (int(uid),))
+
+
+async def claim_watch(uid, user_id: int):
+    """Someone asked to watch a game that was only auto-tracked: it becomes theirs and is never auto-removed."""
+    await execute("UPDATE watches SET added_by = ? WHERE uid = ? AND added_by = 0", (user_id, int(uid)))
+
+
+async def auto_track(rows) -> int:
+    """rows: (uid, name, place_id, ccu) of games seen above AUTO_TRACK_MIN_CCU. New ones join the watch list
+    (added_by = 0) with a first sample, up to MAX_AUTO_TRACK. Returns how many were added."""
+    rows = list(rows)
+    if not rows:
+        return 0
+    now = int(time.time())
+
+    def work(c):
+        room = MAX_AUTO_TRACK - c.execute("SELECT COUNT(*) FROM watches WHERE added_by = 0").fetchone()[0]
+        if room <= 0:
+            return 0
+        known = {r[0] for r in c.execute("SELECT uid FROM watches")}
+        new = list({r[0]: r for r in rows if r[0] not in known}.values())[:room]
+        c.executemany("INSERT OR IGNORE INTO watches VALUES (?, ?, ?, 0, ?)", [(u, n, int(p), now) for u, n, p, _ in new])
+        c.executemany("INSERT OR REPLACE INTO samples VALUES (?, ?, ?)", [(u, now, ccu) for u, _, _, ccu in new])
+        return len(new)
+
+    return await transact(work)
+
+
+def _prune_tracking(c, now: int):
+    """Drops stale /remind-on-discord waits and auto-tracked games that haven't been above the minimum for a while."""
+    c.execute("DELETE FROM discord_waiting WHERE at < ?", (now - DISCORD_REMIND_KEEP,))
+    since = now - AUTO_TRACK_GRACE
+    dead = [r[0] for r in c.execute(
+        "SELECT w.uid FROM watches w WHERE w.added_by = 0 AND w.added_at < ? AND NOT EXISTS "
+        "(SELECT 1 FROM samples s WHERE s.uid = w.uid AND s.ts >= ? AND s.ccu > ?)",
+        (since, since, AUTO_TRACK_MIN_CCU),
+    )]
+    c.executemany("DELETE FROM samples WHERE uid = ?", [(u,) for u in dead])
+    c.executemany("DELETE FROM watches WHERE uid = ?", [(u,) for u in dead])
+
+
+async def samples_for(uid, since: int) -> list:
+    """[(epoch, ccu)] oldest first for one game."""
+    rows = await query("SELECT ts, ccu FROM samples WHERE uid = ? AND ts >= ? ORDER BY ts", (int(uid), since))
+    return [(r["ts"], r["ccu"]) for r in rows]
+
+
+async def growth_baselines(uids, now: Optional[int] = None) -> dict:
+    """uid -> [ccu about 1 day ago, ccu about 7 days ago] (None where there is no sample close enough)."""
+    uids = [int(u) for u in uids]
+    now = int(now or time.time())
+    out = {u: [None, None] for u in uids}
+    for i in range(0, len(uids), 400):
+        chunk = uids[i : i + 400]
+        marks = ", ".join("?" * len(chunk))
+        for slot, (days, tol) in enumerate(zip(GROWTH_DAYS, GROWTH_TOL)):
+            target = now - days * 86400
+            best: dict = {}
+            for r in await query(
+                f"SELECT uid, ts, ccu FROM samples WHERE uid IN ({marks}) AND ts BETWEEN ? AND ?",
+                chunk + [target - tol, target + tol],
+            ):
+                gap = abs(r["ts"] - target)
+                if r["uid"] not in best or gap < best[r["uid"]][0]:
+                    best[r["uid"]] = (gap, r["ccu"])
+            for u, (_gap, ccu) in best.items():
+                out[u][slot] = ccu
+    return out
+
+
+async def add_discord_wait(uid, user_id: int, channel_id: int, name: str, place_id, limit: int) -> str:
+    """'added' | 'exists' | 'full'."""
+    def work(c):
+        if c.execute("SELECT 1 FROM discord_waiting WHERE uid = ? AND user_id = ?", (int(uid), user_id)).fetchone():
+            return "exists"
+        if c.execute("SELECT COUNT(*) FROM discord_waiting WHERE user_id = ?", (user_id,)).fetchone()[0] >= limit:
+            return "full"
+        c.execute(
+            "INSERT INTO discord_waiting (uid, user_id, channel_id, name, place_id, at) VALUES (?, ?, ?, ?, ?, ?)",
+            (int(uid), user_id, channel_id, name, int(place_id), int(time.time())),
+        )
+        return "added"
+
+    return await transact(work)
+
+
+async def discord_waiting(user_id: int) -> list:
+    return await query("SELECT * FROM discord_waiting WHERE user_id = ? ORDER BY id", (user_id,))
+
+
+async def discord_waiting_uids() -> set:
+    return {r["uid"] for r in await query("SELECT DISTINCT uid FROM discord_waiting")}
+
+
+async def pop_discord_waiting(uid) -> list:
+    """Everyone waiting on this game, removed in the same transaction (each one is told exactly once)."""
+    def work(c):
+        rows = [dict(r) for r in c.execute("SELECT * FROM discord_waiting WHERE uid = ?", (int(uid),))]
+        c.execute("DELETE FROM discord_waiting WHERE uid = ?", (int(uid),))
+        return rows
+
+    return await transact(work)
+
+
+async def delete_discord_wait(rid: int, user_id: Optional[int] = None) -> bool:
+    if user_id is None:
+        return bool(await execute("DELETE FROM discord_waiting WHERE id = ?", (rid,)))
+    return bool(await execute("DELETE FROM discord_waiting WHERE id = ? AND user_id = ?", (rid, user_id)))
+
+
 # ------------------------------------------------------------------ housekeeping
 
 
@@ -492,6 +636,7 @@ async def maintenance():
         c.execute("DELETE FROM submissions WHERE channel_id IS NULL AND closed_at IS NULL AND submitted_at < ?",
                   (now - STALE_SUBMISSION,)),
     ])
+    await transact(lambda c: _prune_tracking(c, now))
 
 
 async def maintenance_loop():

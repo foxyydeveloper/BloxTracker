@@ -3,6 +3,7 @@
     main.py      the bot, startup / shutdown, error handling, /ping
     database.py  SQLite storage and queries
     feeds.py     settings, Roblox client, game cards, auto feed, /search /watch /alarm /stats /feedscan
+    graphs.py    /ccu-graph (CCU history chart with 1d / 7d growth)
     tickets.py   /submit-game /remove-game /transcript /log and the transcript renderer
 """
 
@@ -16,6 +17,7 @@ from discord.ext import commands
 
 import database as db
 import feeds
+import graphs
 import tickets
 
 
@@ -79,6 +81,7 @@ class BloxBot(commands.Bot):
 bot = BloxBot()
 feeds.register(bot)
 tickets.register(bot)
+graphs.register(bot)
 
 
 @bot.tree.error
