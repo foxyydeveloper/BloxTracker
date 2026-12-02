@@ -8,7 +8,7 @@ Layout of this file
     5. Feed             scan -> match -> Discord check -> post
     6. /search
     7. /watch, /alarm   CCU history and alerts
-    8. /stats, /feedscan, register(), start()
+    8. /stats, /feedscan, /contact (clients, DMs only), register(), start()
 
 Rate limits: every Roblox API has its own adaptive speed limit (halves on a 429, creeps up while all is
 well) and a 429 pauses that whole API, so one limit hit can't snowball. Scans are time boxed.
@@ -41,6 +41,8 @@ import database as db
 ADMIN_ID = 1546479900377223240  # the only person who can use admin commands
 SCOUT_ROLE_ID = 1574382494143221943  # the ONLY role that can use the bot's commands (the admin always can)
 STAFF_ROLE_ID = 1573289357123784835  # role that can see and close every ticket (0 = only admin / Manage Channels)
+
+PUBLIC_COMMANDS = {"contact"}  # commands anyone may use (they skip the scout-role check); /contact is DM-only
 
 # Every feed needs a "channel_id" and AT LEAST ONE filter; a game must pass all the filters a feed has.
 #   "ccu" / "visits" / "days_old": (min, max), inclusive      "keywords": game name contains ANY (+1 works too)
@@ -1928,6 +1930,32 @@ async def stats(interaction: discord.Interaction, link: str):
     await interaction.followup.send(view=GameView(data, detailed=True))
 
 
+@app_commands.command(name="contact", description="Send a game to the scouts (only works in my DMs)")
+@app_commands.describe(link="The Roblox game link")
+@app_commands.allowed_contexts(guilds=False, dms=True, private_channels=False)
+@app_commands.checks.cooldown(1, 30.0)  # per user: stops clients from flooding the admin's DMs
+async def contact_command(interaction: discord.Interaction, link: str):
+    if interaction.guild is not None:  # belt and braces: the allowed_contexts above already hides it in servers
+        return await interaction.response.send_message("This command only works in my DMs.", ephemeral=True)
+    await interaction.response.defer(ephemeral=True)
+    try:
+        data = await fetch_game_data(link, with_links=True, thumbs=THUMBNAILS)
+    except GameStatsError as e:
+        return await interaction.followup.send(str(e), ephemeral=True)
+    view = GameView(data, detailed=True)
+    view.add_item(discord.ui.Container(discord.ui.ActionRow(discord.ui.Button(
+        style=discord.ButtonStyle.link, label="DISCORD [User]", url=f"https://discord.com/users/{interaction.user.id}",
+        emoji=get_emoji("discord"),
+    ))))
+    try:
+        admin = interaction.client.get_user(ADMIN_ID) or await interaction.client.fetch_user(ADMIN_ID)
+        await admin.send(view=view, allowed_mentions=discord.AllowedMentions.none())
+    except discord.HTTPException:
+        traceback.print_exc()
+        return await interaction.followup.send("I couldn't deliver that right now, please try again later.", ephemeral=True)
+    await interaction.followup.send("Sent! You'll be contacted soon.", ephemeral=True)
+
+
 @app_commands.command(name="feedscan", description="Run a game feed scan now (admin only)")
 @app_commands.describe(post="Actually post the matches (default: just show what it found)")
 @admin_only()
@@ -1942,7 +1970,7 @@ async def feedscan(interaction: discord.Interaction, post: bool = False):
 
 
 def register(bot):
-    for cmd in (stats, feedscan, search_command, watch_command, unwatch_command, watchlist_command, alarm_command, alarms_command,
+    for cmd in (stats, contact_command, feedscan, search_command, watch_command, unwatch_command, watchlist_command, alarm_command, alarms_command,
                 remind_command, reminders_command, remind_on_discord_command, discord_reminders_command):
         bot.tree.add_command(cmd)
 

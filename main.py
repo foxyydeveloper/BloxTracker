@@ -2,7 +2,7 @@
 
     main.py      the bot, startup / shutdown, error handling, /ping
     database.py  SQLite storage and queries
-    feeds.py     settings, Roblox client, game cards, auto feed, /search /watch /alarm /stats /feedscan
+    feeds.py     settings, Roblox client, game cards, auto feed, /search /watch /alarm /stats /contact /feedscan
     graphs.py    /ccu-graph (CCU history chart with 1d / 7d growth)
     tickets.py   /submit-game /remove-game /transcript /log and the transcript renderer
 """
@@ -32,9 +32,11 @@ async def _lag_watchdog():
 
 
 class RoleLockedTree(app_commands.CommandTree):
-    """Every slash command goes through this check: only members with SCOUT_ROLE_ID (and the admin) get in."""
+    """Every slash command goes through this check: only members with SCOUT_ROLE_ID (and the admin) get in, except feeds.PUBLIC_COMMANDS (/contact)."""
 
     async def interaction_check(self, interaction: discord.Interaction) -> bool:
+        if interaction.command is not None and interaction.command.name in feeds.PUBLIC_COMMANDS:
+            return True  # /contact is for clients (it only works in the bot's DMs)
         if feeds.is_scout(interaction.user):
             return True
         raise app_commands.CheckFailure("Only members with the scout role can use this bot.")
