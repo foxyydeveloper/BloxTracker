@@ -46,20 +46,17 @@ STAFF_ROLE_ID = 1573289357123784835  # role that can see and close every ticket 
 #   "ccu" / "visits" / "days_old": (min, max), inclusive      "keywords": game name contains ANY (+1 works too)
 # A game is only ever posted if it has a Discord link on the GAME or its GROUP.
 FEEDS = [
-    {"channel_id": 1575356043418927175, "ccu": (400, 3000), "visits": (0, 2000000), "keywords": ["anime", "+1"], "days_old": (0, 60)},
-    {"channel_id": 1575363970423070842, "ccu": (20, 100), "visits": (0, 100000), "days_old": (0, 30)},
     {"channel_id": 1575364097476927619, "ccu": (100, 500), "visits": (0, 1500000), "days_old": (0, 30)},
     {"channel_id": 1575364134185336872, "ccu": (500, 5000), "visits": (0, 3000000), "days_old": (0, 60)},
     {"channel_id": 1575364167278399588, "ccu": (5000, 10000), "visits": (0, 10000000), "days_old": (0, 60)},
-    {"channel_id": 1575369547190378526, "ccu": (400, 10000), "visits": (0, 2000000), "days_old": (0, 60)},
-    {"channel_id": 1575391928244117564, "ccu": (50, 1500), "visits": (20000, 1000000), "days_old": (0, 60)},
 ]
 
 # Extra text under every game posted in a channel. <game_name> and <game_link> are filled in per game.
 PROMPTS = {
-    1575356043418927175: "``*Hey there! Nice to meet you! ^ ^\nI'm reaching out from MockyBird Studios, are you by any chance, open to selling full game or % equity shares of <game_name>?*\n\n**Game link:** <game_link>\n**Studio Portfolio:** https://www.mockbyrd.com/``",
-    1575391928244117564: "``*Hey there! Nice to meet you! ^ ^\nI'm reaching out from Adaptis, are you by any chance, open to selling full game or % equity shares of <game_name>?*\n\n**Game link:** <game_link>\n**Studio Portfolio:** https://adaptis.vc/``",
-}
+    1575364097476927619: "``*Hey there! Hope you're doing well!\nI'm reaching out from Evernight Studios, where we connect Game Owners with Game Studios regarding Game Acquisitions, by any chance, would you be interested into selling your full game or % equity shares of your game **'<game_name>'** maybe? ^ ^\nStudios we're connected to are, Ape Studios, Increates, Indigo VC, Creator Exchange, Misfits, Mockybird Studios! Feel free to ask any questions, I'd be happy to answer! 😄*\n**Game link:** <game_link>``",
+    1575364134185336872: "``*Hey there! Hope you're doing well!\nI'm reaching out from Evernight Studios, where we connect Game Owners with Game Studios regarding Game Acquisitions, by any chance, would you be interested into selling your full game or % equity shares of your game **'<game_name>'** maybe? ^ ^\nStudios we're connected to are, Ape Studios, Increates, Indigo VC, Creator Exchange, Misfits, Mockybird Studios! Feel free to ask any questions, I'd be happy to answer! 😄*\n**Game link:** <game_link>``",
+    1575364167278399588: "``*Hey there! Hope you're doing well!\nI'm reaching out from Evernight Studios, where we connect Game Owners with Game Studios regarding Game Acquisitions, by any chance, would you be interested into selling your full game or % equity shares of your game **'<game_name>'** maybe? ^ ^\nStudios we're connected to are, Ape Studios, Increates, Indigo VC, Creator Exchange, Misfits, Mockybird Studios! Feel free to ask any questions, I'd be happy to answer! 😄*\n**Game link:** <game_link>``",
+    }
 
 # --- /search
 MAX_LIMIT = 100  # most games one /search can return
