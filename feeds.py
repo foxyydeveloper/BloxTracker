@@ -15,6 +15,7 @@ well) and a 429 pauses that whole API, so one limit hit can't snowball. Scans ar
 """
 
 import asyncio
+import contextvars
 import itertools
 import math
 import os
@@ -266,6 +267,9 @@ def warn(msg: str):
     LAST_WARNINGS.append(msg)
 
 
+_FAST: contextvars.ContextVar = contextvars.ContextVar("roblox_fast", default=False)  # True inside user commands
+
+
 class _Gate:
     """Adaptive pacing for one Roblox API: requests per second, evenly spaced, never in bursts.
     Speeds up while requests succeed; on a 429 it halves, remembers 70% of the old speed as 'safe', and
@@ -280,6 +284,11 @@ class _Gate:
         return max(0.0, self._blocked_until - time.monotonic())
 
     async def wait(self):
+        if _FAST.get():  # a person is waiting on this: skip the line the background scans build up
+            while (now := time.monotonic()) < self._blocked_until:
+                await asyncio.sleep(self._blocked_until - now)
+            self._next = max(self._next, now) + 1 / self.rate  # still counts toward the speed limit
+            return
         while True:
             now = time.monotonic()
             if now < self._blocked_until:
@@ -336,7 +345,7 @@ def get_session() -> aiohttp.ClientSession:
     if _session is None or _session.closed:
         _session = aiohttp.ClientSession(
             timeout=aiohttp.ClientTimeout(total=REQUEST_TIMEOUT),
-            connector=aiohttp.TCPConnector(limit=40, ttl_dns_cache=300),
+            connector=aiohttp.TCPConnector(limit=100, ttl_dns_cache=600),
             cookie_jar=aiohttp.DummyCookieJar(),
         )
     return _session
@@ -696,6 +705,7 @@ def _game_data(game: dict, vote_map: dict, icon_map: dict, thumb_map: dict, link
 
 async def fetch_game_data(link: str, with_links: bool = False, thumbs: int = 0) -> dict:
     """Everything a game card needs for one Roblox game link."""
+    _FAST.set(True)  # only commands call this (the feed uses build_game_data_batch), so go to the front of the line
     match = PLACE_RE.search(link)
     if not match:
         raise GameStatsError("That doesn't look like a valid Roblox game link.")
@@ -802,7 +812,7 @@ def fill_prompt(prompt: str, game: dict) -> str:
 class GameView(discord.ui.LayoutView):
     """The game card used by /stats, /log, /search and the feed (Components V2): info, stats, images, links.
     image_names are attachments sent with the message (the game's own screenshots follow them).
-    detailed=True adds creator, price and max players."""
+    detailed=True adds creator and max players."""
 
     def __init__(self, data: dict, image_names: list = (), detailed: bool = False, prompt: str = ""):
         super().__init__()
@@ -830,8 +840,7 @@ class GameView(discord.ui.LayoutView):
         if growth and any(x is not None for x in growth):
             stats.append(f"**CCU Growth:** 1d {fmt_growth(growth[0])} • 7d {fmt_growth(growth[1])}")
         if detailed:
-            price = game.get("price")
-            stats += [f"**Max Players:** {game.get('maxPlayers', 'N/A')}", f"**Price:** {f'{price:,} Robux' if price else 'Free'}"]
+            stats.append(f"**Max Players:** {game.get('maxPlayers', 'N/A')}")
         stats += [f"**Created on:** {_ts(game.get('created'))}", f"**Updated on:** {_ts(game.get('updated'))}"]
         self.add_item(discord.ui.Container(discord.ui.TextDisplay("\n".join(stats))))
 
@@ -1930,23 +1939,95 @@ async def stats(interaction: discord.Interaction, link: str):
     await interaction.followup.send(view=GameView(data, detailed=True))
 
 
+ID_RE = re.compile(r"<@!?(\d{15,20})>|(\d{15,20})")
+
+
+class GCLinkModal(discord.ui.Modal, title="Send the group chat link"):
+    link = discord.ui.TextInput(label="GC link", placeholder="https://discord.gg/...", style=discord.TextStyle.short, max_length=300)
+
+    def __init__(self, client_id: int):
+        super().__init__()
+        self.client_id = client_id
+
+    async def on_submit(self, interaction: discord.Interaction):
+        url = self.link.value.strip()
+        if not re.fullmatch(r"https?://\S+", url):
+            return await interaction.response.send_message("That doesn't look like a link (it must start with https://).", ephemeral=True)
+        await interaction.response.defer(ephemeral=True)
+        try:
+            client = interaction.client.get_user(self.client_id) or await interaction.client.fetch_user(self.client_id)
+            await client.send(f"✅ Great news! We'd like to proceed with your game.\nJoin the group chat here: {url}")
+        except discord.HTTPException:
+            traceback.print_exc()
+            return await interaction.followup.send("I couldn't DM that client (their DMs may be closed).", ephemeral=True)
+        await interaction.followup.send(f"✅ Sent the GC link to <@{self.client_id}>.", ephemeral=True)
+
+    async def on_error(self, interaction: discord.Interaction, error: Exception):
+        traceback.print_exception(type(error), error, error.__traceback__)
+        send = interaction.followup.send if interaction.response.is_done() else interaction.response.send_message
+        await send("Something went wrong. Check the bot console.", ephemeral=True)
+
+
+class ProceedButton(discord.ui.DynamicItem[discord.ui.Button], template=r"contact:proceed:(?P<client>\d+)"):
+    """The Proceed button on /contact cards. Survives restarts: the custom_id carries the client's user id."""
+
+    def __init__(self, client_id):
+        super().__init__(discord.ui.Button(
+            style=discord.ButtonStyle.success, label="Proceed", emoji="✅", custom_id=f"contact:proceed:{client_id}"
+        ))
+        self.client_id = int(client_id)
+
+    @classmethod
+    async def from_custom_id(cls, interaction: discord.Interaction, item: discord.ui.Button, match):
+        return cls(match["client"])
+
+    async def interaction_check(self, interaction: discord.Interaction) -> bool:
+        if is_admin(interaction.user.id):
+            return True
+        await interaction.response.send_message("Only the admin can use this button.", ephemeral=True)
+        return False
+
+    async def callback(self, interaction: discord.Interaction):
+        await interaction.response.send_modal(GCLinkModal(self.client_id))  # the modal must open within 3s, so nothing slow here
+
+
 @app_commands.command(name="contact", description="Send a game to the scouts (only works in my DMs)")
-@app_commands.describe(link="The Roblox game link")
+@app_commands.describe(link="The Roblox game link", scout_id="The Discord User ID of the scout you are dealing with")
 @app_commands.allowed_contexts(guilds=False, dms=True, private_channels=False)
 @app_commands.checks.cooldown(1, 30.0)  # per user: stops clients from flooding the admin's DMs
-async def contact_command(interaction: discord.Interaction, link: str):
+async def contact_command(interaction: discord.Interaction, link: str, scout_id: str):
     if interaction.guild is not None:  # belt and braces: the allowed_contexts above already hides it in servers
         return await interaction.response.send_message("This command only works in my DMs.", ephemeral=True)
+    if not (m := ID_RE.fullmatch(scout_id.strip())):
+        return await interaction.response.send_message(
+            "That isn't a valid Discord User ID. It's a 17-20 digit number: turn on Developer Mode, right click the scout, **Copy User ID**.",
+            ephemeral=True,
+        )
+    sid = int(m.group(1) or m.group(2))
     await interaction.response.defer(ephemeral=True)
+    game_task = asyncio.create_task(fetch_game_data(link, with_links=True, thumbs=THUMBNAILS))  # loads while the scout is looked up
     try:
-        data = await fetch_game_data(link, with_links=True, thumbs=THUMBNAILS)
+        scout = interaction.client.get_user(sid) or await interaction.client.fetch_user(sid)
+    except discord.HTTPException:
+        scout = None
+    if scout is None:
+        game_task.cancel()
+        return await interaction.followup.send("I couldn't find a Discord user with that ID, please check it.", ephemeral=True)
+    try:
+        data = await game_task
     except GameStatsError as e:
         return await interaction.followup.send(str(e), ephemeral=True)
     view = GameView(data, detailed=True)
-    view.add_item(discord.ui.Container(discord.ui.ActionRow(discord.ui.Button(
-        style=discord.ButtonStyle.link, label="DISCORD [User]", url=f"https://discord.com/users/{interaction.user.id}",
-        emoji=get_emoji("discord"),
-    ))))
+    view.add_item(discord.ui.Container(
+        discord.ui.TextDisplay(f"**Scout:** <@{sid}> (`{sid}`)\n**Client:** <@{interaction.user.id}> (`{interaction.user.id}`)"),
+        discord.ui.ActionRow(
+            discord.ui.Button(
+                style=discord.ButtonStyle.link, label="DISCORD [User]", url=f"https://discord.com/users/{interaction.user.id}",
+                emoji=get_emoji("discord"),
+            ),
+            ProceedButton(interaction.user.id),
+        ),
+    ))
     try:
         admin = interaction.client.get_user(ADMIN_ID) or await interaction.client.fetch_user(ADMIN_ID)
         await admin.send(view=view, allowed_mentions=discord.AllowedMentions.none())
@@ -1970,6 +2051,7 @@ async def feedscan(interaction: discord.Interaction, post: bool = False):
 
 
 def register(bot):
+    bot.add_dynamic_items(ProceedButton)  # keeps Proceed buttons working after a restart
     for cmd in (stats, contact_command, feedscan, search_command, watch_command, unwatch_command, watchlist_command, alarm_command, alarms_command,
                 remind_command, reminders_command, remind_on_discord_command, discord_reminders_command):
         bot.tree.add_command(cmd)

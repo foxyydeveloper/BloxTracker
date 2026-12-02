@@ -139,7 +139,8 @@ def _connect():
     conn.execute("PRAGMA journal_mode=WAL")
     conn.execute("PRAGMA synchronous=NORMAL")
     conn.execute("PRAGMA temp_store=MEMORY")
-    conn.execute("PRAGMA cache_size=-32768")  # 32 MB page cache
+    conn.execute("PRAGMA cache_size=-131072")  # 128 MB page cache (plenty of RAM)
+    conn.execute("PRAGMA mmap_size=268435456")  # read the file straight from memory
     conn.executescript(SCHEMA)
     conn.commit()
     return conn
