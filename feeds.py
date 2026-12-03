@@ -1,4 +1,4 @@
-"""Everything Roblox-facing: settings, the Roblox client, game cards, the auto feed, /search, /watch and /alarm.
+"""Everything Roblox-facing: settings, the Roblox client, game cards, the auto feed, /search, /watch (with CCU alarms) and /remind.
 
 Layout of this file
     1. SETTINGS         IDs, feed channels, prompts          <- the part you edit
@@ -7,7 +7,7 @@ Layout of this file
     4. Discovery        chart sorts + keyword searches (shared by the feed and /search)
     5. Feed             scan -> match -> Discord check -> post
     6. /search
-    7. /watch, /alarm   CCU history and alerts
+    7. /watch           CCU history and alarms
     8. /stats, /feedscan, register(), start()
 
 Rate limits: every Roblox API has its own adaptive speed limit (halves on a 429, creeps up while all is
@@ -69,9 +69,9 @@ SEARCH_COOLDOWN = 30  # seconds, per user
 MAX_KEYWORDS = 5
 SEND_DELAY = 0.25  # seconds between result cards
 
-# --- /watch and /alarm
+# --- /watch
 WATCH_INTERVAL = 15 * 60  # CCU is sampled at :00 :15 :30 :45 (and alarms checked)
-MAX_WATCHES = 300
+MAX_WATCHES = 300  # games ONE person can watch
 MAX_ALARMS_PER_USER = 10
 MAX_REMINDERS_PER_USER = 25
 MAX_REMIND_HOURS = 720  # 30 days
@@ -185,8 +185,10 @@ def is_admin(user_id: int) -> bool:
 
 
 def is_scout(user) -> bool:
-    if not SCOUT_ROLE_ID or is_admin(user.id):
+    if is_admin(user.id):
         return True
+    if not SCOUT_ROLE_ID:  # no role configured: only the admin gets in (never "everyone")
+        return False
     return isinstance(user, discord.Member) and user.get_role(SCOUT_ROLE_ID) is not None
 
 
@@ -1513,7 +1515,7 @@ async def search_command(
         await asyncio.sleep(SEND_DELAY)
 
 
-# ============================================================ 7. /watch and /alarm
+# ============================================================ 7. /watch (and its alarms)
 # Every WATCH_INTERVAL the CCU of all watched games is saved (one request per 50 games) and alarms are checked.
 
 SPARK = "▁▂▃▄▅▆▇█"
@@ -1540,15 +1542,15 @@ def _chunks(lines: list, limit: int = 1900) -> list:
     return out + ([cur] if cur else [])
 
 
-async def sample_watched(bot):
-    """Saves the CCU of every watched game, then fires any alarm whose condition is met."""
+async def sample_watched(bot, slot: int):
+    """Saves the CCU of every watched game at `slot` (the exact :00 :15 :30 :45 mark, even if the fetch takes a while),
+    then fires any alarm whose condition is met."""
     rows = await db.watches()
     if not rows:
         return
     games = await fetch_game_details([w["uid"] for w in rows])
-    now = int(time.time())
     ccu = {g["id"]: g.get("playing", 0) for g in games}
-    await db.add_samples([(uid, now, c) for uid, c in ccu.items()])
+    await db.add_samples([(uid, slot, c) for uid, c in ccu.items()])
     await _fire_alarms(bot, ccu)
 
 
@@ -1581,8 +1583,9 @@ async def _watch_loop(bot):
     await bot.wait_until_ready()
     while True:
         await asyncio.sleep(WATCH_INTERVAL - time.time() % WATCH_INTERVAL)  # on the clock: :00 :15 :30 :45
+        slot = round(time.time() / WATCH_INTERVAL) * WATCH_INTERVAL  # the mark we just woke up for
         try:
-            await sample_watched(bot)
+            await sample_watched(bot, slot)
         except asyncio.CancelledError:
             raise
         except Exception:
@@ -1590,67 +1593,97 @@ async def _watch_loop(bot):
 
 
 async def _start_watching(game: dict, user_id: int) -> str:
-    """'added' | 'exists' | 'full'. A new game also gets its first sample right away."""
-    rows = await db.watches()
-    if known := next((w for w in rows if w["uid"] == game["id"]), None):
-        if known["added_by"] == 0:  # only auto-tracked so far: now it is this person's (and never auto-removed)
-            await db.claim_watch(game["id"], user_id)
-            return "added"
+    """'added' | 'exists' | 'full'. Watching is per person; the game's CCU is saved once for everyone."""
+    if await db.is_watching(game["id"], user_id):
         return "exists"
-    if sum(1 for w in rows if w["added_by"] != 0) >= MAX_WATCHES:  # auto-tracked games don't count
+    if await db.user_watch_count(user_id) >= MAX_WATCHES:
         return "full"
-    await db.add_watch(game["id"], game.get("name") or "Unknown", game["rootPlaceId"], user_id)
-    await db.add_samples([(game["id"], int(time.time()), game.get("playing", 0))])
+    if await db.watch(game["id"]) is None:  # nobody tracks it yet: save its first sample right away
+        await db.add_watch(game["id"], game.get("name") or "Unknown", game["rootPlaceId"], user_id)
+        await db.add_samples([(game["id"], db.slot_of(time.time()), game.get("playing", 0))])
+    await db.add_watcher(game["id"], user_id)
     return "added"
 
 
-@app_commands.command(name="watch", description="Track a game's CCU (saved every 15 minutes)")
-@app_commands.describe(link="The Roblox game link")
+@app_commands.command(name="watch", description="Track a game's CCU (saved every 15 minutes), optionally with a CCU alarm")
+@app_commands.describe(
+    link="The Roblox game link", ccu="(Optional) Ping me when the CCU reaches this number",
+    direction="Alarm when CCU goes above (default) or below the number",
+)
+@app_commands.choices(direction=[app_commands.Choice(name="above", value="above"), app_commands.Choice(name="below", value="below")])
 @app_commands.checks.cooldown(1, 5.0)
 @scouts_only()
-async def watch_command(interaction: discord.Interaction, link: str):
+async def watch_command(
+    interaction: discord.Interaction,
+    link: str,
+    ccu: Optional[app_commands.Range[int, 0, 10_000_000]] = None,
+    direction: Optional[app_commands.Choice[str]] = None,
+):
     await interaction.response.defer(ephemeral=True)
+    user_id = interaction.user.id
     try:
         game = (await fetch_game_data(link))["game"]
     except GameStatsError as e:
         return await interaction.followup.send(str(e), ephemeral=True)
-    name = discord.utils.escape_markdown(game.get("name") or "Unknown")
-    result = await _start_watching(game, interaction.user.id)
-    text = {
-        "added": f"👀 Now watching **{name}** ({game.get('playing', 0):,} CCU right now). Its CCU is saved every "
-                 f"{WATCH_INTERVAL // 60} minutes for {db.SAMPLE_KEEP // 86400} days. See it with `/watchlist`, get pinged with `/alarm`.",
-        "exists": f"Already watching **{name}** ({game.get('playing', 0):,} CCU right now). See it with `/watchlist`.",
-        "full": f"The watch list is full ({MAX_WATCHES} games). Remove one with `/unwatch` first.",
-    }[result]
-    await interaction.followup.send(text, ephemeral=True)
+    now_ccu, name = game.get("playing", 0), discord.utils.escape_markdown(game.get("name") or "Unknown")
+    above = direction is None or direction.value == "above"
+    if ccu is not None:
+        if (now_ccu >= ccu) if above else (now_ccu <= ccu):
+            return await interaction.followup.send(
+                f"**{name}** is already {'above' if above else 'below'} {ccu:,} (it has {now_ccu:,} CCU right now).", ephemeral=True
+            )
+        others = [a for a in await db.alarms(user_id) if a["uid"] != game["id"]]  # a new alarm replaces your old one on this game
+        if len(others) >= MAX_ALARMS_PER_USER:
+            return await interaction.followup.send(
+                f"You already have {MAX_ALARMS_PER_USER} alarms on other games. Remove one with `/unwatch alarm_only:True`.", ephemeral=True
+            )
+    result = await _start_watching(game, user_id)
+    if result == "full":
+        return await interaction.followup.send(f"You're already watching {MAX_WATCHES} games. Remove one with `/unwatch` first.", ephemeral=True)
+    lines = [
+        f"👀 Now watching **{name}** ({now_ccu:,} CCU right now). Its CCU is saved every {WATCH_INTERVAL // 60} minutes "
+        f"for {db.SAMPLE_KEEP // 86400} days. See your games with `/watchlist`."
+        if result == "added" else f"Already watching **{name}** ({now_ccu:,} CCU right now). See it with `/watchlist`."
+    ]
+    if ccu is not None:
+        await db.delete_user_alarms(game["id"], user_id)
+        await db.add_alarm(game["id"], user_id, interaction.channel_id, above, ccu)
+        lines.append(
+            f"⏰ I'll ping you in this channel when it goes {'above' if above else 'below'} **{ccu:,}** CCU "
+            f"(checked every {WATCH_INTERVAL // 60} minutes, the alarm fires once)."
+        )
+    await interaction.followup.send("\n".join(lines), ephemeral=True)
 
 
-@app_commands.command(name="unwatch", description="Stop watching a game (its saved CCU and alarms are deleted)")
-@app_commands.describe(game="Pick from the list")
+@app_commands.command(name="unwatch", description="Stop watching a game (or just remove its alarm)")
+@app_commands.describe(game="Pick from your watched games", alarm_only="Keep watching, only remove the CCU alarm")
 @scouts_only()
-async def unwatch_command(interaction: discord.Interaction, game: str):
-    removed = await db.remove_watch(game) if game.isdigit() else False
-    await interaction.response.send_message(
-        "🗑️ Stopped watching it, and deleted its saved CCU and alarms." if removed else "That game isn't on the watch list.",
-        ephemeral=True,
-    )
+async def unwatch_command(interaction: discord.Interaction, game: str, alarm_only: bool = False):
+    user_id = interaction.user.id
+    if not (game.isdigit() and len(game) <= 18):  # 18 digits always fit SQLite's integer range
+        return await interaction.response.send_message("Pick a game from the list.", ephemeral=True)
+    if alarm_only:
+        done = await db.delete_user_alarms(game, user_id)
+        text = "🗑️ Alarm removed, you're still watching the game." if done else "You have no alarm on that game."
+    elif await db.unwatch(game, user_id):
+        text = "🗑️ Stopped watching it (and removed your alarm on it)."
+    else:
+        text = "You're not watching that game."
+    await interaction.response.send_message(text, ephemeral=True)
 
 
-@app_commands.command(name="watchlist", description="Show watched games: CCU now, peak and a 24h graph")
+@app_commands.command(name="watchlist", description="Show the games you watch: CCU now, peak and a 24h graph")
 @app_commands.describe(game="(Optional) Show one game in detail")
 @scouts_only()
 async def watchlist_command(interaction: discord.Interaction, game: Optional[str] = None):
     await interaction.response.defer(ephemeral=True)
-    now = int(time.time())
-    rows = await db.watches()
-    auto = sum(1 for w in rows if w["added_by"] == 0)
+    now, user_id = int(time.time()), interaction.user.id
+    rows = await db.user_watches(user_id)
     if game is not None:
         rows = [w for w in rows if str(w["uid"]) == game]
-    else:  # the auto-tracked games (30+ CCU) would flood the list: they are reachable by name or with /ccu-graph
-        rows = [w for w in rows if w["added_by"] != 0]
     if not rows:
-        hint = f" ({auto:,} games are auto-tracked, graph one with `/ccu-graph`.)" if auto else ""
-        return await interaction.followup.send("Nothing watched yet. Start with `/watch`." + hint, ephemeral=True)
+        return await interaction.followup.send("You're not watching any games yet. Start with `/watch`. (`/ccu-graph` works for any game link.)", ephemeral=True)
+    alarm_of = {a["uid"]: a for a in await db.alarms(user_id)}
     samples = await db.samples_since(now - 8 * 86400, [w["uid"] for w in rows])
     lines = []
     for w in rows:
@@ -1660,80 +1693,24 @@ async def watchlist_command(interaction: discord.Interaction, game: Optional[str
         g1, g7 = growth_from_samples(history, now)
         growth = f"1d {fmt_growth(g1)} · 7d {fmt_growth(g7)}"
         title = f"**{discord.utils.escape_markdown(w['name'])}**"
+        a = alarm_of.get(w["uid"])
+        alarm = f"⏰ {'above' if a['above'] else 'below'} {a['threshold']:,}" if a else None
         if not week:
-            lines.append(f"{title} · waiting for the first sample")
+            lines.append(f"{title} · waiting for the first sample" + (f" · {alarm}" if alarm else ""))
         elif game is None:
-            lines.append(f"{title} · **{week[-1][1]:,}** now · {growth} · 24h peak {max(day or [week[-1][1]]):,} · `{sparkline(day)}`")
+            lines.append(
+                f"{title} · **{week[-1][1]:,}** now · {growth} · 24h peak {max(day or [week[-1][1]]):,} · `{sparkline(day)}`"
+                + (f" · {alarm}" if alarm else "")
+            )
         else:
             vals, day = [c for _, c in week], day or [week[-1][1]]
             lines += [
                 title, f"**Now:** {week[-1][1]:,} CCU (<t:{week[-1][0]}:R>)", f"**Growth:** {growth}",
                 f"**24h:** peak {max(day):,} · low {min(day):,} · avg {sum(day) // len(day):,}\n`{sparkline(day, 24)}`",
                 f"**{len(vals)} samples ({(week[-1][0] - week[0][0]) / 86400:.1f} days):** peak {max(vals):,} · low {min(vals):,}\n`{sparkline(vals, 24)}`",
-            ]
-    if game is None and auto:
-        lines.append(f"-# + {auto:,} auto-tracked games at or above {db.AUTO_TRACK_MIN_CCU} CCU. Graph any of them with `/ccu-graph`.")
+            ] + ([f"**Alarm:** {alarm}"] if alarm else [])
     for chunk in _chunks(lines):
         await interaction.followup.send(chunk, ephemeral=True)
-
-
-@app_commands.command(name="alarm", description="Get pinged when a game's CCU goes above or below a number")
-@app_commands.describe(link="The Roblox game link", ccu="The CCU to be alerted at", direction="Alert when CCU goes above (default) or below it")
-@app_commands.choices(direction=[app_commands.Choice(name="above", value="above"), app_commands.Choice(name="below", value="below")])
-@app_commands.checks.cooldown(1, 5.0)
-@scouts_only()
-async def alarm_command(
-    interaction: discord.Interaction,
-    link: str,
-    ccu: app_commands.Range[int, 0, 10_000_000],
-    direction: Optional[app_commands.Choice[str]] = None,
-):
-    await interaction.response.defer(ephemeral=True)
-    above = direction is None or direction.value == "above"
-    try:
-        game = (await fetch_game_data(link))["game"]
-    except GameStatsError as e:
-        return await interaction.followup.send(str(e), ephemeral=True)
-    now_ccu, name = game.get("playing", 0), discord.utils.escape_markdown(game.get("name") or "Unknown")
-    if (now_ccu >= ccu) if above else (now_ccu <= ccu):
-        return await interaction.followup.send(
-            f"**{name}** is already {'above' if above else 'below'} {ccu:,} (it has {now_ccu:,} CCU right now).", ephemeral=True
-        )
-    if len(await db.alarms(interaction.user.id)) >= MAX_ALARMS_PER_USER:
-        return await interaction.followup.send(f"You already have {MAX_ALARMS_PER_USER} alarms. Cancel one with `/alarms`.", ephemeral=True)
-    if await _start_watching(game, interaction.user.id) == "full":  # an alarm needs the game on the watch list
-        return await interaction.followup.send(f"The watch list is full ({MAX_WATCHES} games), so I can't add this game.", ephemeral=True)
-    alarm_id = await db.add_alarm(game["id"], interaction.user.id, interaction.channel_id, above, ccu)
-    await interaction.followup.send(
-        f"⏰ Alarm **#{alarm_id}** set: I'll ping you in this channel when **{name}** goes {'above' if above else 'below'} "
-        f"**{ccu:,}** CCU (now {now_ccu:,}). I check every {WATCH_INTERVAL // 60} minutes, and each alarm fires once.",
-        ephemeral=True,
-    )
-
-
-@app_commands.command(name="alarms", description="List your CCU alarms, or cancel one")
-@app_commands.describe(cancel="The alarm number to cancel")
-@scouts_only()
-async def alarms_command(interaction: discord.Interaction, cancel: Optional[int] = None):
-    user = interaction.user
-    if cancel is not None:
-        done = await db.delete_alarms([cancel], None if is_admin(user.id) else user.id)
-        return await interaction.response.send_message(
-            f"🗑️ Alarm #{cancel} cancelled." if done else f"You have no alarm #{cancel}.", ephemeral=True
-        )
-    rows = await db.alarms(user.id)
-    if not rows:
-        return await interaction.response.send_message("You have no alarms. Set one with `/alarm`.", ephemeral=True)
-    latest = {
-        uid: s[-1][1]
-        for uid, s in (await db.samples_since(int(time.time()) - 3 * WATCH_INTERVAL, [a["uid"] for a in rows])).items() if s
-    }
-    lines = [
-        f"**#{a['id']}** · {discord.utils.escape_markdown(a['name'])} · {'above' if a['above'] else 'below'} {a['threshold']:,}"
-        + (f" (now {latest[a['uid']]:,})" if a["uid"] in latest else "")
-        for a in rows
-    ]
-    await interaction.response.send_message("\n".join(lines) + "\nCancel one with `/alarms cancel:<number>`.", ephemeral=True)
 
 
 # ---- /remind: "ping me in X hours Y minutes with this message"
@@ -1802,17 +1779,11 @@ async def reminders_command(interaction: discord.Interaction, cancel: Optional[i
 
 
 @watchlist_command.autocomplete("game")
-async def _watched_games(interaction: discord.Interaction, current: str):
-    if not is_scout(interaction.user):
-        return []
-    return [app_commands.Choice(name=w["name"][:100], value=str(w["uid"])) for w in await db.find_watches(current)]
-
-
 @unwatch_command.autocomplete("game")
-async def _manual_watches(interaction: discord.Interaction, current: str):
+async def _my_watched_games(interaction: discord.Interaction, current: str):
     if not is_scout(interaction.user):
         return []
-    return [app_commands.Choice(name=w["name"][:100], value=str(w["uid"])) for w in await db.find_watches(current, manual_only=True)]
+    return [app_commands.Choice(name=w["name"][:100], value=str(w["uid"])) for w in await db.find_user_watches(interaction.user.id, current)]
 
 
 # ---- /remind-on-discord: "ping me when this game links a Discord". Checked by the feed loop.
@@ -1960,7 +1931,7 @@ async def feedscan(interaction: discord.Interaction, post: bool = False):
 
 
 def register(bot):
-    for cmd in (stats, feedscan, search_command, watch_command, unwatch_command, watchlist_command, alarm_command, alarms_command,
+    for cmd in (stats, feedscan, search_command, watch_command, unwatch_command, watchlist_command,
                 remind_command, reminders_command, remind_on_discord_command, discord_reminders_command):
         bot.tree.add_command(cmd)
 

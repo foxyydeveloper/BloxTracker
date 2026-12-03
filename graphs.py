@@ -6,7 +6,7 @@ History comes from the watch samples (every 15 minutes), so any watched or auto-
 import asyncio
 import math
 import time
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone, tzinfo
 from io import BytesIO
 from typing import Optional
 
@@ -29,6 +29,31 @@ GREEN, RED = (87, 242, 135), (237, 66, 69)
 PERIODS = [app_commands.Choice(name=n, value=v) for n, v in (("1 day", 1), ("3 days", 3), ("7 days", 7), ("14 days", 14))]
 
 
+# ---------------------------------------------------------------- time
+# Everything is drawn in IST (UTC+5:30). IST is a whole number of 15-minute steps away from UTC, so the
+# :00 :15 :30 :45 sample marks are the same instants in both.
+
+IST = timezone(timedelta(hours=5, minutes=30), "IST")
+TZ_NAME = "IST"
+
+
+def _ticks(t0: float, now: float, days: int, tz: tzinfo) -> list:
+    """[(epoch, label)] on clean LOCAL times (every 4h / 12h / day / 2 days), not odd minutes like 03:12."""
+    step_h = {1: 4, 3: 12, 7: 24}.get(days, 48)
+    cur = datetime.fromtimestamp(t0, tz).replace(tzinfo=None, minute=0, second=0, microsecond=0)  # local wall clock
+    cur = cur.replace(hour=cur.hour - cur.hour % step_h) if step_h < 24 else cur.replace(hour=0)
+    out = []
+    for _ in range(80):
+        t = cur.replace(tzinfo=tz).timestamp()  # wall time -> epoch, so daylight saving is respected
+        if t > now:
+            break
+        if t >= t0:
+            local = cur
+            out.append((t, local.strftime("%d %b" if local.hour == 0 or days > 4 else "%H:%M")))
+        cur += timedelta(hours=step_h)
+    return out
+
+
 def _short(v: float) -> str:
     if v >= 1_000_000:
         return f"{v / 1_000_000:.1f}M".replace(".0M", "M")
@@ -47,7 +72,7 @@ def _fit(text: str, f, max_w: float) -> str:
     return text + "..."
 
 
-def render_graph(name: str, samples: list, now: float, days: int, g1, g7) -> bytes:
+def render_graph(name: str, samples: list, now: float, days: int, g1, g7, tz: tzinfo = IST) -> bytes:
     """PNG bytes of the CCU line for the last `days` days. samples = [(epoch, ccu)] oldest first."""
     t0 = now - days * 86400
     pts = [(t, c) for t, c in samples if t >= t0]
@@ -77,9 +102,8 @@ def render_graph(name: str, samples: list, now: float, days: int, g1, g7) -> byt
         y = Y(v)
         d.line((L * S, y, (W - R) * S, y), fill=GRID, width=S)
         d.text(((L - 10) * S, y), _short(v), font=fy, fill=MUTED, anchor="rm")
-    for i in range(6):
-        t = t0 + (now - t0) * i / 5
-        label = datetime.fromtimestamp(t, timezone.utc).strftime("%H:%M" if days <= 1 else "%d %b %H:%M" if days <= 4 else "%d %b")
+    for t, label in _ticks(t0, now, days, tz):
+        d.line((X(t), T * S, X(t), (H - B) * S), fill=GRID, width=S)
         d.text((X(t), (H - B + 14) * S), label, font=fx, fill=MUTED, anchor="ma")
 
     # the line, broken wherever samples are missing for a while
@@ -132,7 +156,7 @@ def render_graph(name: str, samples: list, now: float, days: int, g1, g7) -> byt
     ft = font("bold", 28 * S)
     d.text((L * S, 20 * S), _fit(name, ft, right - L * S - 10 * S), font=ft, fill=WHITE, anchor="la")
     if vals:
-        summary = f"Now {vals[-1]:,} CCU  ·  peak {max(vals):,}  ·  low {min(vals):,}  ·  avg {sum(vals) // len(vals):,}  ·  last {days}d, UTC"
+        summary = f"Now {vals[-1]:,} CCU  ·  peak {max(vals):,}  ·  low {min(vals):,}  ·  avg {sum(vals) // len(vals):,}  ·  last {days}d, {TZ_NAME}"
     else:
         summary = f"No samples in the last {days}d yet (CCU is saved every 15 minutes)"
     d.text((L * S, 66 * S), summary, font=font("regular", 15 * S), fill=MUTED, anchor="la")
@@ -161,7 +185,7 @@ async def ccu_graph(
 
     days, text, watched = (period.value if period else 1), game.strip(), None
     if text.isdigit():
-        watched = await db.watch(int(text))
+        watched = await db.watch(int(text)) if len(text) <= 18 else None  # 18 digits always fit SQLite's integer range
     elif PLACE_RE.search(text):
         try:
             g = (await fetch_game_data(text))["game"]
@@ -175,7 +199,7 @@ async def ccu_graph(
                 f"👀 **{discord.utils.escape_markdown(g.get('name') or 'Unknown')}** wasn't tracked, so I started now. "
                 f"CCU is saved every {feeds.WATCH_INTERVAL // 60} minutes: run this again in a while."
             )
-    elif matches := await db.find_watches(text, 1):
+    elif matches := await db.find_user_watches(interaction.user.id, text, 1):
         watched = await db.watch(matches[0]["uid"])
     if watched is None:
         return await say("I'm not tracking that game. Paste its Roblox link, or pick one from the list.")
@@ -183,7 +207,7 @@ async def ccu_graph(
     now = int(time.time())
     samples = await db.samples_for(watched["uid"], now - max(days, 8) * 86400)  # 8 days back so 7d growth always works
     g1, g7 = growth_from_samples(samples, now)
-    png = await asyncio.to_thread(render_graph, watched["name"], samples, now, days, g1, g7)
+    png = await asyncio.to_thread(render_graph, watched["name"], samples, now, days, g1, g7, IST)
     name = discord.utils.escape_markdown(watched["name"])
     head = f"📈 **{name}**" + (f" · **{samples[-1][1]:,}** CCU now" if samples else "")
     await interaction.followup.send(
@@ -195,7 +219,7 @@ async def ccu_graph(
 async def _graph_games(interaction: discord.Interaction, current: str):
     if not feeds.is_scout(interaction.user):
         return []
-    return [app_commands.Choice(name=w["name"][:100], value=str(w["uid"])) for w in await db.find_watches(current)]
+    return [app_commands.Choice(name=w["name"][:100], value=str(w["uid"])) for w in await db.find_user_watches(interaction.user.id, current)]
 
 
 def register(bot):

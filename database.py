@@ -8,7 +8,7 @@ mirrored in memory and written through, so drawing a card or running a scan neve
     never          games too old / too visited for every feed
     posted         games already posted in each feed channel
     games          compact pool of recently seen games, filtered with SQL by /search
-    watches, samples, alarms    /watch CCU history and /alarm
+    watches, watchers, samples, alarms    /watch CCU history, who watches what, CCU alarms
     reminders      /remind
 
 Nothing in here imports discord or roblox code, so every other module can import it freely.
@@ -44,6 +44,7 @@ GROWTH_DAYS = (1, 7)
 GROWTH_TOL = (2 * 3600, 6 * 3600)  # how far from "exactly 1d / 7d ago" a saved sample may be
 POOL_CCU_SLACK = (0.6, 1.5)  # pool CCU may be minutes old: look at a wider CCU band, then re-check live
 
+CCU_HISTORY_RESET_ID = "2026-12-03"  # change this value to delete ALL saved CCU history once more on the next start (watches, alarms etc. stay)
 DATA_RESET_ID = "2026-12-03"  # change this value to wipe the database once more on the next start
 
 SCHEMA = """
@@ -68,6 +69,10 @@ CREATE INDEX IF NOT EXISTS posted_at ON posted(at);
 CREATE TABLE IF NOT EXISTS watches (
     uid INTEGER PRIMARY KEY, name TEXT NOT NULL, place_id INTEGER NOT NULL, added_by INTEGER NOT NULL,
     added_at INTEGER NOT NULL);
+CREATE TABLE IF NOT EXISTS watchers (
+    uid INTEGER NOT NULL, user_id INTEGER NOT NULL, PRIMARY KEY (uid, user_id)
+) WITHOUT ROWID;
+CREATE INDEX IF NOT EXISTS watchers_user ON watchers(user_id);
 CREATE TABLE IF NOT EXISTS samples (
     uid INTEGER NOT NULL, ts INTEGER NOT NULL, ccu INTEGER NOT NULL, PRIMARY KEY (uid, ts)
 ) WITHOUT ROWID;
@@ -153,8 +158,22 @@ def _connect():
     conn.execute("PRAGMA temp_store=MEMORY")
     conn.execute("PRAGMA cache_size=-131072")  # 128 MB page cache (plenty of RAM)
     conn.execute("PRAGMA mmap_size=268435456")  # read the file straight from memory
+    first_time = conn.execute("SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'watchers'").fetchone() is None
     conn.executescript(SCHEMA)
+    if first_time:  # games watched before per-person watching existed belong to the person who added them
+        conn.execute("INSERT OR IGNORE INTO watchers SELECT uid, added_by FROM watches WHERE added_by != 0")
     conn.commit()
+    row = conn.execute("SELECT value FROM meta WHERE key = 'ccu_history_reset'").fetchone()
+    if row is None or row[0] != CCU_HISTORY_RESET_ID:  # once: wipe all saved CCU history, keep every watch and alarm
+        gone = conn.execute("DELETE FROM samples").rowcount
+        conn.execute("UPDATE watches SET added_at = ? WHERE added_by = 0", (int(time.time()),))  # auto-tracked games get a fresh grace period
+        conn.execute("INSERT OR REPLACE INTO meta(key, value) VALUES('ccu_history_reset', ?)", (CCU_HISTORY_RESET_ID,))
+        conn.commit()
+        print(f"[db] CCU history reset: deleted {gone:,} saved samples")
+        try:  # hand the disk space back (harmless if it fails, e.g. no free space: the data is already gone)
+            conn.execute("VACUUM")
+        except sqlite3.Error as e:
+            print(f"[db] VACUUM skipped: {e!r}")
     return conn
 
 
@@ -440,7 +459,7 @@ async def search_pool(ccu: tuple, visits: tuple, days: Optional[tuple], keywords
     return [r["uid"] for r in rows]
 
 
-# ------------------------------------------------------------------ /watch and /alarm
+# ------------------------------------------------------------------ /watch (with its CCU alarms)
 
 
 async def add_watch(uid, name: str, place_id, user_id: int) -> bool:
@@ -450,18 +469,56 @@ async def add_watch(uid, name: str, place_id, user_id: int) -> bool:
     ))
 
 
-async def remove_watch(uid) -> bool:
-    """Stops watching and deletes the game's samples and alarms. Auto-tracked games (added_by = 0) can't be removed."""
+async def unwatch(uid, user_id: int) -> bool:
+    """Removes ONE person's watch (and their alarms on it). The game's saved CCU is only deleted when nobody
+    watches it any more. False if this person wasn't watching it."""
     uid = int(uid)
 
     def work(c):
-        if not c.execute("DELETE FROM watches WHERE uid = ? AND added_by != 0", (uid,)).rowcount:
+        if not c.execute("DELETE FROM watchers WHERE uid = ? AND user_id = ?", (uid, user_id)).rowcount:
             return 0
-        c.execute("DELETE FROM samples WHERE uid = ?", (uid,))
-        c.execute("DELETE FROM alarms WHERE uid = ?", (uid,))
+        c.execute("DELETE FROM alarms WHERE uid = ? AND user_id = ?", (uid, user_id))
+        if not c.execute("SELECT 1 FROM watchers WHERE uid = ?", (uid,)).fetchone():
+            c.execute("DELETE FROM watches WHERE uid = ?", (uid,))
+            c.execute("DELETE FROM samples WHERE uid = ?", (uid,))
+            c.execute("DELETE FROM alarms WHERE uid = ?", (uid,))
         return 1
 
     return bool(await transact(work))
+
+
+async def is_watching(uid, user_id: int) -> bool:
+    return bool(await query("SELECT 1 FROM watchers WHERE uid = ? AND user_id = ?", (int(uid), user_id)))
+
+
+async def add_watcher(uid, user_id: int):
+    """This person now watches the game. A game that was only auto-tracked becomes manual (never auto-removed)."""
+    def work(c):
+        c.execute("INSERT OR IGNORE INTO watchers VALUES (?, ?)", (int(uid), user_id))
+        c.execute("UPDATE watches SET added_by = ? WHERE uid = ? AND added_by = 0", (user_id, int(uid)))
+
+    await transact(work)
+
+
+async def user_watches(user_id: int) -> list:
+    return await query("SELECT w.* FROM watches w JOIN watchers r USING (uid) WHERE r.user_id = ? ORDER BY w.name", (user_id,))
+
+
+async def user_watch_count(user_id: int) -> int:
+    return (await query("SELECT COUNT(*) AS n FROM watchers WHERE user_id = ?", (user_id,)))[0]["n"]
+
+
+async def find_user_watches(user_id: int, text: str, limit: int = 25) -> list:
+    """Only the games THIS person watches (for the pick lists)."""
+    text = text.lower().strip()
+    return await query(
+        "SELECT w.uid, w.name FROM watches w JOIN watchers r USING (uid) WHERE r.user_id = ? "
+        "AND (? = '' OR instr(lower(w.name), ?) > 0) ORDER BY w.name LIMIT ?", (user_id, text, text, limit)
+    )
+
+
+async def delete_user_alarms(uid, user_id: int) -> int:
+    return await execute("DELETE FROM alarms WHERE uid = ? AND user_id = ?", (int(uid), user_id))
 
 
 async def watches() -> list:
@@ -474,6 +531,14 @@ async def find_watches(text: str, limit: int = 25, manual_only: bool = False) ->
         "SELECT uid, name FROM watches WHERE (? = '' OR instr(lower(name), ?) > 0) AND (? = 0 OR added_by != 0) "
         "ORDER BY (added_by = 0), name LIMIT ?", (text, text, int(manual_only), limit)
     )
+
+
+SLOT = 15 * 60  # samples sit exactly on :00 :15 :30 :45
+
+
+def slot_of(epoch: float) -> int:
+    """The 15-minute mark an epoch belongs to (rounded down)."""
+    return int(epoch) // SLOT * SLOT
 
 
 async def add_samples(rows):
@@ -577,7 +642,7 @@ async def auto_track(rows) -> int:
         known = {r[0] for r in c.execute("SELECT uid FROM watches")}
         new = list({r[0]: r for r in rows if r[0] not in known}.values())[:room]
         c.executemany("INSERT OR IGNORE INTO watches VALUES (?, ?, ?, 0, ?)", [(u, n, int(p), now) for u, n, p, _ in new])
-        c.executemany("INSERT OR REPLACE INTO samples VALUES (?, ?, ?)", [(u, now, ccu) for u, _, _, ccu in new])
+        c.executemany("INSERT OR REPLACE INTO samples VALUES (?, ?, ?)", [(u, slot_of(now), ccu) for u, _, _, ccu in new])
         return len(new)
 
     return await transact(work)
