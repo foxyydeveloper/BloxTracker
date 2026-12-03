@@ -53,13 +53,15 @@ class BloxBot(commands.Bot):
 
     async def setup_hook(self):
         await db.init(never_limits=(feeds.MAX_AGE_DAYS, feeds.MAX_VISITS))
-        try:  # sync once at startup: commands live in ONE guild only, the global list is emptied
+        try:  # commands live in ONE guild only; the global list is emptied so nothing shows up twice
             guild = discord.Object(feeds.GUILD_ID)
             self.tree.copy_global_to(guild=guild)
             self.tree.clear_commands(guild=None)
-            await self.tree.sync()  # empty global list: removes the old global commands (and DM ones)
+            await self.http.bulk_upsert_global_commands(self.application_id, [])  # delete every old global command
             synced = await self.tree.sync(guild=guild)
+            left = await self.tree.fetch_commands()  # what Discord still holds globally (should be 0)
             print(f"[startup] synced {len(synced)} commands to guild {feeds.GUILD_ID}: {', '.join(c.name for c in synced)}")
+            print(f"[startup] global commands left on Discord: {len(left)}")
         except Exception:  # a failed sync must not stop the bot from starting
             print("[startup] command sync FAILED (the old commands stay registered):")
             traceback.print_exc()
