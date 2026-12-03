@@ -540,6 +540,19 @@ async def find_watches(text: str, limit: int = 25, manual_only: bool = False) ->
     )
 
 
+async def find_graph_games(user_id: int, text: str, limit: int = 25) -> list:
+    """All tracked games (for /ccu-graph): this person's first, then by latest CCU."""
+    text = text.lower().strip()
+    return await query(
+        "SELECT w.uid, w.name FROM watches w "
+        "WHERE ? = '' OR instr(lower(w.name), ?) > 0 "
+        "ORDER BY EXISTS (SELECT 1 FROM watchers r WHERE r.uid = w.uid AND r.user_id = ?) DESC, "
+        "(SELECT s.ccu FROM samples s WHERE s.uid = w.uid ORDER BY s.ts DESC LIMIT 1) DESC "
+        "LIMIT ?",
+        (text, text, user_id, limit),
+    )
+
+
 SLOT = 15 * 60  # samples sit exactly on :00 :15 :30 :45
 
 

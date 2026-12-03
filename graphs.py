@@ -199,7 +199,7 @@ async def ccu_graph(
                 f"👀 **{discord.utils.escape_markdown(g.get('name') or 'Unknown')}** wasn't tracked, so I started now. "
                 f"CCU is saved every {feeds.WATCH_INTERVAL // 60} minutes: run this again in a while."
             )
-    elif matches := await db.find_user_watches(interaction.user.id, text, 1):
+    elif matches := await db.find_graph_games(interaction.user.id, text, 1):
         watched = await db.watch(matches[0]["uid"])
     if watched is None:
         return await say("I'm not tracking that game. Paste its Roblox link, or pick one from the list.")
@@ -219,7 +219,8 @@ async def ccu_graph(
 async def _graph_games(interaction: discord.Interaction, current: str):
     if not feeds.is_scout(interaction.user):
         return []
-    return [app_commands.Choice(name=w["name"][:100], value=str(w["uid"])) for w in await db.find_user_watches(interaction.user.id, current)]
+    return [app_commands.Choice(name=w["name"][:100], value=str(w["uid"]))
+            for w in await db.find_graph_games(interaction.user.id, current)]
 
 
 def register(bot):
