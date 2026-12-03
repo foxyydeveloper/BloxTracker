@@ -36,13 +36,15 @@ SAMPLE_KEEP = 14 * 86400  # /watch CCU samples
 NEVER_MAX = 300_000  # permanently rejected game ids kept
 STALE_SUBMISSION = 300  # a submission that never got a ticket (crash) stops blocking after this
 MAINTENANCE_SECONDS = 600
-AUTO_TRACK_MIN_CCU = 30  # games seen above this many players are tracked automatically
+AUTO_TRACK_MIN_CCU = 30  # games seen at or above this many players are tracked automatically
 AUTO_TRACK_GRACE = 3 * 86400  # an auto-tracked game that stays at/below the minimum this long is dropped
-MAX_AUTO_TRACK = 3000
+MAX_AUTO_TRACK = 20000
 DISCORD_REMIND_KEEP = 30 * 86400  # /remind-on-discord waits this long for a game to link a Discord
 GROWTH_DAYS = (1, 7)
 GROWTH_TOL = (2 * 3600, 6 * 3600)  # how far from "exactly 1d / 7d ago" a saved sample may be
 POOL_CCU_SLACK = (0.6, 1.5)  # pool CCU may be minutes old: look at a wider CCU band, then re-check live
+
+DATA_RESET_ID = "2026-12-03"  # change this value to wipe the database once more on the next start
 
 SCHEMA = """
 DROP TABLE IF EXISTS claims;  -- the old Messaged / claim system is gone
@@ -88,6 +90,8 @@ CREATE TABLE IF NOT EXISTS meta (key TEXT PRIMARY KEY, value TEXT);
 # ------------------------------------------------------------------ connection
 
 _conn: Optional[sqlite3.Connection] = None
+_rconn: Optional[sqlite3.Connection] = None  # second connection, reads only
+_rlock = threading.Lock()
 _lock = threading.Lock()  # one statement at a time; every call runs in a worker thread, never on the event loop
 
 
@@ -107,8 +111,16 @@ async def transact(fn):
     return await asyncio.to_thread(_in_txn, fn)
 
 
+def _read(sql, args):
+    with _rlock:
+        return [dict(r) for r in _rconn.execute(sql, args)]
+
+
 async def query(sql: str, args=()) -> list:
-    return await transact(lambda c: [dict(r) for r in c.execute(sql, args)])
+    """Reads use their own connection (WAL lets them run while the feed is writing), so commands never queue behind a scan."""
+    if _rconn is None:
+        return await transact(lambda c: [dict(r) for r in c.execute(sql, args)])
+    return await asyncio.to_thread(_read, sql, args)
 
 
 async def execute(sql: str, args=()) -> int:
@@ -146,12 +158,42 @@ def _connect():
     return conn
 
 
+def _connect_reader():
+    conn = sqlite3.connect(DB_PATH, check_same_thread=False)
+    conn.row_factory = sqlite3.Row
+    conn.execute("PRAGMA query_only=ON")
+    conn.execute("PRAGMA temp_store=MEMORY")
+    conn.execute("PRAGMA cache_size=-65536")
+    conn.execute("PRAGMA mmap_size=268435456")
+    return conn
+
+
+def _reset_once():
+    """Runs once per DATA_RESET_ID: the old database is MOVED aside (bot.db.backup-<time>), so a fresh one starts empty."""
+    marker = DB_PATH + ".reset-id"
+    try:
+        with open(marker) as f:
+            if f.read().strip() == DATA_RESET_ID:
+                return
+    except OSError:
+        pass
+    stamp = time.strftime("%Y%m%d-%H%M%S")
+    for suffix in ("", "-wal", "-shm"):
+        if os.path.exists(DB_PATH + suffix):
+            os.replace(DB_PATH + suffix, f"{DB_PATH}.backup-{stamp}{suffix}")
+            print(f"[db] reset: old data moved to {DB_PATH}.backup-{stamp}{suffix}")
+    with open(marker, "w") as f:
+        f.write(DATA_RESET_ID)
+
+
 async def init(never_limits: tuple = (float("inf"), float("inf"))):
     """Opens the database and loads the hot data into memory. never_limits = (max age days, max visits)
     of the feeds: the 'never' list is only trusted if those limits did not get wider since it was saved."""
-    global _conn
+    global _conn, _rconn
+    _reset_once()
     _conn = await asyncio.to_thread(_connect)
     await transact(_import_legacy)
+    _rconn = await asyncio.to_thread(_connect_reader)
     now = time.time()
 
     for r in await query("SELECT uid, found_at, links FROM discord_cache"):
@@ -214,6 +256,10 @@ def _import_legacy(conn):
 
 async def close():
     await flush()
+    global _rconn
+    if _rconn is not None:
+        await asyncio.to_thread(_rconn.close)
+        _rconn = None
     if _conn is not None:
         await asyncio.to_thread(_conn.close)
 
@@ -543,7 +589,7 @@ def _prune_tracking(c, now: int):
     since = now - AUTO_TRACK_GRACE
     dead = [r[0] for r in c.execute(
         "SELECT w.uid FROM watches w WHERE w.added_by = 0 AND w.added_at < ? AND NOT EXISTS "
-        "(SELECT 1 FROM samples s WHERE s.uid = w.uid AND s.ts >= ? AND s.ccu > ?)",
+        "(SELECT 1 FROM samples s WHERE s.uid = w.uid AND s.ts >= ? AND s.ccu >= ?)",
         (since, since, AUTO_TRACK_MIN_CCU),
     )]
     c.executemany("DELETE FROM samples WHERE uid = ?", [(u,) for u in dead])

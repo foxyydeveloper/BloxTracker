@@ -1,8 +1,8 @@
 """Entry point. Run with the DISCORD_TOKEN environment variable set (and optionally ROBLOX_COOKIE / DB_PATH).
 
-    main.py      the bot, startup / shutdown, error handling, /ping
+    main.py      the bot, startup / shutdown, error handling, guild lock
     database.py  SQLite storage and queries
-    feeds.py     settings, Roblox client, game cards, auto feed, /search /watch /alarm /stats /contact /feedscan
+    feeds.py     settings, Roblox client, game cards, auto feed, /search /watch /alarm /stats /feedscan
     graphs.py    /ccu-graph (CCU history chart with 1d / 7d growth)
     tickets.py   /submit-game /remove-game /transcript /log and the transcript renderer
 """
@@ -32,11 +32,11 @@ async def _lag_watchdog():
 
 
 class RoleLockedTree(app_commands.CommandTree):
-    """Every slash command goes through this check: only members with SCOUT_ROLE_ID (and the admin) get in, except feeds.PUBLIC_COMMANDS (/contact)."""
+    """Every slash command goes through this check: only inside GUILD_ID, and only for the scout role (and the admin)."""
 
     async def interaction_check(self, interaction: discord.Interaction) -> bool:
-        if interaction.command is not None and interaction.command.name in feeds.PUBLIC_COMMANDS:
-            return True  # /contact is for clients (it only works in the bot's DMs)
+        if interaction.guild_id != feeds.GUILD_ID:
+            raise app_commands.CheckFailure("This bot only works in its own server.")
         if feeds.is_scout(interaction.user):
             return True
         raise app_commands.CheckFailure("Only members with the scout role can use this bot.")
@@ -53,9 +53,13 @@ class BloxBot(commands.Bot):
 
     async def setup_hook(self):
         await db.init(never_limits=(feeds.MAX_AGE_DAYS, feeds.MAX_VISITS))
-        try:  # sync once at startup (on_ready fires many times and syncing there is rate limited)
-            synced = await self.tree.sync()
-            print(f"[startup] synced {len(synced)} commands: {', '.join(c.name for c in synced)}")
+        try:  # sync once at startup: commands live in ONE guild only, the global list is emptied
+            guild = discord.Object(feeds.GUILD_ID)
+            self.tree.copy_global_to(guild=guild)
+            self.tree.clear_commands(guild=None)
+            await self.tree.sync()  # empty global list: removes the old global commands (and DM ones)
+            synced = await self.tree.sync(guild=guild)
+            print(f"[startup] synced {len(synced)} commands to guild {feeds.GUILD_ID}: {', '.join(c.name for c in synced)}")
         except Exception:  # a failed sync must not stop the bot from starting
             print("[startup] command sync FAILED (the old commands stay registered):")
             traceback.print_exc()
@@ -100,11 +104,6 @@ async def on_app_command_error(interaction: discord.Interaction, error: app_comm
         await send(text, ephemeral=True)
     except discord.HTTPException:
         pass
-
-
-@bot.tree.command(name="ping", description="Check if the bot is alive")
-async def ping(interaction: discord.Interaction):
-    await interaction.response.send_message("Pong!")
 
 
 if __name__ == "__main__":

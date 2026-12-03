@@ -8,7 +8,7 @@ Layout of this file
     5. Feed             scan -> match -> Discord check -> post
     6. /search
     7. /watch, /alarm   CCU history and alerts
-    8. /stats, /feedscan, /contact (clients, DMs only), register(), start()
+    8. /stats, /feedscan, register(), start()
 
 Rate limits: every Roblox API has its own adaptive speed limit (halves on a 429, creeps up while all is
 well) and a 429 pauses that whole API, so one limit hit can't snowball. Scans are time boxed.
@@ -40,10 +40,9 @@ import database as db
 # ============================================================ 1. SETTINGS
 
 ADMIN_ID = 1546479900377223240  # the only person who can use admin commands
+GUILD_ID = 1572605243424772128  # slash commands only exist (and only work) in this server
 SCOUT_ROLE_ID = 1574382494143221943  # the ONLY role that can use the bot's commands (the admin always can)
 STAFF_ROLE_ID = 1573289357123784835  # role that can see and close every ticket (0 = only admin / Manage Channels)
-
-PUBLIC_COMMANDS = {"contact"}  # commands anyone may use (they skip the scout-role check); /contact is DM-only
 
 # Every feed needs a "channel_id" and AT LEAST ONE filter; a game must pass all the filters a feed has.
 #   "ccu" / "visits" / "days_old": (min, max), inclusive      "keywords": game name contains ANY (+1 works too)
@@ -713,7 +712,7 @@ async def fetch_game_data(link: str, with_links: bool = False, thumbs: int = 0) 
     key = (place_id, with_links, thumbs)
     if (cached := _GAME_CACHE.get(key)) is not None:
         return cached
-    extras = None
+    extras = growth = None
     try:
         universe = await request_json(f"https://apis.roblox.com/universes/v1/places/{place_id}/universe")
         if not (universe_id := universe.get("universeId")):
@@ -724,6 +723,7 @@ async def fetch_game_data(link: str, with_links: bool = False, thumbs: int = 0) 
         if not details.get("data"):
             raise GameStatsError("I couldn't find that game.")
         game = details["data"][0]
+        growth = asyncio.create_task(db.growth_baselines([universe_id]))  # local DB read, overlaps the network calls
         links = await collect_links(game) if with_links else {}
         vote_map, icon_map, thumb_map = await extras
     except aiohttp.ClientResponseError as e:
@@ -735,8 +735,15 @@ async def fetch_game_data(link: str, with_links: bool = False, thumbs: int = 0) 
     finally:
         if extras is not None and not extras.done():
             extras.cancel()
+        if growth is not None and not growth.done():
+            growth.cancel()
     result = _game_data(game, vote_map, icon_map, thumb_map, links)
-    await _attach_growth({result["universe_id"]: result})
+    try:
+        base = (await growth).get(universe_id, (None, None))
+        now_ccu = game.get("playing", 0)
+        result["growth"] = tuple(growth_pct(now_ccu, b) for b in base)
+    except Exception as e:
+        warn(f"[growth] {e!r}")
     _GAME_CACHE.put(key, result)
     return result
 
@@ -1066,10 +1073,10 @@ async def ingest(games: list) -> list:
     try:  # every game above the minimum CCU joins the watch list (its CCU is then sampled every 15 minutes)
         track = [
             (g["id"], (g.get("name") or "Unknown")[:100], g["rootPlaceId"], g.get("playing", 0))
-            for g, _age in aged if g.get("playing", 0) > db.AUTO_TRACK_MIN_CCU and g.get("rootPlaceId")
+            for g, _age in aged if g.get("playing", 0) >= db.AUTO_TRACK_MIN_CCU and g.get("rootPlaceId")
         ]
         if added := await db.auto_track(track):
-            print(f"[track] auto-tracking {added} new game(s) above {db.AUTO_TRACK_MIN_CCU} CCU")
+            print(f"[track] auto-tracking {added} new game(s) at or above {db.AUTO_TRACK_MIN_CCU} CCU")
     except Exception as e:
         warn(f"[track] couldn't auto-track: {e!r}")
     return aged
@@ -1665,7 +1672,7 @@ async def watchlist_command(interaction: discord.Interaction, game: Optional[str
                 f"**{len(vals)} samples ({(week[-1][0] - week[0][0]) / 86400:.1f} days):** peak {max(vals):,} · low {min(vals):,}\n`{sparkline(vals, 24)}`",
             ]
     if game is None and auto:
-        lines.append(f"-# + {auto:,} auto-tracked games above {db.AUTO_TRACK_MIN_CCU} CCU. Graph any of them with `/ccu-graph`.")
+        lines.append(f"-# + {auto:,} auto-tracked games at or above {db.AUTO_TRACK_MIN_CCU} CCU. Graph any of them with `/ccu-graph`.")
     for chunk in _chunks(lines):
         await interaction.followup.send(chunk, ephemeral=True)
 
@@ -1939,104 +1946,6 @@ async def stats(interaction: discord.Interaction, link: str):
     await interaction.followup.send(view=GameView(data, detailed=True))
 
 
-ID_RE = re.compile(r"<@!?(\d{15,20})>|(\d{15,20})")
-
-
-class GCLinkModal(discord.ui.Modal, title="Send the group chat link"):
-    link = discord.ui.TextInput(label="GC link", placeholder="https://discord.gg/...", style=discord.TextStyle.short, max_length=300)
-
-    def __init__(self, client_id: int):
-        super().__init__()
-        self.client_id = client_id
-
-    async def on_submit(self, interaction: discord.Interaction):
-        url = self.link.value.strip()
-        if not re.fullmatch(r"https?://\S+", url):
-            return await interaction.response.send_message("That doesn't look like a link (it must start with https://).", ephemeral=True)
-        await interaction.response.defer(ephemeral=True)
-        try:
-            client = interaction.client.get_user(self.client_id) or await interaction.client.fetch_user(self.client_id)
-            await client.send(f"✅ Great news! We'd like to proceed with your game.\nJoin the group chat here: {url}")
-        except discord.HTTPException:
-            traceback.print_exc()
-            return await interaction.followup.send("I couldn't DM that client (their DMs may be closed).", ephemeral=True)
-        await interaction.followup.send(f"✅ Sent the GC link to <@{self.client_id}>.", ephemeral=True)
-
-    async def on_error(self, interaction: discord.Interaction, error: Exception):
-        traceback.print_exception(type(error), error, error.__traceback__)
-        send = interaction.followup.send if interaction.response.is_done() else interaction.response.send_message
-        await send("Something went wrong. Check the bot console.", ephemeral=True)
-
-
-class ProceedButton(discord.ui.DynamicItem[discord.ui.Button], template=r"contact:proceed:(?P<client>\d+)"):
-    """The Proceed button on /contact cards. Survives restarts: the custom_id carries the client's user id."""
-
-    def __init__(self, client_id):
-        super().__init__(discord.ui.Button(
-            style=discord.ButtonStyle.success, label="Proceed", emoji="✅", custom_id=f"contact:proceed:{client_id}"
-        ))
-        self.client_id = int(client_id)
-
-    @classmethod
-    async def from_custom_id(cls, interaction: discord.Interaction, item: discord.ui.Button, match):
-        return cls(match["client"])
-
-    async def interaction_check(self, interaction: discord.Interaction) -> bool:
-        if is_admin(interaction.user.id):
-            return True
-        await interaction.response.send_message("Only the admin can use this button.", ephemeral=True)
-        return False
-
-    async def callback(self, interaction: discord.Interaction):
-        await interaction.response.send_modal(GCLinkModal(self.client_id))  # the modal must open within 3s, so nothing slow here
-
-
-@app_commands.command(name="contact", description="Send a game to the scouts (only works in my DMs)")
-@app_commands.describe(link="The Roblox game link", scout_id="The Discord User ID of the scout you are dealing with")
-@app_commands.allowed_contexts(guilds=False, dms=True, private_channels=False)
-@app_commands.checks.cooldown(1, 30.0)  # per user: stops clients from flooding the admin's DMs
-async def contact_command(interaction: discord.Interaction, link: str, scout_id: str):
-    if interaction.guild is not None:  # belt and braces: the allowed_contexts above already hides it in servers
-        return await interaction.response.send_message("This command only works in my DMs.", ephemeral=True)
-    if not (m := ID_RE.fullmatch(scout_id.strip())):
-        return await interaction.response.send_message(
-            "That isn't a valid Discord User ID. It's a 17-20 digit number: turn on Developer Mode, right click the scout, **Copy User ID**.",
-            ephemeral=True,
-        )
-    sid = int(m.group(1) or m.group(2))
-    await interaction.response.defer(ephemeral=True)
-    game_task = asyncio.create_task(fetch_game_data(link, with_links=True, thumbs=THUMBNAILS))  # loads while the scout is looked up
-    try:
-        scout = interaction.client.get_user(sid) or await interaction.client.fetch_user(sid)
-    except discord.HTTPException:
-        scout = None
-    if scout is None:
-        game_task.cancel()
-        return await interaction.followup.send("I couldn't find a Discord user with that ID, please check it.", ephemeral=True)
-    try:
-        data = await game_task
-    except GameStatsError as e:
-        return await interaction.followup.send(str(e), ephemeral=True)
-    view = GameView(data, detailed=True)
-    view.add_item(discord.ui.Container(
-        discord.ui.TextDisplay(f"**Scout:** <@{sid}> (`{sid}`)\n**Client:** <@{interaction.user.id}> (`{interaction.user.id}`)"),
-        discord.ui.ActionRow(
-            discord.ui.Button(
-                style=discord.ButtonStyle.link, label="DISCORD [User]", url=f"https://discord.com/users/{interaction.user.id}",
-                emoji=get_emoji("discord"),
-            ),
-            ProceedButton(interaction.user.id),
-        ),
-    ))
-    try:
-        admin = interaction.client.get_user(ADMIN_ID) or await interaction.client.fetch_user(ADMIN_ID)
-        await admin.send(view=view, allowed_mentions=discord.AllowedMentions.none())
-    except discord.HTTPException:
-        traceback.print_exc()
-        return await interaction.followup.send("I couldn't deliver that right now, please try again later.", ephemeral=True)
-    await interaction.followup.send("Sent! You'll be contacted soon.", ephemeral=True)
-
-
 @app_commands.command(name="feedscan", description="Run a game feed scan now (admin only)")
 @app_commands.describe(post="Actually post the matches (default: just show what it found)")
 @admin_only()
@@ -2051,8 +1960,7 @@ async def feedscan(interaction: discord.Interaction, post: bool = False):
 
 
 def register(bot):
-    bot.add_dynamic_items(ProceedButton)  # keeps Proceed buttons working after a restart
-    for cmd in (stats, contact_command, feedscan, search_command, watch_command, unwatch_command, watchlist_command, alarm_command, alarms_command,
+    for cmd in (stats, feedscan, search_command, watch_command, unwatch_command, watchlist_command, alarm_command, alarms_command,
                 remind_command, reminders_command, remind_on_discord_command, discord_reminders_command):
         bot.tree.add_command(cmd)
 
