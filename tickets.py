@@ -1286,7 +1286,7 @@ async def submit_game(
     }
     if existing := await db.begin_submission(rec):  # one atomic write: two scouts at once can't both get through
         where = f" Ticket: <#{existing['channel_id']}>." if existing["channel_id"] else ""
-        return await reply(f"⚠️ **{existing['name']}** was already submitted by <@{existing['scout_id']}> <t:{existing['submitted_at']}:R>.{where}")
+        return await reply(f"⚠️ **{discord.utils.escape_markdown(existing['name'])}** was already submitted by <@{existing['scout_id']}> <t:{existing['submitted_at']}:R>.{where}")
 
     ticket = None  # open the ticket and post the card; if anything fails, undo everything
     try:
@@ -1314,7 +1314,7 @@ async def submit_game(
         )
     except discord.HTTPException:
         pass  # nice-to-have only
-    await reply(f"✅ Submitted **{game['name']}**. Your ticket: {ticket.mention}")
+    await reply(f"✅ Submitted **{discord.utils.escape_markdown(game['name'])}**. Your ticket: {ticket.mention}")
 
 
 @app_commands.command(name="transcript", description="Get a transcript of this submission ticket")
@@ -1340,7 +1340,7 @@ async def _find_submission(text: str) -> Optional[dict]:
     """A stored submission from a Roblox link, universe id or place id."""
     text = text.strip()
     match = PLACE_RE.search(text)
-    if not (place := match[1] if match else (text if text.isdigit() else None)):
+    if not (place := match[1] if match else (text if text.isdigit() and len(text) <= 18 else None)):  # 18 digits fit SQLite
         return None
     if rec := await db.submission(place) or await db.submission_by_place(place):
         return rec
@@ -1427,7 +1427,10 @@ async def build_game_log(data: dict, attachments: list):
 
     async def merged(i, pair):
         blobs = await asyncio.gather(*(a.read() for a in pair))
-        return discord.File(BytesIO(await asyncio.to_thread(_merge_images, list(blobs))), filename=f"img{i}.jpg")
+        try:
+            return discord.File(BytesIO(await asyncio.to_thread(_merge_images, list(blobs))), filename=f"img{i}.jpg")
+        except Exception as e:  # corrupt or oversized picture (decompression bomb)
+            raise GameStatsError("I couldn't combine those images (one may be corrupt or too large).") from e
 
     files = list(await asyncio.gather(
         *(single(i, att) for i, att in enumerate(singles, 1)),

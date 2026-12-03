@@ -53,12 +53,9 @@ FEEDS = [
     {"channel_id": 1575364167278399588, "ccu": (5000, 10000), "visits": (0, 10000000), "days_old": (0, 60)},
 ]
 
-# Extra text under every game posted in a channel. <game_name> and <game_link> are filled in per game.
-PROMPTS = {
-    1575364097476927619: "``*Hey there! Hope you're doing well!\nI'm reaching out from Evernight Studios, where we connect Game Owners with Game Studios regarding Game Acquisitions, by any chance, would you be interested into selling your full game or % equity shares of your game **'<game_name>'** maybe? ^ ^\n\nStudios we're connected to are, Ape Studios, Increates, Indigo VC, Creator Exchange, Misfits, Mockybird Studios! Feel free to ask any questions, I'd be happy to answer! 😄*\n\n**Game link:** <game_link>``",
-    1575364134185336872: "``*Hey there! Hope you're doing well!\nI'm reaching out from Evernight Studios, where we connect Game Owners with Game Studios regarding Game Acquisitions, by any chance, would you be interested into selling your full game or % equity shares of your game **'<game_name>'** maybe? ^ ^\n\nStudios we're connected to are, Ape Studios, Increates, Indigo VC, Creator Exchange, Misfits, Mockybird Studios! Feel free to ask any questions, I'd be happy to answer! 😄*\n\n**Game link:** <game_link>``",
-    1575364167278399588: "``*Hey there! Hope you're doing well!\nI'm reaching out from Evernight Studios, where we connect Game Owners with Game Studios regarding Game Acquisitions, by any chance, would you be interested into selling your full game or % equity shares of your game **'<game_name>'** maybe? ^ ^\n\nStudios we're connected to are, Ape Studios, Increates, Indigo VC, Creator Exchange, Misfits, Mockybird Studios! Feel free to ask any questions, I'd be happy to answer! 😄*\n\n**Game link:** <game_link>``",
-    }
+# The outreach message used for EVERY feed channel, and what /prompt gives you.
+# <game_name> and <game_link> are filled in per game.
+PROMPT = "``*Hey there! Hope you're doing well!\nI'm reaching out from Evernight Studios, where we connect Game Owners with Game Studios regarding Game Acquisitions, by any chance, would you be interested into selling your full game or % equity shares of your game **'<game_name>'** maybe? ^ ^\n\nStudios we're connected to are, Ape Studios, Increates, Indigo VC, Creator Exchange, Misfits, Mockybird Studios! Feel free to ask any questions, I'd be happy to answer! 😄*\n\n**Game link:** <game_link>``"
 
 # --- /search
 MAX_LIMIT = 100  # most games one /search can return
@@ -214,7 +211,7 @@ def scouts_only():
 
 # ============================================================ 2. ROBLOX CLIENT
 
-PLACE_RE = re.compile(r"roblox\.com/(?:[a-z]{2}(?:-[a-z]{2,4})?/)?games/(\d{1,20})", re.I)
+PLACE_RE = re.compile(r"roblox\.com/(?:[a-z]{2}(?:-[a-z]{2,4})?/)?games/(\d{1,18})(?!\d)", re.I)
 DISCORD_RE = re.compile(
     r"(?:https?://)?(?:www\.)?(?:discord\.gg|discord(?:app)?\.com/invite)/([A-Za-z0-9-]{2,32})", re.I
 )
@@ -750,6 +747,33 @@ async def fetch_game_data(link: str, with_links: bool = False, thumbs: int = 0) 
     return result
 
 
+async def fetch_game_basic(link: str) -> dict:
+    """Only the game record (name, rootPlaceId, ...): two requests, no votes / icons / links. Cached a minute."""
+    _FAST.set(True)  # a person is waiting
+    match = PLACE_RE.search(link or "")
+    if not match:
+        raise GameStatsError("That doesn't look like a valid Roblox game link.")
+    place_id = match.group(1)
+    if (cached := _GAME_CACHE.get((place_id, "basic"))) is not None:
+        return cached
+    try:
+        universe = await request_json(f"https://apis.roblox.com/universes/v1/places/{place_id}/universe")
+        if not (universe_id := universe.get("universeId")):
+            raise GameStatsError("I couldn't find that game.")
+        details = await request_json(f"https://games.roblox.com/v1/games?universeIds={universe_id}")
+    except aiohttp.ClientResponseError as e:
+        if e.status in (400, 404):
+            raise GameStatsError("I couldn't find that game.") from e
+        raise GameStatsError("Couldn't reach Roblox right now, try again later.") from e
+    except (aiohttp.ClientError, asyncio.TimeoutError) as e:
+        raise GameStatsError("Couldn't reach Roblox right now, try again later.") from e
+    if not details.get("data"):
+        raise GameStatsError("I couldn't find that game.")
+    game = details["data"][0]
+    _GAME_CACHE.put((place_id, "basic"), game)
+    return game
+
+
 async def build_game_data_batch(games: list, links: dict = None) -> dict:
     """universe id -> game data for many games at once. links = {universe id: link set} skips the link lookup
     (used when the Discord check already found them); otherwise every game's links are collected (mostly cached)."""
@@ -813,9 +837,13 @@ async def _attach_growth(datas: dict):
 def fill_prompt(prompt: str, game: dict) -> str:
     """Replaces <game_name> and <game_link> in a prompt ('' = no extra container)."""
     prompt = (prompt or "").strip()
-    values = {"<game_name>": str(game.get("name") or ""), "<game_link>": _game_url(game)}
+    if not prompt:
+        return ""
+    # backticks / line breaks in a name would break out of the prompt's code span, so they are flattened
+    name = re.sub(r"[`\r\n]+", " ", str(game.get("name") or "")).strip()[:100]
+    values = {"<game_name>": name, "<game_link>": _game_url(game)}
     # one pass, so a game NAME containing "<game_link>" can't be rewritten by the second replacement
-    return re.sub(r"<game_name>|<game_link>", lambda m: values[m.group(0)], prompt)[:4000] if prompt else ""
+    return re.sub(r"<game_name>|<game_link>", lambda m: values[m.group(0)], prompt)[:4000]
 
 
 class GameView(discord.ui.LayoutView):
@@ -1033,9 +1061,9 @@ async def _details_batch(ids: list, budget: dict, depth: int = 0) -> list:
     return []
 
 
-async def fetch_game_details(ids: list) -> list:
+async def fetch_game_details(ids: list, budget: int = DETAILS_REQUEST_BUDGET) -> list:
     """Live CCU / visits / created date for many games (50 per request, a few requests at once)."""
-    budget, sem = {"left": DETAILS_REQUEST_BUDGET}, asyncio.Semaphore(DETAILS_CONCURRENCY)
+    budget, sem = {"left": budget}, asyncio.Semaphore(DETAILS_CONCURRENCY)
 
     async def one(chunk):
         async with sem:
@@ -1213,7 +1241,7 @@ async def send_game(bot, channel_id: int, data: dict):
     if not hasattr(channel, "send"):
         raise RuntimeError(f"channel {channel_id} can't receive messages")
     await channel.send(
-        view=GameView(data, prompt=PROMPTS.get(channel_id, "")), allowed_mentions=discord.AllowedMentions.none()
+        view=GameView(data, prompt=PROMPT), allowed_mentions=discord.AllowedMentions.none()
     )
 
 
@@ -1548,7 +1576,9 @@ async def sample_watched(bot, slot: int):
     rows = await db.watches()
     if not rows:
         return
-    games = await fetch_game_details([w["uid"] for w in rows])
+    ids = [w["uid"] for w in rows]
+    # the default budget (200 requests = 10,000 games) would silently skip the newest games once more are tracked
+    games = await fetch_game_details(ids, budget=len(ids) // DETAILS_CHUNK + 25)
     ccu = {g["id"]: g.get("playing", 0) for g in games}
     await db.add_samples([(uid, slot, c) for uid, c in ccu.items()])
     await _fire_alarms(bot, ccu)
@@ -1662,6 +1692,7 @@ async def unwatch_command(interaction: discord.Interaction, game: str, alarm_onl
     user_id = interaction.user.id
     if not (game.isdigit() and len(game) <= 18):  # 18 digits always fit SQLite's integer range
         return await interaction.response.send_message("Pick a game from the list.", ephemeral=True)
+    await interaction.response.defer(ephemeral=True)
     if alarm_only:
         done = await db.delete_user_alarms(game, user_id)
         text = "🗑️ Alarm removed, you're still watching the game." if done else "You have no alarm on that game."
@@ -1669,7 +1700,7 @@ async def unwatch_command(interaction: discord.Interaction, game: str, alarm_onl
         text = "🗑️ Stopped watching it (and removed your alarm on it)."
     else:
         text = "You're not watching that game."
-    await interaction.response.send_message(text, ephemeral=True)
+    await interaction.followup.send(text, ephemeral=True)
 
 
 @app_commands.command(name="watchlist", description="Show the games you watch: CCU now, peak and a 24h graph")
@@ -1754,28 +1785,28 @@ async def remind_command(
     seconds = hours * 3600 + minutes * 60
     if seconds <= 0 or seconds > MAX_REMIND_HOURS * 3600:
         return await interaction.response.send_message(f"Pick a time between 1 minute and {MAX_REMIND_HOURS // 24} days.", ephemeral=True)
+    await interaction.response.defer(ephemeral=True)
     if len(await db.reminders(interaction.user.id)) >= MAX_REMINDERS_PER_USER:
-        return await interaction.response.send_message(f"You already have {MAX_REMINDERS_PER_USER} reminders. Cancel one with `/reminders`.", ephemeral=True)
+        return await interaction.followup.send(f"You already have {MAX_REMINDERS_PER_USER} reminders. Cancel one with `/reminders`.", ephemeral=True)
     due = int(time.time()) + seconds
     rid = await db.add_reminder(interaction.user.id, interaction.channel_id, due, message)
-    await interaction.response.send_message(
-        f"⏰ Reminder **#{rid}** set. I'll ping you here <t:{due}:R> (<t:{due}:f>).", ephemeral=True
-    )
+    await interaction.followup.send(f"⏰ Reminder **#{rid}** set. I'll ping you here <t:{due}:R> (<t:{due}:f>).", ephemeral=True)
 
 
 @app_commands.command(name="reminders", description="List your reminders, or cancel one")
 @app_commands.describe(cancel="The reminder number to cancel")
 @scouts_only()
 async def reminders_command(interaction: discord.Interaction, cancel: Optional[int] = None):
+    await interaction.response.defer(ephemeral=True)
     user = interaction.user
     if cancel is not None:
         done = await db.delete_reminder(cancel, None if is_admin(user.id) else user.id)
-        return await interaction.response.send_message(f"🗑️ Reminder #{cancel} cancelled." if done else f"You have no reminder #{cancel}.", ephemeral=True)
+        return await interaction.followup.send(f"🗑️ Reminder #{cancel} cancelled." if done else f"You have no reminder #{cancel}.", ephemeral=True)
     rows = await db.reminders(user.id)
     if not rows:
-        return await interaction.response.send_message("You have no reminders. Set one with `/remind`.", ephemeral=True)
+        return await interaction.followup.send("You have no reminders. Set one with `/remind`.", ephemeral=True)
     lines = [f"**#{r['id']}** · <t:{r['due']}:R> · {discord.utils.escape_markdown(r['message'][:80])}" for r in rows]
-    await interaction.response.send_message("\n".join(lines) + "\nCancel one with `/reminders cancel:<number>`.", ephemeral=True)
+    await interaction.followup.send("\n".join(lines) + "\nCancel one with `/reminders cancel:<number>`.", ephemeral=True)
 
 
 @watchlist_command.autocomplete("game")
@@ -1808,20 +1839,26 @@ async def _notify_discord(bot, game: dict, links: dict):
     if not rows:
         return
     db.remember_discord(uid, links)
-    data = (await build_game_data_batch([game], links={uid: links}))[uid]
+    try:
+        data = (await build_game_data_batch([game], links={uid: links}))[uid]
+    except Exception as e:  # still tell them, just without the card
+        warn(f"[discord-remind] couldn't build the card for {uid}: {e!r}")
+        data = None
     name = discord.utils.escape_markdown(game.get("name") or "Unknown")
     for r in rows:
-        text = f"💬 <@{r['user_id']}> **{name}** just linked a Discord!"
+        text = f"💬 <@{r['user_id']}> **{name}** just linked a Discord!\n{_game_url(game)}"
         pings = discord.AllowedMentions(users=[discord.Object(r["user_id"])])
         try:
             channel = bot.get_channel(r["channel_id"]) or await bot.fetch_channel(r["channel_id"])
             await channel.send(text, allowed_mentions=pings)
-            await channel.send(view=GameView(data), allowed_mentions=discord.AllowedMentions.none())
+            if data:
+                await channel.send(view=GameView(data), allowed_mentions=discord.AllowedMentions.none())
         except Exception:  # channel gone or not writable: try a DM
             try:
                 user = await bot.fetch_user(r["user_id"])
                 await user.send(text)
-                await user.send(view=GameView(data))
+                if data:
+                    await user.send(view=GameView(data))
             except Exception as e:
                 print(f"[discord-remind] couldn't notify {r['user_id']}: {e!r}")
 
@@ -1889,20 +1926,36 @@ async def remind_on_discord_command(interaction: discord.Interaction, link: str)
 @app_commands.describe(cancel="The reminder number to cancel")
 @scouts_only()
 async def discord_reminders_command(interaction: discord.Interaction, cancel: Optional[int] = None):
+    await interaction.response.defer(ephemeral=True)
     user = interaction.user
     if cancel is not None:
         done = await db.delete_discord_wait(cancel, None if is_admin(user.id) else user.id)
-        return await interaction.response.send_message(
+        return await interaction.followup.send(
             f"🗑️ Discord reminder #{cancel} cancelled." if done else f"You have no Discord reminder #{cancel}.", ephemeral=True
         )
     rows = await db.discord_waiting(user.id)
     if not rows:
-        return await interaction.response.send_message("You have no Discord reminders. Set one with `/remind-on-discord`.", ephemeral=True)
+        return await interaction.followup.send("You have no Discord reminders. Set one with `/remind-on-discord`.", ephemeral=True)
     lines = [f"**#{r['id']}** · {discord.utils.escape_markdown(r['name'])} · waiting since <t:{r['at']}:R>" for r in rows]
-    await interaction.response.send_message("\n".join(lines) + "\nCancel one with `/discord-reminders cancel:<number>`.", ephemeral=True)
+    await interaction.followup.send("\n".join(lines) + "\nCancel one with `/discord-reminders cancel:<number>`.", ephemeral=True)
 
 
 # ============================================================ 8. /stats, /feedscan, startup
+
+
+@app_commands.command(name="prompt", description="Get the outreach message for a Roblox game, ready to copy")
+@app_commands.describe(link="The Roblox game link", ephemeral="Only you can see it (default: yes). Set to False to post it for everyone")
+@app_commands.checks.cooldown(1, 3.0)
+@scouts_only()
+async def prompt_command(interaction: discord.Interaction, link: str, ephemeral: bool = True):
+    await interaction.response.defer(ephemeral=ephemeral)
+    try:
+        game = await fetch_game_basic(link)
+    except GameStatsError as e:
+        return await interaction.followup.send(str(e), ephemeral=True)
+    await interaction.followup.send(
+        fill_prompt(PROMPT, game)[:2000], allowed_mentions=discord.AllowedMentions.none(), ephemeral=ephemeral
+    )
 
 
 @app_commands.command(name="stats", description="Show public stats for a Roblox game")
@@ -1931,7 +1984,7 @@ async def feedscan(interaction: discord.Interaction, post: bool = False):
 
 
 def register(bot):
-    for cmd in (stats, feedscan, search_command, watch_command, unwatch_command, watchlist_command,
+    for cmd in (stats, prompt_command, feedscan, search_command, watch_command, unwatch_command, watchlist_command,
                 remind_command, reminders_command, remind_on_discord_command, discord_reminders_command):
         bot.tree.add_command(cmd)
 

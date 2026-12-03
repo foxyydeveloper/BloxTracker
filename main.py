@@ -98,6 +98,8 @@ async def on_app_command_error(interaction: discord.Interaction, error: app_comm
         text = str(error) or "You can't use this command."
     elif isinstance(error, app_commands.CommandOnCooldown):
         text = f"Slow down: try again in {error.retry_after:.0f}s."
+    elif isinstance(error, app_commands.CommandInvokeError) and isinstance(error.original, feeds.GameStatsError):
+        text = str(error.original)  # e.g. a Roblox lookup that failed: say why instead of "something went wrong"
     else:  # show errors in the console AND to the user instead of silently hanging
         print("".join(traceback.format_exception(type(error), error, error.__traceback__)))
         text = "Something went wrong. Check the bot console for details."

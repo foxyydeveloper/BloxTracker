@@ -133,10 +133,17 @@ async def execute(sql: str, args=()) -> int:
     return await transact(lambda c: c.execute(sql, args).rowcount)
 
 
-async def execute_many(sql: str, rows) -> None:
+async def execute_many(sql: str, rows, chunk: int = 0) -> None:
+    """chunk > 0 writes in slices, letting other commands use the database in between (big scans can't freeze them)."""
     rows = list(rows)
-    if rows:
+    if not rows:
+        return
+    if chunk <= 0 or len(rows) <= chunk:
         await transact(lambda c: c.executemany(sql, rows))
+        return
+    for i in range(0, len(rows), chunk):
+        part = rows[i : i + chunk]
+        await transact(lambda c, part=part: c.executemany(sql, part))
 
 
 # ------------------------------------------------------------------ memory mirrors
@@ -432,7 +439,7 @@ async def save_games(rows):
     await execute_many(
         "INSERT INTO games VALUES (?, ?, ?, ?, ?, ?) ON CONFLICT(uid) DO UPDATE SET "
         "name = excluded.name, ccu = excluded.ccu, visits = excluded.visits, created = excluded.created, seen = excluded.seen",
-        rows,
+        rows, chunk=500,
     )
 
 
@@ -543,7 +550,7 @@ def slot_of(epoch: float) -> int:
 
 async def add_samples(rows):
     """rows: (uid, epoch, ccu)."""
-    await execute_many("INSERT OR REPLACE INTO samples VALUES (?, ?, ?)", rows)
+    await execute_many("INSERT OR REPLACE INTO samples VALUES (?, ?, ?)", rows, chunk=500)
 
 
 async def samples_since(since: int, uids=None) -> dict:
