@@ -4,7 +4,7 @@
     database.py  SQLite storage and queries
     feeds.py     settings, Roblox client, game cards, auto feed, /search /watch /remind /stats /feedscan
     graphs.py    /ccu-graph (CCU history chart with 1d / 7d growth)
-    claims.py    /claim and /mark (game claims posted in the claims channel)
+    claims.py    claim system (game link -> card + thread), /mark (Executives mark GCs), daily GC claim logs
     tickets.py   /submit-game /remove-game /transcript /log and the transcript renderer
 """
 
@@ -34,12 +34,15 @@ async def _lag_watchdog():
 
 
 class RoleLockedTree(app_commands.CommandTree):
-    """Every slash command goes through this check: only inside GUILD_ID, and only for the scout role (and the admin)."""
+    """Every slash command goes through this check: only inside GUILD_ID, and only for the scout role (and the admin).
+    The one exception: Executives may use /mark (they don't need the scout role for it)."""
 
     async def interaction_check(self, interaction: discord.Interaction) -> bool:
         if interaction.guild_id != feeds.GUILD_ID:
             raise app_commands.CheckFailure("This bot only works in its own server.")
         if feeds.is_scout(interaction.user):
+            return True
+        if interaction.command is not None and interaction.command.name == "mark" and claims.is_executive(interaction.user):
             return True
         raise app_commands.CheckFailure("Only members with the scout role can use this bot.")
 
@@ -69,7 +72,7 @@ class BloxBot(commands.Bot):
             traceback.print_exc()
         loop = asyncio.get_running_loop()
         self.tasks = [loop.create_task(db.maintenance_loop(), name="db-maintenance"),
-                      loop.create_task(_lag_watchdog(), name="lag-watchdog"), *feeds.start(self)]
+                      loop.create_task(_lag_watchdog(), name="lag-watchdog"), *feeds.start(self), *claims.start(self)]
 
     async def on_ready(self):
         print(f"Logged in as {self.user}")

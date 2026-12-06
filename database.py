@@ -10,7 +10,8 @@ mirrored in memory and written through, so drawing a card or running a scan neve
     games          compact pool of recently seen games, filtered with SQL by /search
     watches, watchers, samples, alarms    /watch CCU history, who watches what, CCU alarms
     reminders      /remind
-    game_claims    /claim and /mark (one row per claimed game)
+    claimed_games  the claim system: one row per claimed game (claim thread, scout, owner id, proof)
+    game_gcs       /mark: one row per GC (a game can have several, one per studio)
 
 Nothing in here imports discord or roblox code, so every other module can import it freely.
 To move to MySQL/Postgres later, only this file has to change.
@@ -91,12 +92,18 @@ CREATE TABLE IF NOT EXISTS discord_waiting (
     name TEXT NOT NULL, place_id INTEGER NOT NULL, at INTEGER NOT NULL, UNIQUE(uid, user_id));
 CREATE INDEX IF NOT EXISTS discord_waiting_uid ON discord_waiting(uid);
 CREATE TABLE IF NOT EXISTS meta (key TEXT PRIMARY KEY, value TEXT);
-CREATE TABLE IF NOT EXISTS game_claims (
-    uid INTEGER PRIMARY KEY, name TEXT NOT NULL, place_id INTEGER NOT NULL, owner_discord_id INTEGER NOT NULL,
-    owner_id INTEGER, owner_name TEXT, scout_id INTEGER NOT NULL, scout_name TEXT NOT NULL, claimed_at INTEGER NOT NULL,
-    status TEXT NOT NULL DEFAULT 'claimed', status_by INTEGER, status_at INTEGER, channel_id INTEGER, message_id INTEGER);
-CREATE INDEX IF NOT EXISTS game_claims_place ON game_claims(place_id);
-CREATE INDEX IF NOT EXISTS game_claims_scout ON game_claims(scout_id);
+DROP TABLE IF EXISTS game_claims;  -- the old /claim system is gone
+CREATE TABLE IF NOT EXISTS claimed_games (
+    uid INTEGER PRIMARY KEY, name TEXT NOT NULL, place_id INTEGER NOT NULL, game_url TEXT NOT NULL,
+    scout_id INTEGER NOT NULL, claimed_at INTEGER NOT NULL, channel_id INTEGER, message_id INTEGER,
+    thread_id INTEGER, thread_url TEXT, owner_discord_id INTEGER, proof_message_id INTEGER);
+CREATE INDEX IF NOT EXISTS claimed_games_place ON claimed_games(place_id);
+CREATE INDEX IF NOT EXISTS claimed_games_thread ON claimed_games(thread_id);
+CREATE INDEX IF NOT EXISTS claimed_games_scout ON claimed_games(scout_id);
+CREATE TABLE IF NOT EXISTS game_gcs (
+    id INTEGER PRIMARY KEY AUTOINCREMENT, uid INTEGER NOT NULL, studio TEXT NOT NULL COLLATE NOCASE,
+    marked_by INTEGER NOT NULL, marked_at INTEGER NOT NULL, UNIQUE(uid, studio));
+CREATE INDEX IF NOT EXISTS game_gcs_at ON game_gcs(marked_at);
 """
 
 # ------------------------------------------------------------------ connection
@@ -365,47 +372,97 @@ async def delete_submission(uid) -> bool:
     return bool(await execute("DELETE FROM submissions WHERE uid = ?", (int(uid),)))
 
 
-# ------------------------------------------------------------------ /claim and /mark
+# ------------------------------------------------------------------ claim system (+ /mark GCs)
 
-_CLAIM_COLS = ("uid", "name", "place_id", "owner_discord_id", "owner_id", "owner_name", "scout_id", "scout_name", "claimed_at")
+_CLAIM_COLS = ("uid", "name", "place_id", "game_url", "scout_id", "claimed_at")
+
+
+async def meta_get(key: str) -> Optional[str]:
+    row = await _one("SELECT value FROM meta WHERE key = ?", (key,))
+    return row["value"] if row else None
+
+
+async def meta_set(key: str, value: str):
+    await execute("INSERT OR REPLACE INTO meta(key, value) VALUES(?, ?)", (key, value))
 
 
 async def claim(uid) -> Optional[dict]:
-    return await _one("SELECT * FROM game_claims WHERE uid = ?", (int(uid),))
+    return await _one("SELECT * FROM claimed_games WHERE uid = ?", (int(uid),))
 
 
 async def claim_by_place(place_id) -> Optional[dict]:
-    return await _one("SELECT * FROM game_claims WHERE place_id = ?", (int(place_id),))
+    return await _one("SELECT * FROM claimed_games WHERE place_id = ?", (int(place_id),))
+
+
+async def claim_by_thread(thread_id) -> Optional[dict]:
+    return await _one("SELECT * FROM claimed_games WHERE thread_id = ?", (int(thread_id),))
 
 
 async def begin_claim(rec: dict) -> Optional[dict]:
     """Saves a new claim unless the game is already claimed. None = saved, else the claim that blocks it.
-    One statement on the primary key, so two scouts claiming at the same moment can't both get through."""
-    sql = f"INSERT OR IGNORE INTO game_claims ({', '.join(_CLAIM_COLS)}) VALUES ({', '.join('?' * len(_CLAIM_COLS))})"
-    return None if await execute(sql, [rec[c] for c in _CLAIM_COLS]) else await claim(rec["uid"])
+    One statement on the primary key, so two scouts claiming at the same moment can't both get through.
+    A claim that never got its thread (crash) stops blocking after STALE_SUBMISSION seconds."""
+    sets = ", ".join(f"{c} = excluded.{c}" for c in _CLAIM_COLS[1:])
+    sql = (
+        f"INSERT INTO claimed_games ({', '.join(_CLAIM_COLS)}) VALUES ({', '.join('?' * len(_CLAIM_COLS))}) "
+        f"ON CONFLICT(uid) DO UPDATE SET {sets}, channel_id = NULL, message_id = NULL, owner_discord_id = NULL, "
+        "proof_message_id = NULL WHERE claimed_games.thread_id IS NULL AND claimed_games.claimed_at < ?"
+    )
+    changed = await execute(sql, [rec[c] for c in _CLAIM_COLS] + [int(time.time()) - STALE_SUBMISSION])
+    return None if changed else await claim(rec["uid"])
 
 
-async def attach_claim_message(uid, channel_id: int, message_id: int):
-    await execute("UPDATE game_claims SET channel_id = ?, message_id = ? WHERE uid = ?", (channel_id, message_id, int(uid)))
+async def attach_claim_thread(uid, channel_id: int, message_id: int, thread_id: int, thread_url: str):
+    """The game card and its thread exist: the claim is complete."""
+    await execute(
+        "UPDATE claimed_games SET channel_id = ?, message_id = ?, thread_id = ?, thread_url = ? WHERE uid = ?",
+        (channel_id, message_id, thread_id, thread_url, int(uid)),
+    )
 
 
 async def abort_claim(uid):
-    """The card couldn't be posted: forget the claim so the game can be claimed again."""
-    await execute("DELETE FROM game_claims WHERE uid = ? AND message_id IS NULL", (int(uid),))
+    """The card / thread couldn't be created: forget the claim so the game can be claimed again."""
+    await execute("DELETE FROM claimed_games WHERE uid = ? AND thread_id IS NULL", (int(uid),))
 
 
-async def set_claim_status(uid, status: str, by: int):
-    await execute("UPDATE game_claims SET status = ?, status_by = ?, status_at = ? WHERE uid = ?",
-                  (status, by, int(time.time()), int(uid)))
+async def set_claim_owner(thread_id, owner_discord_id: int):
+    await execute("UPDATE claimed_games SET owner_discord_id = ? WHERE thread_id = ?", (owner_discord_id, int(thread_id)))
 
 
-async def find_claims(text: str, user_id: Optional[int] = None, limit: int = 25) -> list:
-    """Claimed games matching a name (or id) for the /mark list. user_id = only that scout's claims."""
+async def set_claim_proof(thread_id, message_id: int):
+    await execute("UPDATE claimed_games SET proof_message_id = ? WHERE thread_id = ?", (message_id, int(thread_id)))
+
+
+async def find_claims(text: str, limit: int = 25) -> list:
+    """Fully claimed games matching a name (or id) for the /mark list, newest claim first, with their GC count."""
     text = text.lower().strip()
     return await query(
-        "SELECT uid, name, status FROM game_claims WHERE (? = 0 OR scout_id = ?) "
-        "AND (? = '' OR instr(lower(name), ?) > 0 OR instr(CAST(uid AS TEXT), ?) > 0) ORDER BY claimed_at DESC LIMIT ?",
-        (int(user_id or 0), int(user_id or 0), text, text, text, limit),
+        "SELECT c.uid, c.name, (SELECT COUNT(*) FROM game_gcs g WHERE g.uid = c.uid) AS gcs FROM claimed_games c "
+        "WHERE c.thread_id IS NOT NULL AND (? = '' OR instr(lower(c.name), ?) > 0 OR instr(CAST(c.uid AS TEXT), ?) > 0) "
+        "ORDER BY c.claimed_at DESC LIMIT ?",
+        (text, text, text, limit),
+    )
+
+
+async def add_gc(uid, studio: str, by: int) -> bool:
+    """True if saved, False if this game already has a GC with that studio (case-insensitive)."""
+    return bool(await execute(
+        "INSERT OR IGNORE INTO game_gcs (uid, studio, marked_by, marked_at) VALUES (?, ?, ?, ?)",
+        (int(uid), studio, by, int(time.time())),
+    ))
+
+
+async def gcs_for(uid) -> list:
+    return await query("SELECT * FROM game_gcs WHERE uid = ? ORDER BY id", (int(uid),))
+
+
+async def gcs_between(start: int, end: int) -> list:
+    """Every GC made in [start, end) (epoch seconds), oldest first, with the claim thread link."""
+    return await query(
+        "SELECT g.id, g.uid, g.studio, g.marked_by, g.marked_at, c.name, c.thread_url FROM game_gcs g "
+        "JOIN claimed_games c ON c.uid = g.uid WHERE g.marked_at >= ? AND g.marked_at < ? AND c.thread_url IS NOT NULL "
+        "ORDER BY g.marked_at, g.id",
+        (start, end),
     )
 
 
@@ -821,7 +878,7 @@ async def maintenance():
         c.execute("DELETE FROM never WHERE uid IN (SELECT uid FROM never ORDER BY at DESC LIMIT -1 OFFSET ?)", (NEVER_MAX,)),
         c.execute("DELETE FROM submissions WHERE channel_id IS NULL AND closed_at IS NULL AND submitted_at < ?",
                   (now - STALE_SUBMISSION,)),
-        c.execute("DELETE FROM game_claims WHERE message_id IS NULL AND claimed_at < ?", (now - STALE_SUBMISSION,)),
+        c.execute("DELETE FROM claimed_games WHERE thread_id IS NULL AND claimed_at < ?", (now - STALE_SUBMISSION,)),
     ])
     await transact(lambda c: _prune_tracking(c, now))
 

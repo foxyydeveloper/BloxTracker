@@ -849,9 +849,9 @@ def fill_prompt(prompt: str, game: dict) -> str:
 class GameView(discord.ui.LayoutView):
     """The game card used by /stats, /log, /search and the feed (Components V2): info, stats, images, links.
     image_names are attachments sent with the message (the game's own screenshots follow them).
-    detailed=True adds creator and max players."""
+    detailed=True adds creator and max players. status (/stats only) adds a "Status" line: "Claimed" / "Unclaimed"."""
 
-    def __init__(self, data: dict, image_names: list = (), detailed: bool = False, prompt: str = ""):
+    def __init__(self, data: dict, image_names: list = (), detailed: bool = False, prompt: str = "", status: Optional[str] = None):
         super().__init__()
         game, links = data["game"], data.get("links") or {}
         genre = game.get("genre_l1") or game.get("genre") or "N/A"
@@ -879,6 +879,8 @@ class GameView(discord.ui.LayoutView):
         if detailed:
             stats.append(f"**Max Players:** {game.get('maxPlayers', 'N/A')}")
         stats += [f"**Created on:** {_ts(game.get('created'))}", f"**Updated on:** {_ts(game.get('updated'))}"]
+        if status:
+            stats.append(f"**Status:** {status}")
         self.add_item(discord.ui.Container(discord.ui.TextDisplay("\n".join(stats))))
 
         media = [f"attachment://{n}" for n in image_names] + list(data.get("thumbs") or [])
@@ -1967,7 +1969,8 @@ async def stats(interaction: discord.Interaction, link: str):
         data = await fetch_game_data(link, with_links=True, thumbs=THUMBNAILS)
     except GameStatsError as e:
         return await interaction.followup.send(str(e), ephemeral=True)
-    await interaction.followup.send(view=GameView(data, detailed=True))
+    status = "Claimed" if await db.claim(data["universe_id"]) else "Unclaimed"  # from the claim system (claims.py)
+    await interaction.followup.send(view=GameView(data, detailed=True, status=status))
 
 
 @app_commands.command(name="feedscan", description="Run a game feed scan now (admin only)")
