@@ -1,4 +1,5 @@
 """/ccu-graph: a game's CCU history drawn as a chart (Pillow, nothing is hosted) with 1d / 7d growth.
+The game can be given by name or by Roblox link. Every saved sample is a dot and all of them are joined by one line.
 
 History comes from the watch samples (every 15 minutes), so any watched or auto-tracked game can be graphed.
 """
@@ -6,9 +7,11 @@ History comes from the watch samples (every 15 minutes), so any watched or auto-
 import asyncio
 import math
 import time
+import uuid
 from datetime import datetime, timedelta, timezone, tzinfo
 from io import BytesIO
 from typing import Optional
+from urllib.parse import quote
 
 import discord
 from discord import app_commands
@@ -21,7 +24,6 @@ from tickets import LANCZOS, font
 
 W, H, S = 960, 440, 2  # size in px, and the supersampling factor (drawn at 2x, shrunk for smooth edges)
 L, R, T, B = 78, 28, 112, 52  # plot margins
-GAP = 50 * 60  # a hole in the samples bigger than this breaks the line
 BG, PANEL, GRID = (49, 51, 56), (43, 45, 49), (63, 65, 71)
 WHITE, MUTED, LINE = (255, 255, 255), (148, 155, 164), (88, 101, 242)
 AREA = tuple(int(b * 0.82 + l * 0.18) for b, l in zip(BG, LINE))
@@ -106,28 +108,19 @@ def render_graph(name: str, samples: list, now: float, days: int, g1, g7, tz: tz
         d.line((X(t), T * S, X(t), (H - B) * S), fill=GRID, width=S)
         d.text((X(t), (H - B + 14) * S), label, font=fx, fill=MUTED, anchor="ma")
 
-    # the line, broken wherever samples are missing for a while
-    segs, cur = [], []
-    for p in pts:
-        if cur and p[0] - cur[-1][0] > GAP:
-            segs.append(cur)
-            cur = []
-        cur.append(p)
-    if cur:
-        segs.append(cur)
-    paths = [[(X(t), Y(c)) for t, c in seg] for seg in segs]
+    # ONE line through every sample (oldest to newest), no breaks, even across missing stretches
+    xy = [(X(t), Y(c)) for t, c in pts]
     base = Y(ymin)
-    for xy in paths:
-        if len(xy) >= 2:
-            d.polygon(xy + [(xy[-1][0], base), (xy[0][0], base)], fill=AREA)
-    for xy in paths:
-        if len(xy) >= 2:
-            d.line(xy, fill=LINE, width=3 * S, joint="curve")
-        else:
-            x, y = xy[0]
-            d.ellipse((x - 3 * S, y - 3 * S, x + 3 * S, y + 3 * S), fill=LINE)
-    if paths:
-        x, y = paths[-1][-1]
+    if len(xy) >= 2:
+        d.polygon(xy + [(xy[-1][0], base), (xy[0][0], base)], fill=AREA)
+        d.line(xy, fill=LINE, width=3 * S, joint="curve")
+        gap = (xy[-1][0] - xy[0][0]) / (len(xy) - 1) / S  # average px between samples
+        if gap >= 5:  # room for a dot on every sample (1d / 3d); on longer periods the dots would blur into the line
+            r = 3 if gap >= 9 else 2
+            for x, y in xy[:-1]:
+                d.ellipse((x - r * S, y - r * S, x + r * S, y + r * S), fill=LINE, outline=BG, width=S)
+    if xy:
+        x, y = xy[-1]
         d.ellipse((x - 5 * S, y - 5 * S, x + 5 * S, y + 5 * S), fill=LINE, outline=WHITE, width=2 * S)
 
     # growth pills (right side of the header)
@@ -166,9 +159,27 @@ def render_graph(name: str, samples: list, now: float, days: int, g1, g7, tz: tz
     return out.getvalue()
 
 
+async def _search_roblox_by_name(text: str) -> Optional[dict]:
+    """Best Roblox game for a typed name (for games nobody tracks yet), or None. Needs every typed word in the name."""
+    feeds._FAST.set(True)  # a person is waiting
+    result = await feeds.safe_json(
+        f"{feeds.SEARCH_URL}?searchQuery={quote(text)}&sessionId={uuid.uuid4()}&pageType=all", "graph-search", retries=1
+    )
+    if not result:
+        return None
+    ids = list(dict.fromkeys(int(i) for i in await asyncio.to_thread(feeds._universe_ids, result) if str(i).isdigit()))[:10]
+    if not ids:
+        return None
+    games = await feeds.fetch_game_details(ids, budget=2)
+    words = text.lower().split()
+    fits = [g for g in games if all(w in (g.get("name") or "").lower() for w in words)]
+    exact = [g for g in fits if (g.get("name") or "").lower() == text.lower()]
+    return (exact or fits or [None])[0]
+
+
 @app_commands.command(name="ccu-graph", description="Graph a game's CCU history with 1d and 7d growth")
 @app_commands.describe(
-    game="Pick a tracked game from the list, or paste its Roblox link",
+    game="The game's name (pick from the list or type it) or its Roblox link",
     period="How far back to draw (default: 1 day)",
     ephemeral="Only you can see the graph (default: yes). Set to False to post it for everyone",
 )
@@ -184,25 +195,34 @@ async def ccu_graph(
         await interaction.followup.send(text, ephemeral=True)
 
     days, text, watched = (period.value if period else 1), game.strip(), None
+
+    async def start_tracking(g: dict):
+        """A game nobody tracks yet: start now. Returns the reply text (it can't be graphed yet)."""
+        state = await feeds._start_watching(g, interaction.user.id)
+        if state == "full":
+            return f"The watch list is full ({feeds.MAX_WATCHES} games), so I can't track this game."
+        return (
+            f"👀 **{discord.utils.escape_markdown(g.get('name') or 'Unknown')}** wasn't tracked, so I started now. "
+            f"CCU is saved every {feeds.WATCH_INTERVAL // 60} minutes: run this again in a while."
+        )
+
     if text.isdigit():
         watched = await db.watch(int(text)) if len(text) <= 18 else None  # 18 digits always fit SQLite's integer range
-    elif PLACE_RE.search(text):
+    elif PLACE_RE.search(text):  # a Roblox link
         try:
             g = (await fetch_game_data(text))["game"]
         except GameStatsError as e:
             return await say(str(e))
-        if (watched := await db.watch(g["id"])) is None:  # not tracked yet (under the auto-track minimum): start now
-            state = await feeds._start_watching(g, interaction.user.id)
-            if state == "full":
-                return await say(f"The watch list is full ({feeds.MAX_WATCHES} games), so I can't track this game.")
-            return await say(
-                f"👀 **{discord.utils.escape_markdown(g.get('name') or 'Unknown')}** wasn't tracked, so I started now. "
-                f"CCU is saved every {feeds.WATCH_INTERVAL // 60} minutes: run this again in a while."
-            )
-    elif matches := await db.find_graph_games(interaction.user.id, text, 1):
-        watched = await db.watch(matches[0]["uid"])
+        if (watched := await db.watch(g["id"])) is None:
+            return await say(await start_tracking(g))
+    else:  # a name: tracked games first, then a Roblox search for games nobody tracks yet
+        if matches := await db.find_graph_games(interaction.user.id, text, 1):
+            watched = await db.watch(matches[0]["uid"])
+        elif found := await _search_roblox_by_name(text):
+            if (watched := await db.watch(found["id"])) is None:
+                return await say(await start_tracking(found))
     if watched is None:
-        return await say("I'm not tracking that game. Paste its Roblox link, or pick one from the list.")
+        return await say(f"I couldn't find a game called **{discord.utils.escape_markdown(text[:80])}**. Try more of its name, or paste its Roblox link.")
 
     now = int(time.time())
     samples = await db.samples_for(watched["uid"], now - max(days, 8) * 86400)  # 8 days back so 7d growth always works
@@ -210,14 +230,16 @@ async def ccu_graph(
     png = await asyncio.to_thread(render_graph, watched["name"], samples, now, days, g1, g7, IST)
     name = discord.utils.escape_markdown(watched["name"])
     head = f"📈 **{name}**" + (f" · **{samples[-1][1]:,}** CCU now" if samples else "")
+    url = f"https://www.roblox.com/games/{watched['place_id']}"
     await interaction.followup.send(
-        f"{head}\n1d {fmt_growth(g1)} · 7d {fmt_growth(g7)}", file=discord.File(BytesIO(png), filename="ccu-graph.png"), ephemeral=ephemeral
+        f"{head}\n1d {fmt_growth(g1)} · 7d {fmt_growth(g7)}\n🔗 <{url}>",
+        file=discord.File(BytesIO(png), filename="ccu-graph.png"), ephemeral=ephemeral,
     )
 
 
 @ccu_graph.autocomplete("game")
 async def _graph_games(interaction: discord.Interaction, current: str):
-    if not feeds.is_scout(interaction.user):
+    if not feeds.is_scout(interaction.user) or PLACE_RE.search(current):
         return []
     return [app_commands.Choice(name=w["name"][:100], value=str(w["uid"]))
             for w in await db.find_graph_games(interaction.user.id, current)]

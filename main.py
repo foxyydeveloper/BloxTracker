@@ -4,6 +4,7 @@
     database.py  SQLite storage and queries
     feeds.py     settings, Roblox client, game cards, auto feed, /search /watch /remind /stats /feedscan
     graphs.py    /ccu-graph (CCU history chart with 1d / 7d growth)
+    claims.py    /claim and /mark (game claims posted in the claims channel)
     tickets.py   /submit-game /remove-game /transcript /log and the transcript renderer
 """
 
@@ -15,6 +16,7 @@ import discord
 from discord import app_commands
 from discord.ext import commands
 
+import claims
 import database as db
 import feeds
 import graphs
@@ -90,6 +92,7 @@ bot = BloxBot()
 feeds.register(bot)
 tickets.register(bot)
 graphs.register(bot)
+claims.register(bot)
 
 
 @bot.tree.error

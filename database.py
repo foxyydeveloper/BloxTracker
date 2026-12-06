@@ -10,6 +10,7 @@ mirrored in memory and written through, so drawing a card or running a scan neve
     games          compact pool of recently seen games, filtered with SQL by /search
     watches, watchers, samples, alarms    /watch CCU history, who watches what, CCU alarms
     reminders      /remind
+    game_claims    /claim and /mark (one row per claimed game)
 
 Nothing in here imports discord or roblox code, so every other module can import it freely.
 To move to MySQL/Postgres later, only this file has to change.
@@ -90,6 +91,12 @@ CREATE TABLE IF NOT EXISTS discord_waiting (
     name TEXT NOT NULL, place_id INTEGER NOT NULL, at INTEGER NOT NULL, UNIQUE(uid, user_id));
 CREATE INDEX IF NOT EXISTS discord_waiting_uid ON discord_waiting(uid);
 CREATE TABLE IF NOT EXISTS meta (key TEXT PRIMARY KEY, value TEXT);
+CREATE TABLE IF NOT EXISTS game_claims (
+    uid INTEGER PRIMARY KEY, name TEXT NOT NULL, place_id INTEGER NOT NULL, owner_discord_id INTEGER NOT NULL,
+    owner_id INTEGER, owner_name TEXT, scout_id INTEGER NOT NULL, scout_name TEXT NOT NULL, claimed_at INTEGER NOT NULL,
+    status TEXT NOT NULL DEFAULT 'claimed', status_by INTEGER, status_at INTEGER, channel_id INTEGER, message_id INTEGER);
+CREATE INDEX IF NOT EXISTS game_claims_place ON game_claims(place_id);
+CREATE INDEX IF NOT EXISTS game_claims_scout ON game_claims(scout_id);
 """
 
 # ------------------------------------------------------------------ connection
@@ -358,6 +365,50 @@ async def delete_submission(uid) -> bool:
     return bool(await execute("DELETE FROM submissions WHERE uid = ?", (int(uid),)))
 
 
+# ------------------------------------------------------------------ /claim and /mark
+
+_CLAIM_COLS = ("uid", "name", "place_id", "owner_discord_id", "owner_id", "owner_name", "scout_id", "scout_name", "claimed_at")
+
+
+async def claim(uid) -> Optional[dict]:
+    return await _one("SELECT * FROM game_claims WHERE uid = ?", (int(uid),))
+
+
+async def claim_by_place(place_id) -> Optional[dict]:
+    return await _one("SELECT * FROM game_claims WHERE place_id = ?", (int(place_id),))
+
+
+async def begin_claim(rec: dict) -> Optional[dict]:
+    """Saves a new claim unless the game is already claimed. None = saved, else the claim that blocks it.
+    One statement on the primary key, so two scouts claiming at the same moment can't both get through."""
+    sql = f"INSERT OR IGNORE INTO game_claims ({', '.join(_CLAIM_COLS)}) VALUES ({', '.join('?' * len(_CLAIM_COLS))})"
+    return None if await execute(sql, [rec[c] for c in _CLAIM_COLS]) else await claim(rec["uid"])
+
+
+async def attach_claim_message(uid, channel_id: int, message_id: int):
+    await execute("UPDATE game_claims SET channel_id = ?, message_id = ? WHERE uid = ?", (channel_id, message_id, int(uid)))
+
+
+async def abort_claim(uid):
+    """The card couldn't be posted: forget the claim so the game can be claimed again."""
+    await execute("DELETE FROM game_claims WHERE uid = ? AND message_id IS NULL", (int(uid),))
+
+
+async def set_claim_status(uid, status: str, by: int):
+    await execute("UPDATE game_claims SET status = ?, status_by = ?, status_at = ? WHERE uid = ?",
+                  (status, by, int(time.time()), int(uid)))
+
+
+async def find_claims(text: str, user_id: Optional[int] = None, limit: int = 25) -> list:
+    """Claimed games matching a name (or id) for the /mark list. user_id = only that scout's claims."""
+    text = text.lower().strip()
+    return await query(
+        "SELECT uid, name, status FROM game_claims WHERE (? = 0 OR scout_id = ?) "
+        "AND (? = '' OR instr(lower(name), ?) > 0 OR instr(CAST(uid AS TEXT), ?) > 0) ORDER BY claimed_at DESC LIMIT ?",
+        (int(user_id or 0), int(user_id or 0), text, text, text, limit),
+    )
+
+
 # ------------------------------------------------------------------ Discord link cache (memory + flush)
 
 
@@ -541,15 +592,18 @@ async def find_watches(text: str, limit: int = 25, manual_only: bool = False) ->
 
 
 async def find_graph_games(user_id: int, text: str, limit: int = 25) -> list:
-    """All tracked games (for /ccu-graph): this person's first, then by latest CCU."""
+    """Tracked games matching a typed name (for /ccu-graph). Every word typed must appear in the name, in any order.
+    Best first: exact name, then names starting with it, then this person's own games, then highest latest CCU."""
     text = text.lower().strip()
+    words = text.split()[:6]
+    where = " AND ".join("instr(lower(w.name), ?) > 0" for _ in words) or "1"
     return await query(
-        "SELECT w.uid, w.name FROM watches w "
-        "WHERE ? = '' OR instr(lower(w.name), ?) > 0 "
-        "ORDER BY EXISTS (SELECT 1 FROM watchers r WHERE r.uid = w.uid AND r.user_id = ?) DESC, "
+        f"SELECT w.uid, w.name, w.place_id FROM watches w WHERE {where} "
+        "ORDER BY (lower(w.name) = ?) DESC, (instr(lower(w.name), ?) = 1) DESC, "
+        "EXISTS (SELECT 1 FROM watchers r WHERE r.uid = w.uid AND r.user_id = ?) DESC, "
         "(SELECT s.ccu FROM samples s WHERE s.uid = w.uid ORDER BY s.ts DESC LIMIT 1) DESC "
         "LIMIT ?",
-        (text, text, user_id, limit),
+        (*words, text, text, user_id, limit),
     )
 
 
@@ -767,6 +821,7 @@ async def maintenance():
         c.execute("DELETE FROM never WHERE uid IN (SELECT uid FROM never ORDER BY at DESC LIMIT -1 OFFSET ?)", (NEVER_MAX,)),
         c.execute("DELETE FROM submissions WHERE channel_id IS NULL AND closed_at IS NULL AND submitted_at < ?",
                   (now - STALE_SUBMISSION,)),
+        c.execute("DELETE FROM game_claims WHERE message_id IS NULL AND claimed_at < ?", (now - STALE_SUBMISSION,)),
     ])
     await transact(lambda c: _prune_tracking(c, now))
 
