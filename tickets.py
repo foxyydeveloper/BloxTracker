@@ -1050,11 +1050,10 @@ class ConfirmClose(discord.ui.View):
         except discord.HTTPException:
             pass
         ok, note = await close_ticket(interaction.client, interaction.channel, interaction.user, self.uid)
-        if not ok:  # the channel still exists, so tell them there
-            try:
-                await interaction.edit_original_response(content=f"⚠️ {note}")
-            except discord.HTTPException:
-                pass
+        try:  # shown even after the channel is gone (it is the ephemeral reply)
+            await interaction.edit_original_response(content=note if ok else f"⚠️ {note}")
+        except discord.HTTPException:
+            pass
 
     @discord.ui.button(label="Cancel", style=discord.ButtonStyle.secondary)
     async def cancel(self, interaction: discord.Interaction, button: discord.ui.Button):
@@ -1164,47 +1163,53 @@ async def close_ticket(client, channel, closed_by, uid: Optional[int]):
 
 
 async def _close_ticket(client, channel, closed_by, uid: Optional[int]):
+    """A ticket can ALWAYS be closed. The transcript is best effort: if it can't be built or delivered the channel is
+    still deleted (and the caller is told). The game is freed (database) only AFTER the channel is really gone, so it
+    can never be submitted again while its ticket is still open."""
     rec = await db.submission(uid) if uid else None
     guild = channel.guild
+    notes = []
+    t = None
     try:
         t = await build_transcript(channel, closed_by, CLOSE_REASON, int(guild.filesize_limit * 0.9))
     except ValueError:
-        return False, "The transcript is too big to upload to Discord, so the channel was left open."
+        notes.append("the transcript was too big for Discord's upload limit")
     except Exception as e:
         print(f"[tickets] transcript for #{channel.name} failed: {e!r}")
-        return False, "Couldn't build the transcript, so the channel was left open."
+        notes.append("the transcript could not be built")
 
-    def pdf() -> discord.File:  # a File can only be sent once, and we send to two places
-        return discord.File(BytesIO(t.pdf), filename=t.filename)
+    if t is not None:
+        def pdf() -> discord.File:  # a File can only be sent once, and we send to two places
+            return discord.File(BytesIO(t.pdf), filename=t.filename)
 
-    delivered = False
-    if (log := find_transcript_channel(guild)) is None:
-        print(f"[tickets] no channel named #{TRANSCRIPT_CHANNEL_NAME} found in {guild.name}")
-    else:
-        try:
-            await log.send(view=TranscriptView(rec, channel.name, closed_by, t, CLOSE_REASON), files=[pdf()], allowed_mentions=discord.AllowedMentions.none())
-            delivered = True
-        except Exception as e:
-            print(f"[tickets] couldn't post transcript to #{log.name}: {e!r}")
-    if rec:
-        try:
-            await (await client.fetch_user(rec["scout_id"])).send(f"📄 Transcript of your submission **{rec['name']}**.", file=pdf())
-            delivered = True
-        except discord.HTTPException:
-            pass  # DMs closed: fine as long as the log channel got it
-    if not delivered:
-        return False, (
-            f"I couldn't deliver the transcript (make a text channel called #{TRANSCRIPT_CHANNEL_NAME} "
-            "that I can post in, or have the scout open DMs), so the channel was left open."
-        )
-    if rec:
-        await db.close_submission(uid, closed_by.id)  # the game can be submitted again
+        delivered = False
+        if (log := find_transcript_channel(guild)) is None:
+            print(f"[tickets] no channel named #{TRANSCRIPT_CHANNEL_NAME} found in {guild.name}")
+        else:
+            try:
+                await log.send(view=TranscriptView(rec, channel.name, closed_by, t, CLOSE_REASON), files=[pdf()], allowed_mentions=discord.AllowedMentions.none())
+                delivered = True
+            except Exception as e:
+                print(f"[tickets] couldn't post transcript to #{log.name}: {e!r}")
+        if rec:
+            try:
+                await (await client.fetch_user(rec["scout_id"])).send(f"📄 Transcript of your submission **{rec['name']}**.", file=pdf())
+                delivered = True
+            except Exception:
+                pass  # DMs closed: fine as long as the log channel got it
+        if not delivered:
+            notes.append(f"the transcript could not be delivered (no #{TRANSCRIPT_CHANNEL_NAME} channel I can post in, and the scout's DMs are closed)")
+
     try:
         await channel.delete(reason=f"Submission closed by {closed_by}")
+    except discord.NotFound:
+        pass  # already gone
     except discord.HTTPException as e:
         print(f"[tickets] couldn't delete #{channel.name}: {e!r}")
-        return False, "Transcript saved, but I couldn't delete the channel (check my Manage Channels permission)."
-    return True, "Closed."
+        return False, "I couldn't delete the channel (check my Manage Channels permission), so the submission is still open."
+    if uid:  # only now is the ticket really closed: the game can be submitted again
+        await db.close_submission(uid, closed_by.id)
+    return True, "Closed." + (f" Note: {'; '.join(notes)}." if notes else "")
 
 
 async def reconcile(bot):
@@ -1220,7 +1225,9 @@ async def reconcile(bot):
 
 
 async def _on_channel_delete(channel):
-    """A ticket channel deleted by hand frees its game."""
+    """A ticket channel deleted by hand frees its game (a normal close frees it itself)."""
+    if channel.id in _closing:
+        return
     if (rec := await db.submission_by_channel(channel.id)) is not None:
         await db.close_submission(rec["uid"], 0)
 
@@ -1284,7 +1291,16 @@ async def submit_game(
         "owner_name": roblox_name, "owner_discord_id": owner_dc, "deal": deal_text(key, price_usd, percent),
         "scout_id": interaction.user.id, "submitted_at": int(time.time()),
     }
-    if existing := await db.begin_submission(rec):  # one atomic write: two scouts at once can't both get through
+    existing = await db.begin_submission(rec)  # one atomic write: two scouts at once can't both get through
+    if existing and existing["channel_id"] and existing["closed_at"] is None:
+        try:  # the ticket was deleted while the bot missed it: it is not open any more, so the game is free
+            await interaction.client.fetch_channel(existing["channel_id"])
+        except discord.NotFound:
+            await db.close_submission(uid, 0)
+            existing = await db.begin_submission(rec)
+        except discord.HTTPException:
+            pass
+    if existing:
         where = f" Ticket: <#{existing['channel_id']}>." if existing["channel_id"] else ""
         return await reply(f"⚠️ **{discord.utils.escape_markdown(existing['name'])}** was already submitted by <@{existing['scout_id']}> <t:{existing['submitted_at']}:R>.{where}")
 
