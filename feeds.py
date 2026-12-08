@@ -1960,12 +1960,48 @@ async def prompt_command(interaction: discord.Interaction, link: str, ephemeral:
     )
 
 
+async def resolve_game_query(query: str) -> str:
+    """A Roblox link, a bare place id or a game name -> a roblox.com/games link. Names use Roblox's own search
+    (any public game): exact name first, then names holding every typed word, then Roblox's top result."""
+    query = (query or "").strip()
+    if not query:
+        raise GameStatsError("Give me a Roblox game link or a game name.")
+    if PLACE_RE.search(query):
+        return query
+    if query.isdigit() and len(query) <= 18:  # a bare place id
+        return f"https://www.roblox.com/games/{query}"
+    _FAST.set(True)  # a person is waiting
+    try:
+        result = await safe_json(
+            f"{SEARCH_URL}?searchQuery={quote(query[:100])}&sessionId={uuid.uuid4()}&pageType=all", "stats-search", retries=1
+        )
+    except (aiohttp.ClientError, asyncio.TimeoutError) as e:
+        raise GameStatsError("Couldn't reach Roblox right now, try again later.") from e
+    if not result:
+        raise GameStatsError("Couldn't search Roblox right now, try again later or paste the game's link.")
+    ids = list(dict.fromkeys(int(i) for i in await asyncio.to_thread(_universe_ids, result) if str(i).isdigit()))[:10]
+    games = await fetch_game_details(ids, budget=2) if ids else []
+    order = {uid: n for n, uid in enumerate(ids)}  # keep Roblox's own ranking
+    games = sorted((g for g in games if g.get("rootPlaceId")), key=lambda g: order.get(g.get("id"), 99))
+    if not games:
+        raise GameStatsError(
+            f"I couldn't find a game called **{discord.utils.escape_markdown(query[:80])}**. "
+            "Try more of its name, or paste its Roblox link."
+        )
+    low, words = query.casefold(), query.casefold().split()
+    exact = [g for g in games if (g.get("name") or "").casefold() == low]
+    fits = [g for g in games if all(w in (g.get("name") or "").casefold() for w in words)]
+    best = (exact or fits or games)[0]
+    return f"https://www.roblox.com/games/{best['rootPlaceId']}"
+
+
 @app_commands.command(name="stats", description="Show public stats for a Roblox game")
-@app_commands.describe(link="The Roblox game link")
+@app_commands.describe(game="A Roblox game link or the game's name (any Roblox game)")
 @app_commands.checks.cooldown(1, 5.0)  # per user: spamming it would get the bot rate limited by Roblox
-async def stats(interaction: discord.Interaction, link: str):
+async def stats(interaction: discord.Interaction, game: str):
     await interaction.response.defer()
     try:
+        link = await resolve_game_query(game)
         data = await fetch_game_data(link, with_links=True, thumbs=THUMBNAILS)
     except GameStatsError as e:
         return await interaction.followup.send(str(e), ephemeral=True)
