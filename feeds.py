@@ -1960,6 +1960,32 @@ async def prompt_command(interaction: discord.Interaction, link: str, ephemeral:
     )
 
 
+_SUGGEST_CACHE = TTLCache(60, 300)  # typed text -> live Roblox matches, so typing doesn't hammer Roblox
+
+
+async def _live_search(query: str, limit: int = 10) -> list:
+    """Roblox's own search for a typed name -> game records (with rootPlaceId) in Roblox's ranking. Cached a minute."""
+    key = query.casefold()[:100]
+    if (cached := _SUGGEST_CACHE.get(key)) is not None:
+        return cached
+    _FAST.set(True)  # a person is waiting
+    try:
+        result = await safe_json(
+            f"{SEARCH_URL}?searchQuery={quote(query[:100])}&sessionId={uuid.uuid4()}&pageType=all", "stats-search", retries=1
+        )
+    except (aiohttp.ClientError, asyncio.TimeoutError):
+        return []
+    if not result:
+        return []
+    ids = list(dict.fromkeys(int(i) for i in await asyncio.to_thread(_universe_ids, result) if str(i).isdigit()))[:limit]
+    games = await fetch_game_details(ids, budget=2) if ids else []
+    order = {uid: n for n, uid in enumerate(ids)}  # keep Roblox's own ranking
+    games = sorted((g for g in games if g.get("rootPlaceId")), key=lambda g: order.get(g.get("id"), 99))
+    if games:
+        _SUGGEST_CACHE.put(key, games)
+    return games
+
+
 async def resolve_game_query(query: str) -> str:
     """A Roblox link, a bare place id or a game name -> a roblox.com/games link. Names use Roblox's own search
     (any public game): exact name first, then names holding every typed word, then Roblox's top result."""
@@ -1970,19 +1996,7 @@ async def resolve_game_query(query: str) -> str:
         return query
     if query.isdigit() and len(query) <= 18:  # a bare place id
         return f"https://www.roblox.com/games/{query}"
-    _FAST.set(True)  # a person is waiting
-    try:
-        result = await safe_json(
-            f"{SEARCH_URL}?searchQuery={quote(query[:100])}&sessionId={uuid.uuid4()}&pageType=all", "stats-search", retries=1
-        )
-    except (aiohttp.ClientError, asyncio.TimeoutError) as e:
-        raise GameStatsError("Couldn't reach Roblox right now, try again later.") from e
-    if not result:
-        raise GameStatsError("Couldn't search Roblox right now, try again later or paste the game's link.")
-    ids = list(dict.fromkeys(int(i) for i in await asyncio.to_thread(_universe_ids, result) if str(i).isdigit()))[:10]
-    games = await fetch_game_details(ids, budget=2) if ids else []
-    order = {uid: n for n, uid in enumerate(ids)}  # keep Roblox's own ranking
-    games = sorted((g for g in games if g.get("rootPlaceId")), key=lambda g: order.get(g.get("id"), 99))
+    games = await _live_search(query)
     if not games:
         raise GameStatsError(
             f"I couldn't find a game called **{discord.utils.escape_markdown(query[:80])}**. "
@@ -1996,7 +2010,7 @@ async def resolve_game_query(query: str) -> str:
 
 
 @app_commands.command(name="stats", description="Show public stats for a Roblox game")
-@app_commands.describe(game="A Roblox game link or the game's name (any Roblox game)")
+@app_commands.describe(game="Pick a game from the list, type its name, or paste its Roblox link")
 @app_commands.checks.cooldown(1, 5.0)  # per user: spamming it would get the bot rate limited by Roblox
 async def stats(interaction: discord.Interaction, game: str):
     await interaction.response.defer()
@@ -2007,6 +2021,34 @@ async def stats(interaction: discord.Interaction, game: str):
         return await interaction.followup.send(str(e), ephemeral=True)
     status = "Claimed" if await db.claim(data["universe_id"]) else "Unclaimed"  # from the claim system (claims.py)
     await interaction.followup.send(view=GameView(data, detailed=True, status=status))
+
+
+@stats.autocomplete("game")
+async def _stats_games(interaction: discord.Interaction, current: str):
+    """Selectable suggestions while typing: games the bot tracks first, then any Roblox game. A pasted link gets none."""
+    current = (current or "").strip()
+    if PLACE_RE.search(current):
+        return []
+    choices, seen = [], set()
+
+    def add(name, place_id):
+        if place_id and place_id not in seen and len(choices) < 25:
+            seen.add(place_id)
+            choices.append(app_commands.Choice(name=(name or "Unknown")[:100], value=f"https://www.roblox.com/games/{place_id}"))
+
+    try:
+        for w in await db.find_graph_games(interaction.user.id, current, 10):
+            add(w["name"], w["place_id"])
+    except Exception as e:
+        warn(f"[stats-autocomplete] {e!r}")
+    if len(current) >= 2 and not current.isdigit():
+        try:  # Discord gives autocomplete 3 seconds: past that, tracked games alone are shown
+            for g in await asyncio.wait_for(_live_search(current), timeout=2.2):
+                add(g.get("name"), g.get("rootPlaceId"))
+        except (asyncio.TimeoutError, Exception) as e:
+            if not isinstance(e, asyncio.TimeoutError):
+                warn(f"[stats-autocomplete] {e!r}")
+    return choices
 
 
 @app_commands.command(name="feedscan", description="Run a game feed scan now (admin only)")
