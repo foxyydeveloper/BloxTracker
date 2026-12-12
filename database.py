@@ -38,9 +38,11 @@ SAMPLE_KEEP = 14 * 86400  # /watch CCU samples
 NEVER_MAX = 300_000  # permanently rejected game ids kept
 STALE_SUBMISSION = 300  # a submission that never got a ticket (crash) stops blocking after this
 MAINTENANCE_SECONDS = 600
-AUTO_TRACK_MIN_CCU = 30  # games seen at or above this many players are tracked automatically
-AUTO_TRACK_GRACE = 3 * 86400  # an auto-tracked game that stays at/below the minimum this long is dropped
-MAX_AUTO_TRACK = 20000
+AUTO_TRACK_MIN_CCU = 20  # games seen with a CCU in [MIN, MAX] are tracked automatically
+AUTO_TRACK_MAX_CCU = 1_000_000
+AUTO_TRACK_GRACE = 3 * 86400  # an auto-tracked game that stays below the minimum this long is dropped
+MAX_AUTO_TRACK = 500_000
+LOW_CCU_RECHECK = 30 * 60  # a rejected-for-feeds game seen below the minimum is not re-fetched for this long
 DISCORD_REMIND_KEEP = 30 * 86400  # /remind-on-discord waits this long for a game to link a Discord
 GROWTH_DAYS = (1, 7)
 GROWTH_TOL = (2 * 3600, 6 * 3600)  # how far from "exactly 1d / 7d ago" a saved sample may be
@@ -497,6 +499,27 @@ def remember_none(uid):
 
 def is_never(uid) -> bool:
     return uid in _never
+
+
+_low_seen: dict = {}  # uid -> time: games seen below AUTO_TRACK_MIN_CCU (not worth re-fetching right away)
+
+
+def remember_low(uids):
+    now = time.time()
+    if len(_low_seen) > 500_000:
+        _low_seen.clear()
+    for u in uids:
+        _low_seen[u] = now
+
+
+def recently_low(uid) -> bool:
+    t = _low_seen.get(uid)
+    return t is not None and time.time() - t < LOW_CCU_RECHECK
+
+
+async def tracked_ids() -> set:
+    """Universe ids that already have their CCU sampled every 15 minutes."""
+    return {r["uid"] for r in await query("SELECT uid FROM watches")}
 
 
 def add_never(uids):

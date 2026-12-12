@@ -744,6 +744,12 @@ async def fetch_game_data(link: str, with_links: bool = False, thumbs: int = 0) 
     except Exception as e:
         warn(f"[growth] {e!r}")
     _GAME_CACHE.put(key, result)
+    try:  # any game a person looks up is tracked too, if its CCU is in range
+        now_ccu = game.get("playing", 0)
+        if db.AUTO_TRACK_MIN_CCU <= now_ccu <= db.AUTO_TRACK_MAX_CCU and game.get("rootPlaceId"):
+            await db.auto_track([(game["id"], (game.get("name") or "Unknown")[:100], game["rootPlaceId"], now_ccu)])
+    except Exception as e:
+        warn(f"[track] {e!r}")
     return result
 
 
@@ -1102,11 +1108,13 @@ async def ingest(games: list) -> list:
         await db.save_games(rows)
     except Exception as e:
         warn(f"[db] couldn't save the game pool: {e!r}")
-    try:  # every game above the minimum CCU joins the watch list (its CCU is then sampled every 15 minutes)
+    try:  # every game with a CCU in the tracking range joins the watch list (sampled every 15 minutes)
         track = [
             (g["id"], (g.get("name") or "Unknown")[:100], g["rootPlaceId"], g.get("playing", 0))
-            for g, _age in aged if g.get("playing", 0) >= db.AUTO_TRACK_MIN_CCU and g.get("rootPlaceId")
+            for g, _age in aged
+            if db.AUTO_TRACK_MIN_CCU <= g.get("playing", 0) <= db.AUTO_TRACK_MAX_CCU and g.get("rootPlaceId")
         ]
+        db.remember_low([g["id"] for g, _age in aged if g.get("playing", 0) < db.AUTO_TRACK_MIN_CCU])
         if added := await db.auto_track(track):
             print(f"[track] auto-tracking {added} new game(s) at or above {db.AUTO_TRACK_MIN_CCU} CCU")
     except Exception as e:
@@ -1288,7 +1296,10 @@ async def run_cycle(bot, post: bool = True) -> dict:
 async def _run_cycle(bot, post: bool) -> dict:
     LAST_WARNINGS.clear()
     ids, report = await discover(DISCOVERY_SECONDS, EXPLORE_WORKERS, SEARCH_WORKERS)
-    fresh = [i for i in ids if not db.is_never(i)]  # only games that can never match again are skipped
+    # Games that can never match a feed are still fetched once so their CCU can be tracked; they are skipped
+    # only while already tracked (the watch loop samples them) or recently seen below the tracking minimum.
+    tracked = await db.tracked_ids()
+    fresh = [i for i in ids if not (db.is_never(i) and (i in tracked or db.recently_low(i)))]
     games = await fetch_game_details(list(dict.fromkeys(fresh + _pending_ids(time.time()))))  # plus last scan's unchecked matches
     aged = await ingest(games)
     sorts_read = sum(n for n, _ in report["charts"].values())
