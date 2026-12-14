@@ -4,7 +4,7 @@
     database.py  SQLite storage and queries
     feeds.py     settings, Roblox client, game cards, auto feed, /search /watch /remind /stats /feedscan
     graphs.py    /ccu-graph (CCU history chart with 1d / 7d growth)
-    claims.py    claim system (game link -> card + thread), /mark (Executives mark GCs), daily GC claim logs
+    claims.py    claim system (game link -> card, marked DMed), /mark (Executives mark GCs), daily GC claim logs
     tickets.py   /submit-game /remove-game /transcript /log and the transcript renderer
 """
 

@@ -2,18 +2,16 @@
 
     DMED       A claim marks the game as DMed (game link, scout id and time are saved). It locks the game for
                72 hours, then anyone can claim it again. A game marked GC stays locked.
-    CLAIM      A scout posts a Roblox game link in CLAIM_INPUT_CHANNEL_ID. The bot posts the normal game card in
-               CLAIMS_CHANNEL_ID, opens a thread on it, @mentions the scout there and asks for the owner's Discord ID
-               and a screenshot of the DM (proof). Thread link, scout id and game link are saved in the database.
+    CLAIM      A scout posts a Roblox game link in CLAIM_INPUT_CHANNEL_ID. The bot posts the game card in
+               CLAIMS_CHANNEL_ID and saves the game link, scout id and time. No thread, owner ID or screenshot.
                While a game is locked, a scout posting it is told who DMed it and when it opens again.
     /stats     shows "Status: DMed / Unclaimed" (see feeds.py, it reads the claim from the database).
     /mark      Executives only. Marks a claimed game as GC with a studio name. One game can have many GCs.
     CLAIM LOGS Every day at 00:00 UTC the previous day's GCs are posted in GC_LOG_CHANNEL_ID as links only
-               (one claim-thread link per GC). A missed day (bot offline at midnight) is posted on the next start.
+               (one game-card link per GC). A missed day (bot offline at midnight) is posted on the next start.
 """
 
 import asyncio
-import re
 import traceback
 from datetime import datetime, timedelta, timezone
 from typing import Optional
@@ -24,20 +22,17 @@ from discord import app_commands
 import database as db
 import feeds
 from feeds import PLACE_RE, THUMBNAILS, GameStatsError, GameView, fetch_game_data
-from tickets import is_image, parse_discord_id
 
 CLAIM_INPUT_CHANNEL_ID = 1579065780434116628  # scouts send game links here
-CLAIMS_CHANNEL_ID = 1579056094343331890  # the bot posts the game card + thread here
+CLAIMS_CHANNEL_ID = 1579056094343331890  # the bot posts the game card here
 GC_LOG_CHANNEL_ID = 1579067690289733632  # daily claim logs (links only)
 EXECUTIVE_ROLE_ID = 1573289357123784835  # who may use /mark
 
 MAX_LINKS_PER_MESSAGE = 5  # games claimed from one message
-THREAD_ARCHIVE_MINUTES = 10080  # 7 days
 KNOWN_STUDIOS = ("Ape Studios", "Increates", "Indigo VC", "Creator Exchange", "Misfits", "Mockybird Studios")  # /mark suggestions
 LOG_LOOP_RETRY = 300  # seconds before a failed daily log is tried again
 LOG_DAY_KEY = "gc_log_day"  # meta: the last UTC day whose GCs were logged
 
-_OWNER_ID_RE = re.compile(r"<@!?\d{17,20}>|discord(?:app)?\.com/users/\d{17,20}|(?<!\d)\d{17,20}(?!\d)", re.I)
 NO_MENTIONS = discord.AllowedMentions.none()
 
 
@@ -75,27 +70,12 @@ async def _get_channel(client, channel_id: int):
 
 
 async def _already_claimed_text(rec: dict) -> str:
-    where = f" · {rec['thread_url']}" if rec.get("thread_url") else " (still being set up)"
+    where = f" · {rec['card_url']}" if rec.get("card_url") else " (still being set up)"
     if await db.gcs_for(rec["uid"]):
         opens = "It is marked GC, so it stays locked."
     else:
         opens = f"It can be claimed again <t:{rec['claimed_at'] + db.CLAIM_LOCK}:R>."
     return f"⚠️ **{_esc(rec['name'])}** was already DMed by <@{rec['scout_id']}> <t:{rec['claimed_at']}:R>{where}\n{opens}"
-
-
-def _thread_name(rec: dict) -> str:
-    return re.sub(r"\s+", " ", rec["name"]).strip()[:100] or f"Game {rec['uid']}"
-
-
-def _thread_prompt(rec: dict) -> str:
-    return (
-        f"<@{rec['scout_id']}> you marked **{_esc(rec['name'])}** as **DMed** <t:{rec['claimed_at']}:f>.\n"
-        f"<{rec['game_url']}>\n"
-        "Please send here:\n"
-        "1. The game owner's **Discord User ID**\n"
-        "2. A **screenshot of your DM** with the owner (proof)\n\n"
-        "You can send both in one message or separately."
-    )
 
 
 async def _claim_game(bot, message: discord.Message, place_id: str):
@@ -109,7 +89,7 @@ async def _claim_game(bot, message: discord.Message, place_id: str):
 
     # instant check, no Roblox request needed
     existing = await db.claim_by_place(int(place_id))
-    if existing and existing["thread_id"] and await db.claim_locked(existing):
+    if existing and existing["message_id"] and await db.claim_locked(existing):
         return await reply(await _already_claimed_text(existing))
     try:
         data = await fetch_game_data(f"https://www.roblox.com/games/{place_id}", with_links=True, thumbs=THUMBNAILS)
@@ -126,28 +106,20 @@ async def _claim_game(bot, message: discord.Message, place_id: str):
     if existing := await db.begin_claim(rec):  # one atomic write: two scouts at once can't both get through
         return await reply(await _already_claimed_text(existing))
 
-    card = thread = None
     try:  # if anything fails the claim is undone, so the game never stays blocked for nothing
         channel = await _get_channel(bot, CLAIMS_CHANNEL_ID)
-        if not isinstance(channel, discord.TextChannel):
-            raise RuntimeError(f"claims channel {CLAIMS_CHANNEL_ID} not found or not a text channel")
-        card = await channel.send(view=GameView(data), allowed_mentions=NO_MENTIONS)
-        thread = await card.create_thread(name=_thread_name(rec), auto_archive_duration=THREAD_ARCHIVE_MINUTES)
-        await thread.send(_thread_prompt(rec), allowed_mentions=discord.AllowedMentions(users=[author]))
-        await db.attach_claim_thread(uid, channel.id, card.id, thread.id, thread.jump_url)
+        if channel is None or not hasattr(channel, "send"):
+            raise RuntimeError(f"claims channel {CLAIMS_CHANNEL_ID} not found")
+        status = f"DMed by <@{author.id}> <t:{rec['claimed_at']}:f>"
+        card = await channel.send(view=GameView(data, status=status), allowed_mentions=NO_MENTIONS)
+        await db.attach_claim_card(uid, channel.id, card.id, card.jump_url)
     except Exception as e:
         print(f"[claims] claiming {uid} failed: {e!r}")
         await db.abort_claim(uid)
-        for obj in (thread, card):
-            if obj is not None:
-                try:
-                    await obj.delete()
-                except discord.HTTPException:
-                    pass
-        return await reply("Couldn't set up the claim, so the game was NOT claimed. Check my permissions in the claims channel (send messages, create threads) and try again.")
+        return await reply("Couldn't post the game card, so the game was NOT marked as DMed. Check my permissions in the claims channel and try again.")
 
     await reply(
-        f"✅ Marked **{_esc(rec['name'])}** as **DMed**: {thread.jump_url}\n"
+        f"✅ Marked **{_esc(rec['name'])}** as **DMed**: {card.jump_url}\n"
         f"It can be claimed again <t:{rec['claimed_at'] + db.CLAIM_LOCK}:R>."
     )
 
@@ -161,38 +133,6 @@ async def _handle_claim_message(bot, message: discord.Message):
             seen.append(place_id)
     for place_id in seen[:MAX_LINKS_PER_MESSAGE]:
         await _claim_game(bot, message, place_id)
-
-
-# ============================================================ THREAD: owner id + proof from the claiming scout
-
-
-def _find_owner_id(text: str) -> Optional[int]:
-    for token in _OWNER_ID_RE.findall(text or ""):
-        if (value := parse_discord_id(token)) is not None:
-            return value
-    return None
-
-
-async def _handle_thread_message(message: discord.Message):
-    rec = await db.claim_by_thread(message.channel.id)
-    if rec is None or message.author.id != rec["scout_id"]:
-        return
-    owner = _find_owner_id(message.content)
-    proof = any(is_image(a) for a in message.attachments)
-    if owner is None and not proof:
-        return
-    had_both = bool(rec["owner_discord_id"] and rec["proof_message_id"])
-    if owner is not None:
-        await db.set_claim_owner(rec["thread_id"], owner)
-    if proof:
-        await db.set_claim_proof(rec["thread_id"], message.id)
-    try:
-        await message.add_reaction("✅")
-    except discord.HTTPException:
-        pass
-    now = await db.claim_by_thread(rec["thread_id"])
-    if now and now["owner_discord_id"] and now["proof_message_id"] and not had_both:
-        await message.channel.send("✅ Owner ID and proof received, thanks!", allowed_mentions=NO_MENTIONS)
 
 
 # ============================================================ /mark (Executives): GC + studio
@@ -215,7 +155,7 @@ async def _find_claim(text: str) -> Optional[dict]:
         exact = [r for r in rows if r["name"].lower() == text.lower()]
         if len(rows) == 1 or exact:
             rec = await db.claim((exact or rows)[0]["uid"])
-    return rec if rec and rec["thread_id"] else None
+    return rec if rec and rec["message_id"] else None
 
 
 @app_commands.command(name="mark", description="Mark a claimed game as GC with a studio (Executives only)")
@@ -239,12 +179,6 @@ async def mark_command(interaction: discord.Interaction, game: str, studio: str)
         return await reply(f"**{_esc(rec['name'])}** is already marked as GC with **{_esc(studio)}**.")
 
     total = len(await db.gcs_for(rec["uid"]))
-    try:  # note in the claim thread (a failure here must not undo the GC)
-        thread = await _get_channel(interaction.client, rec["thread_id"])
-        if thread is not None:
-            await thread.send(f"🤝 Marked as **GC** with **{_esc(studio)}** by {interaction.user.mention}.", allowed_mentions=NO_MENTIONS)
-    except discord.HTTPException as e:
-        print(f"[claims] couldn't note the GC in thread {rec['thread_id']}: {e!r}")
     await reply(
         f"✅ **{_esc(rec['name'])}** marked as **GC** with **{_esc(studio)}** "
         f"({total} GC{'s' if total != 1 else ''} on this game). It goes into the next 12 AM UTC claim log."
@@ -278,7 +212,7 @@ async def _post_log(bot, rows: list):
     if channel is None or not hasattr(channel, "send"):
         raise RuntimeError(f"claim log channel {GC_LOG_CHANNEL_ID} not found")
     chunk = ""
-    for url in (r["thread_url"] for r in rows):  # one link per GC, in the order they were made
+    for url in (r["card_url"] for r in rows):  # one link per GC, in the order they were made
         if chunk and len(chunk) + len(url) + 1 > 1900:
             await channel.send(chunk, allowed_mentions=NO_MENTIONS, suppress_embeds=True)
             chunk = ""
@@ -334,8 +268,6 @@ def register(bot):
         try:
             if channel.id == CLAIM_INPUT_CHANNEL_ID:
                 await _handle_claim_message(bot, message)
-            elif isinstance(channel, discord.Thread) and channel.parent_id == CLAIMS_CHANNEL_ID:
-                await _handle_thread_message(message)
         except Exception:
             traceback.print_exc()
 
