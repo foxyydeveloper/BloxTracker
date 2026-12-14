@@ -55,7 +55,7 @@ FEEDS = [
 
 # The outreach message used for EVERY feed channel, and what /prompt gives you.
 # <game_name> and <game_link> are filled in per game.
-PROMPT = "``*Hey there! Hope you're doing well!\nI'm reaching out from Evernight Studios, where we connect Game Owners with Game Studios regarding Game Acquisitions, by any chance, would you be interested into selling your full game or % equity shares of your game **'<game_name>'** maybe? ^ ^\n\nStudios we're connected to are, Ape Studios, Increates, Indigo VC, Creator Exchange, Misfits, Mockybird Studios! Feel free to ask any questions, I'd be happy to answer! 😄*\n\n**Game link:** <game_link>``"
+PROMPT = "``*Hey there! Hope you're doing well!\nI'm reaching out from Evernight Studios, where we connect Game Owners with Game Studios regarding Game Acquisitions, by any chance, would you be interested into selling your full game or % equity shares of your game **'<game_name>'** maybe? ^ ^\n\nStudios we're connected to are: MockByrd, Increates, Indigo VC, Creator Exchange, Misfits, Looped Gaming, Spong, Mappy Tappy! Feel free to ask any questions, I'd be happy to answer! 😄*\n\n**Game link:** <game_link>``"
 
 # --- /search
 MAX_LIMIT = 100  # most games one /search can return
