@@ -1,10 +1,12 @@
 """The claim system.
 
+    DMED       A claim marks the game as DMed (game link, scout id and time are saved). It locks the game for
+               72 hours, then anyone can claim it again. A game marked GC stays locked.
     CLAIM      A scout posts a Roblox game link in CLAIM_INPUT_CHANNEL_ID. The bot posts the normal game card in
                CLAIMS_CHANNEL_ID, opens a thread on it, @mentions the scout there and asks for the owner's Discord ID
                and a screenshot of the DM (proof). Thread link, scout id and game link are saved in the database.
-               One claim per game: a second scout posting the same game is told who has it.
-    /stats     shows "Status: Claimed / Unclaimed" (see feeds.py, it reads the claim from the database).
+               While a game is locked, a scout posting it is told who DMed it and when it opens again.
+    /stats     shows "Status: DMed / Unclaimed" (see feeds.py, it reads the claim from the database).
     /mark      Executives only. Marks a claimed game as GC with a studio name. One game can have many GCs.
     CLAIM LOGS Every day at 00:00 UTC the previous day's GCs are posted in GC_LOG_CHANNEL_ID as links only
                (one claim-thread link per GC). A missed day (bot offline at midnight) is posted on the next start.
@@ -72,9 +74,13 @@ async def _get_channel(client, channel_id: int):
 # ============================================================ CLAIMING (game link in the input channel)
 
 
-def _already_claimed_text(rec: dict) -> str:
+async def _already_claimed_text(rec: dict) -> str:
     where = f" · {rec['thread_url']}" if rec.get("thread_url") else " (still being set up)"
-    return f"⚠️ **{_esc(rec['name'])}** is already claimed by <@{rec['scout_id']}> <t:{rec['claimed_at']}:R>{where}"
+    if await db.gcs_for(rec["uid"]):
+        opens = "It is marked GC, so it stays locked."
+    else:
+        opens = f"It can be claimed again <t:{rec['claimed_at'] + db.CLAIM_LOCK}:R>."
+    return f"⚠️ **{_esc(rec['name'])}** was already DMed by <@{rec['scout_id']}> <t:{rec['claimed_at']}:R>{where}\n{opens}"
 
 
 def _thread_name(rec: dict) -> str:
@@ -83,7 +89,8 @@ def _thread_name(rec: dict) -> str:
 
 def _thread_prompt(rec: dict) -> str:
     return (
-        f"<@{rec['scout_id']}> you claimed **{_esc(rec['name'])}**.\n"
+        f"<@{rec['scout_id']}> you marked **{_esc(rec['name'])}** as **DMed** <t:{rec['claimed_at']}:f>.\n"
+        f"<{rec['game_url']}>\n"
         "Please send here:\n"
         "1. The game owner's **Discord User ID**\n"
         "2. A **screenshot of your DM** with the owner (proof)\n\n"
@@ -101,8 +108,9 @@ async def _claim_game(bot, message: discord.Message, place_id: str):
             pass  # the message was deleted meanwhile
 
     # instant check, no Roblox request needed
-    if (existing := await db.claim_by_place(int(place_id))) and existing["thread_id"]:
-        return await reply(_already_claimed_text(existing))
+    existing = await db.claim_by_place(int(place_id))
+    if existing and existing["thread_id"] and await db.claim_locked(existing):
+        return await reply(await _already_claimed_text(existing))
     try:
         data = await fetch_game_data(f"https://www.roblox.com/games/{place_id}", with_links=True, thumbs=THUMBNAILS)
     except GameStatsError as e:
@@ -116,7 +124,7 @@ async def _claim_game(bot, message: discord.Message, place_id: str):
         "claimed_at": int(datetime.now(timezone.utc).timestamp()),
     }
     if existing := await db.begin_claim(rec):  # one atomic write: two scouts at once can't both get through
-        return await reply(_already_claimed_text(existing))
+        return await reply(await _already_claimed_text(existing))
 
     card = thread = None
     try:  # if anything fails the claim is undone, so the game never stays blocked for nothing
@@ -138,7 +146,10 @@ async def _claim_game(bot, message: discord.Message, place_id: str):
                     pass
         return await reply("Couldn't set up the claim, so the game was NOT claimed. Check my permissions in the claims channel (send messages, create threads) and try again.")
 
-    await reply(f"✅ Claimed **{_esc(rec['name'])}**: {thread.jump_url}")
+    await reply(
+        f"✅ Marked **{_esc(rec['name'])}** as **DMed**: {thread.jump_url}\n"
+        f"It can be claimed again <t:{rec['claimed_at'] + db.CLAIM_LOCK}:R>."
+    )
 
 
 async def _handle_claim_message(bot, message: discord.Message):

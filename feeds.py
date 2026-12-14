@@ -855,7 +855,7 @@ def fill_prompt(prompt: str, game: dict) -> str:
 class GameView(discord.ui.LayoutView):
     """The game card used by /stats, /log, /search and the feed (Components V2): info, stats, images, links.
     image_names are attachments sent with the message (the game's own screenshots follow them).
-    detailed=True adds creator and max players. status (/stats only) adds a "Status" line: "Claimed" / "Unclaimed"."""
+    detailed=True adds creator and max players. status (/stats only) adds a "Status" line: "DMed by ..." / "Unclaimed"."""
 
     def __init__(self, data: dict, image_names: list = (), detailed: bool = False, prompt: str = "", status: Optional[str] = None):
         super().__init__()
@@ -2031,7 +2031,8 @@ async def stats(interaction: discord.Interaction, game: str):
         data = await fetch_game_data(link, with_links=True, thumbs=THUMBNAILS)
     except GameStatsError as e:
         return await interaction.followup.send(str(e), ephemeral=True)
-    status = "Claimed" if await db.claim(data["universe_id"]) else "Unclaimed"  # from the claim system (claims.py)
+    rec = await db.claim(data["universe_id"])  # from the claim system (claims.py)
+    status = f"DMed by <@{rec['scout_id']}> <t:{rec['claimed_at']}:R>" if await db.claim_locked(rec) else "Unclaimed"
     await interaction.followup.send(view=GameView(data, detailed=True, status=status, prompt=PROMPT))
 
 

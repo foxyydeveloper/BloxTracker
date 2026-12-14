@@ -10,7 +10,8 @@ mirrored in memory and written through, so drawing a card or running a scan neve
     games          compact pool of recently seen games, filtered with SQL by /search
     watches, watchers, samples, alarms    /watch CCU history, who watches what, CCU alarms
     reminders      /remind
-    claimed_games  the claim system: one row per claimed game (claim thread, scout, owner id, proof)
+    claimed_games  the claim system: the latest claim of each game (claim thread, scout, owner id, proof)
+    dm_log         every "marked as DMed" ever made: game link, scout id, time
     game_gcs       /mark: one row per GC (a game can have several, one per studio)
 
 Nothing in here imports discord or roblox code, so every other module can import it freely.
@@ -33,6 +34,7 @@ DB_PATH = os.getenv("DB_PATH") or os.path.join(BASE_DIR, "bot.db")
 DISCORD_HAS_TTL = 24 * 3600  # a Discord link found for a game is reused this long
 DISCORD_NONE_TTL = 6 * 3600  # a game found without Discord is not re-checked this long
 POOL_KEEP = 24 * 3600  # /search pool: games not seen for this long are dropped
+CLAIM_LOCK = 72 * 3600  # a DMed game can be claimed again after this long (games marked GC stay locked)
 POSTED_KEEP = 90 * 86400  # posted-game memory per channel
 SAMPLE_KEEP = 14 * 86400  # /watch CCU samples
 NEVER_MAX = 300_000  # permanently rejected game ids kept
@@ -102,6 +104,10 @@ CREATE TABLE IF NOT EXISTS claimed_games (
 CREATE INDEX IF NOT EXISTS claimed_games_place ON claimed_games(place_id);
 CREATE INDEX IF NOT EXISTS claimed_games_thread ON claimed_games(thread_id);
 CREATE INDEX IF NOT EXISTS claimed_games_scout ON claimed_games(scout_id);
+CREATE TABLE IF NOT EXISTS dm_log (
+    uid INTEGER NOT NULL, game_url TEXT NOT NULL, scout_id INTEGER NOT NULL, at INTEGER NOT NULL, PRIMARY KEY (uid, at)
+) WITHOUT ROWID;
+INSERT OR IGNORE INTO dm_log SELECT uid, game_url, scout_id, claimed_at FROM claimed_games WHERE thread_id IS NOT NULL;
 CREATE TABLE IF NOT EXISTS game_gcs (
     id INTEGER PRIMARY KEY AUTOINCREMENT, uid INTEGER NOT NULL, studio TEXT NOT NULL COLLATE NOCASE,
     marked_by INTEGER NOT NULL, marked_at INTEGER NOT NULL, UNIQUE(uid, studio));
@@ -401,25 +407,43 @@ async def claim_by_thread(thread_id) -> Optional[dict]:
 
 
 async def begin_claim(rec: dict) -> Optional[dict]:
-    """Saves a new claim unless the game is already claimed. None = saved, else the claim that blocks it.
-    One statement on the primary key, so two scouts claiming at the same moment can't both get through.
+    """Saves a new claim unless the game is locked (DMed in the last CLAIM_LOCK seconds, or marked GC).
+    None = saved, else the claim that blocks it. One statement on the primary key, so two scouts claiming at the same moment can't both get through.
     A claim that never got its thread (crash) stops blocking after STALE_SUBMISSION seconds."""
     sets = ", ".join(f"{c} = excluded.{c}" for c in _CLAIM_COLS[1:])
     sql = (
         f"INSERT INTO claimed_games ({', '.join(_CLAIM_COLS)}) VALUES ({', '.join('?' * len(_CLAIM_COLS))}) "
         f"ON CONFLICT(uid) DO UPDATE SET {sets}, channel_id = NULL, message_id = NULL, owner_discord_id = NULL, "
-        "proof_message_id = NULL WHERE claimed_games.thread_id IS NULL AND claimed_games.claimed_at < ?"
+        "proof_message_id = NULL, thread_id = NULL, thread_url = NULL "
+        "WHERE (claimed_games.thread_id IS NULL AND claimed_games.claimed_at < ?) "
+        "OR (claimed_games.thread_id IS NOT NULL AND claimed_games.claimed_at <= ? "
+        "AND NOT EXISTS (SELECT 1 FROM game_gcs g WHERE g.uid = claimed_games.uid))"
     )
-    changed = await execute(sql, [rec[c] for c in _CLAIM_COLS] + [int(time.time()) - STALE_SUBMISSION])
+    now = int(time.time())
+    changed = await execute(sql, [rec[c] for c in _CLAIM_COLS] + [now - STALE_SUBMISSION, now - CLAIM_LOCK])
     return None if changed else await claim(rec["uid"])
 
 
 async def attach_claim_thread(uid, channel_id: int, message_id: int, thread_id: int, thread_url: str):
-    """The game card and its thread exist: the claim is complete."""
-    await execute(
-        "UPDATE claimed_games SET channel_id = ?, message_id = ?, thread_id = ?, thread_url = ? WHERE uid = ?",
-        (channel_id, message_id, thread_id, thread_url, int(uid)),
-    )
+    """The game card and its thread exist: the claim is complete, so it is also written to the DM log."""
+    def work(c):
+        c.execute(
+            "UPDATE claimed_games SET channel_id = ?, message_id = ?, thread_id = ?, thread_url = ? WHERE uid = ?",
+            (channel_id, message_id, thread_id, thread_url, int(uid)),
+        )
+        c.execute(
+            "INSERT OR IGNORE INTO dm_log SELECT uid, game_url, scout_id, claimed_at FROM claimed_games WHERE uid = ?",
+            (int(uid),),
+        )
+
+    await transact(work)
+
+
+async def claim_locked(rec: Optional[dict]) -> bool:
+    """True while this claim stops anyone from claiming the game again."""
+    if not rec:
+        return False
+    return time.time() - rec["claimed_at"] < CLAIM_LOCK or bool(await gcs_for(rec["uid"]))
 
 
 async def abort_claim(uid):
