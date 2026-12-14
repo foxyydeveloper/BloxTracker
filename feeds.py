@@ -68,6 +68,7 @@ SEND_DELAY = 0.25  # seconds between result cards
 
 # --- /watch
 WATCH_INTERVAL = 15 * 60  # CCU is sampled at :00 :15 :30 :45 (and alarms checked)
+SAMPLE_REUSE_SECONDS = 120  # a CCU read this recently is saved as the sample instead of asking Roblox again
 MAX_WATCHES = 300  # games ONE person can watch
 MAX_ALARMS_PER_USER = 10
 MAX_REMINDERS_PER_USER = 25
@@ -362,7 +363,26 @@ def _retry_after(resp) -> float:
     return wait + random.uniform(0, 1)  # jitter, so waiting requests don't all wake together
 
 
+_inflight: dict = {}  # request -> task, while it is running
+
+
 async def request_json(url: str, headers: dict = None, retries: int = 2):
+    """_fetch_json, except that identical requests made at the same time are sent to Roblox once and share the answer.
+    A person's request never joins a background one, so it never waits in the background line."""
+    key = (url, bool(headers), retries, _FAST.get())
+    if (task := _inflight.get(key)) is None:
+        task = _inflight[key] = asyncio.create_task(_fetch_json(url, headers, retries))
+
+        def done(t):
+            _inflight.pop(key, None)
+            if not t.cancelled():
+                t.exception()  # every waiter may have given up: don't log "exception was never retrieved"
+
+        task.add_done_callback(done)
+    return await asyncio.shield(task)  # one waiter cancelling must not cancel the others
+
+
+async def _fetch_json(url: str, headers: dict = None, retries: int = 2):
     """GET json, paced per API. On HTTP 429 the whole API pauses for Retry-After (up to 15s) and the request retries."""
     gate, session = _gate_for(url), get_session()
     for attempt in range(retries + 1):
@@ -701,6 +721,18 @@ def _game_data(game: dict, vote_map: dict, icon_map: dict, thumb_map: dict, link
     }
 
 
+_UNIVERSE_CACHE = TTLCache(7 * DAY, 100_000)  # place id -> universe id (never changes for a place)
+
+
+async def _universe_id(place_id: str) -> Optional[int]:
+    if (cached := _UNIVERSE_CACHE.get(place_id)) is not None:
+        return cached
+    universe = await request_json(f"https://apis.roblox.com/universes/v1/places/{place_id}/universe")
+    if universe_id := universe.get("universeId"):
+        _UNIVERSE_CACHE.put(place_id, universe_id)
+    return universe_id
+
+
 async def fetch_game_data(link: str, with_links: bool = False, thumbs: int = 0) -> dict:
     """Everything a game card needs for one Roblox game link."""
     _FAST.set(True)  # only commands call this (the feed uses build_game_data_batch), so go to the front of the line
@@ -713,8 +745,7 @@ async def fetch_game_data(link: str, with_links: bool = False, thumbs: int = 0) 
         return cached
     extras = growth = None
     try:
-        universe = await request_json(f"https://apis.roblox.com/universes/v1/places/{place_id}/universe")
-        if not (universe_id := universe.get("universeId")):
+        if not (universe_id := await _universe_id(place_id)):
             raise GameStatsError("I couldn't find that game.")
         # votes, icon and screenshots only need the universe id, so they load while the details do
         extras = asyncio.create_task(_fetch_extras(str(universe_id), thumbs))
@@ -763,8 +794,7 @@ async def fetch_game_basic(link: str) -> dict:
     if (cached := _GAME_CACHE.get((place_id, "basic"))) is not None:
         return cached
     try:
-        universe = await request_json(f"https://apis.roblox.com/universes/v1/places/{place_id}/universe")
-        if not (universe_id := universe.get("universeId")):
+        if not (universe_id := await _universe_id(place_id)):
             raise GameStatsError("I couldn't find that game.")
         details = await request_json(f"https://games.roblox.com/v1/games?universeIds={universe_id}")
     except aiohttp.ClientResponseError as e:
@@ -1590,10 +1620,13 @@ async def sample_watched(bot, slot: int):
     rows = await db.watches()
     if not rows:
         return
-    ids = [w["uid"] for w in rows]
+    # games the feed or /search read moments ago don't need asking again
+    fresh = await db.recent_ccu(int(time.time()) - SAMPLE_REUSE_SECONDS)
+    ids = [w["uid"] for w in rows if w["uid"] not in fresh]
     # the default budget (200 requests = 10,000 games) would silently skip the newest games once more are tracked
     games = await fetch_game_details(ids, budget=len(ids) // DETAILS_CHUNK + 25)
-    ccu = {g["id"]: g.get("playing", 0) for g in games}
+    ccu = {w["uid"]: fresh[w["uid"]] for w in rows if w["uid"] in fresh}
+    ccu.update({g["id"]: g.get("playing", 0) for g in games})
     await db.add_samples([(uid, slot, c) for uid, c in ccu.items()])
     await _fire_alarms(bot, ccu)
 

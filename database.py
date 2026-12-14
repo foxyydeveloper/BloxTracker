@@ -587,6 +587,11 @@ async def save_games(rows):
     )
 
 
+async def recent_ccu(since: int) -> dict:
+    """uid -> CCU of the games read from Roblox since `since`."""
+    return {r["uid"]: r["ccu"] for r in await query("SELECT uid, ccu FROM games WHERE seen >= ?", (since,))}
+
+
 async def search_pool(ccu: tuple, visits: tuple, days: Optional[tuple], keywords: tuple, limit: int) -> list:
     """Universe ids of recently seen games that COULD fit (CCU band widened, visits only upper-bounded because
     they only grow), closest to the middle of the CCU range first. Games known to have no Discord are left out."""
