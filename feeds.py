@@ -909,6 +909,7 @@ class GameView(discord.ui.LayoutView):
 
         if extra := fill_prompt(prompt, game):
             self.add_item(discord.ui.Container(discord.ui.TextDisplay(extra)))
+            self.add_item(discord.ui.Container(discord.ui.TextDisplay(fill_prompt("``<game_link>``", game))))
 
 
 # ============================================================ 4. DISCOVERY (shared by the feed and /search)
@@ -1550,7 +1551,7 @@ async def search_command(
     await status(_summary(len(shown), rules) + note)
     for data in shown:
         try:
-            await interaction.followup.send(view=GameView(data), ephemeral=ephemeral)
+            await interaction.followup.send(view=GameView(data, prompt=PROMPT), ephemeral=ephemeral)
         except discord.HTTPException as e:
             print(f"[search] couldn't send {data['universe_id']}: HTTP {e.status} {e.text}")
         await asyncio.sleep(SEND_DELAY)
@@ -2031,7 +2032,7 @@ async def stats(interaction: discord.Interaction, game: str):
     except GameStatsError as e:
         return await interaction.followup.send(str(e), ephemeral=True)
     status = "Claimed" if await db.claim(data["universe_id"]) else "Unclaimed"  # from the claim system (claims.py)
-    await interaction.followup.send(view=GameView(data, detailed=True, status=status))
+    await interaction.followup.send(view=GameView(data, detailed=True, status=status, prompt=PROMPT))
 
 
 @stats.autocomplete("game")
