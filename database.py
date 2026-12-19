@@ -902,6 +902,84 @@ async def delete_discord_wait(rid: int, user_id: Optional[int] = None) -> bool:
     return bool(await execute("DELETE FROM discord_waiting WHERE id = ? AND user_id = ?", (rid, user_id)))
 
 
+# ------------------------------------------------------------------ ranked lists (/top, /games, AI)
+
+CUR_WINDOW = 40 * 60  # a game's "current" CCU is its newest sample from the last 40 minutes
+RANK_SORTS = {
+    "ccu": "ccu DESC",
+    "growth_1d": "g1 DESC",
+    "growth_7d": "g7 DESC",
+    "visits": "(visits IS NULL), visits DESC",
+    "newest": "(created IS NULL), created DESC",
+}
+
+
+def _query_fresh(sql: str, args) -> list:
+    """A heavy read on its own connection, so it never holds up the small lookups on the shared reader."""
+    conn = sqlite3.connect(DB_PATH, check_same_thread=False)
+    try:
+        conn.row_factory = sqlite3.Row
+        conn.execute("PRAGMA query_only=ON")
+        conn.execute("PRAGMA temp_store=MEMORY")
+        return [dict(r) for r in conn.execute(sql, args)]
+    finally:
+        conn.close()
+
+
+async def ranked_games(ccu=None, visits=None, days=None, keywords=(), sort: str = "ccu", min_growth=None,
+                       min_base: int = 20, limit: int = 500) -> list:
+    """Tracked games ranked from the saved 15-minute samples.
+    Each row: uid, name, place_id, ccu (newest sample), ts, visits / created (None if the game isn't in the pool yet),
+    g1 / g7 = CCU growth in % over ~1 day / ~7 days (None when there is no sample close enough, or the old CCU
+    was below `min_base`, which keeps 3 -> 30 CCU from topping a growth ranking).
+    ccu / visits = (min, max), days = (min age, max age) in days, keywords = any word in the name.
+    Growth sorts only return games that HAVE that growth; min_growth (%) applies to the sort's period (7d for growth_7d, else 1d)."""
+    now = int(time.time())
+    order = RANK_SORTS.get(sort, RANK_SORTS["ccu"])
+    args: dict = {
+        "cur": now - CUR_WINDOW, "base": int(min_base), "limit": int(limit),
+        "t1": now - 86400 * GROWTH_DAYS[0], "t7": now - 86400 * GROWTH_DAYS[1],
+    }
+    args["t1lo"], args["t1hi"] = args["t1"] - GROWTH_TOL[0], args["t1"] + GROWTH_TOL[0]
+    args["t7lo"], args["t7hi"] = args["t7"] - GROWTH_TOL[1], args["t7"] + GROWTH_TOL[1]
+    conds = ["1"]
+    if ccu:
+        conds.append("ccu BETWEEN :ccu_lo AND :ccu_hi")
+        args["ccu_lo"], args["ccu_hi"] = ccu
+    if visits:
+        conds.append("visits BETWEEN :vis_lo AND :vis_hi")
+        args["vis_lo"], args["vis_hi"] = visits
+    if days:
+        conds.append("created BETWEEN :cr_lo AND :cr_hi")
+        args["cr_lo"], args["cr_hi"] = now - days[1] * 86400, now - days[0] * 86400
+    if keywords:
+        marks = []
+        for i, word in enumerate(keywords):
+            args[f"k{i}"] = word.lower()
+            marks.append(f"instr(lower(name), :k{i}) > 0")
+        conds.append("(" + " OR ".join(marks) + ")")
+    col = "g7" if sort == "growth_7d" else "g1"
+    if sort in ("growth_1d", "growth_7d"):
+        conds.append(f"{col} IS NOT NULL")
+    if min_growth is not None:
+        conds.append(f"{col} >= :mg")
+        args["mg"] = float(min_growth)
+    sql = (
+        "WITH cur AS (SELECT uid, ccu, MAX(ts) AS ts FROM samples WHERE ts >= :cur GROUP BY uid), "
+        "b1 AS (SELECT uid, ccu, MIN(ABS(ts - :t1)) AS gap FROM samples WHERE ts BETWEEN :t1lo AND :t1hi GROUP BY uid), "
+        "b7 AS (SELECT uid, ccu, MIN(ABS(ts - :t7)) AS gap FROM samples WHERE ts BETWEEN :t7lo AND :t7hi GROUP BY uid) "
+        "SELECT * FROM ("
+        "SELECT w.uid AS uid, w.name AS name, w.place_id AS place_id, cur.ccu AS ccu, cur.ts AS ts, "
+        "g.visits AS visits, g.created AS created, "
+        "CASE WHEN b1.ccu >= :base THEN (cur.ccu - b1.ccu) * 100.0 / b1.ccu END AS g1, "
+        "CASE WHEN b7.ccu >= :base THEN (cur.ccu - b7.ccu) * 100.0 / b7.ccu END AS g7 "
+        "FROM cur JOIN watches w ON w.uid = cur.uid LEFT JOIN games g ON g.uid = cur.uid "
+        "LEFT JOIN b1 ON b1.uid = cur.uid LEFT JOIN b7 ON b7.uid = cur.uid"
+        f") WHERE {' AND '.join(conds)} ORDER BY {order}, ccu DESC LIMIT :limit"
+    )
+    return await asyncio.to_thread(_query_fresh, sql, args)
+
+
 # ------------------------------------------------------------------ admin export (/admin-data-request)
 
 EXPORT_GZ_ROWS = 50_000  # tables bigger than this are exported gzip-compressed

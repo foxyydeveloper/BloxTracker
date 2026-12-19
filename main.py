@@ -4,6 +4,8 @@
     database.py  SQLite storage and queries
     feeds.py     settings, Roblox client, game cards, auto feed, /search /watch /remind /stats /feedscan
     graphs.py    /ccu-graph (CCU history chart with 1d / 7d growth)
+    lists.py     /top and /games: ranked lists of tracked games (growth, CCU, visits, age) with paged embeds
+    ai.py        plain-language commands when the bot is @mentioned or replied to (Claude / Gemini / ChatGPT with fallback)
     claims.py    claim system (game link -> card, marked DMed), /mark (Executives mark GCs), daily GC claim logs
     tickets.py   /submit-game /remove-game /transcript /log and the transcript renderer
 """
@@ -18,8 +20,10 @@ from discord.ext import commands
 
 import claims
 import database as db
+import ai
 import feeds
 import graphs
+import lists
 import tickets
 
 
@@ -95,7 +99,9 @@ bot = BloxBot()
 feeds.register(bot)
 tickets.register(bot)
 graphs.register(bot)
+lists.register(bot)
 claims.register(bot)
+ai.register(bot)
 
 
 @bot.tree.error

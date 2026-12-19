@@ -60,9 +60,9 @@ PROMPT = "``*Hey there! Hope you're doing well!\nI'm reaching out from Evernight
 
 # --- /search
 MAX_LIMIT = 100  # most games one /search can return
-SEARCH_SECONDS = 15  # live discovery time, only used when the saved games don't fill the limit
+SEARCH_SECONDS = 25  # live discovery time, only used when the saved games don't fill the limit
 SEARCH_CHECK_SECONDS = 45  # Discord-checking time per pass
-SEARCH_POOL = 1500  # saved games re-checked live per search
+SEARCH_POOL = 3000  # saved games re-checked live per search
 SEARCH_COOLDOWN = 30  # seconds, per user
 MAX_KEYWORDS = 5
 SEND_DELAY = 0.25  # seconds between result cards
@@ -77,19 +77,19 @@ MAX_REMIND_HOURS = 720  # 30 days
 REMIND_POLL = 15  # seconds between checks for due reminders
 
 # --- feed scanning
-SCAN_GAP_SECONDS = 3  # pause between scans
-DISCOVERY_SECONDS = 20  # each scan reads charts + searches for this long
-EXPLORE_WORKERS, SEARCH_WORKERS = 4, 3  # chart sorts / keyword searches read side by side
+SCAN_GAP_SECONDS = 1  # pause between scans
+DISCOVERY_SECONDS = 35  # each scan reads charts + searches for this long
+EXPLORE_WORKERS, SEARCH_WORKERS = 6, 6  # chart sorts / keyword searches read side by side
 MAX_PAUSE = 8  # a worker leaves the scan if its API is paused longer than this (after a 429)
 SORT_LIST_TTL, MAX_SORTS = 30 * 60, 60
 POSTS_PER_CYCLE = 25  # max new games posted per channel per scan
 POST_DELAY = 0.2
 DETAILS_CHUNK = 50  # Roblox rejects more than 50 universe ids per request
-DETAILS_REQUEST_BUDGET = 200
+DETAILS_REQUEST_BUDGET = 400
 DETAILS_CONCURRENCY = 6
-MAX_DISCORD_CHECKS = 300  # games checked for Discord per scan
-CHECK_SECONDS = 30
-CHECK_WORKERS = 8
+MAX_DISCORD_CHECKS = 600  # games checked for Discord per scan
+CHECK_SECONDS = 50
+CHECK_WORKERS = 12
 STRIKE_LIMIT = 15  # this many failed checks in a row ends the scan's checking
 PENDING_TTL, MAX_PENDING = 30 * 60, 1000  # matches that couldn't be checked yet are retried this long
 
@@ -110,6 +110,9 @@ CHART_VARIANTS = (
     + [("computer", c) for c in "us gb br de fr mx id ph tr ca au".split()]
     + [("phone", c) for c in "us gb br de id ph".split()]
     + [("computer", c) for c in "es it ru jp kr th vn pl nl in ar co cl sa za".split()]
+    + [("computer", c) for c in "se no dk fi pt ro ua cz hu gr il ae eg ng ke pe ve ec uy my sg nz ie at ch be tw hk".split()]
+    + [("phone", c) for c in "es it ru jp kr th vn pl nl in ar co cl sa za mx ca au tr fr de".split()]
+    + [("console", c) for c in "us gb br de fr mx ca au".split()]
 )
 
 # Words in the titles of brand-new games; one in three searches uses these
@@ -136,6 +139,23 @@ SEARCH_KEYWORDS = _words("""simulator, tycoon, obby, tower defense, rng, idle, c
     futuristic, galaxy, planet, laser, strategy, puzzle, maze, logic, escape room, card, board game, chess, math,
     learn, typing, coding, education, drawing, art, dinosaur, shark, cat, dog, slime, tamer, creature, wolf, bear,
     fox, bunny, fantasy pets, western, cowboy, desert, ocean, jungle, winter, christmas, halloween, summer""")
+
+
+SEARCH_KEYWORDS = list(dict.fromkeys(SEARCH_KEYWORDS + _words("""skibidi, sigma, rizz, tung tung, sahur, italian brainrot, steal a, garden, plants, fisch, blade, dead rails,
+    pls donate, escape, tsunami, cart ride, elevator, climb, speed, run, bank, heist, rob, cops, robbers, bounty, mafia, cartel,
+    gang, street, dodgeball, penalty, darts, pool, bowling, paintball, laser tag, capture the flag, king of the hill, bedwars,
+    skywars, survive, disaster, flood, tornado, volcano, nuke, bomb, defense, wave, endless, infinite, afk, farm, hatch, evolve,
+    fuse, mutation, dna, cube, block, pixel, voxel, toy, doll, 2d, 3d, vr, coop, multiplayer, solo, story mode, campaign, empire,
+    city builder, colony, settlement, viking, knights, world, land, adventures, legends, wars, online, rush, clash, ultimate,
+    mega, super, extreme, hyper, epic, mini, tiny, giant, crazy, insane, ridiculous, chaos, mayhem, madness, fun, funny,
+    meme, troll, noob, pro, hard, impossible, easy, speedrun, rank, level, xp, grind, farm and sell, stock, market, trade,
+    auction, bakery tycoon, restaurant tycoon, car dealership, gas station, truck, tow, race, formula, kart, rally, offroad,
+    parking, traffic, police chase, jailbreak, prison life, school, high school, college, university, teacher, student,
+    baby, mom, dad, brother, sister, adopt, pets, vet, zoo, aquarium, safari, farm life, ranch, horse, unicorn, mermaid,
+    fairy, princess, prince, royal, castle tycoon, ice cream, candy, cake, pizza tycoon, burger, sushi, ramen, coffee,
+    boba, tea, drink, juice, food, chef, kitchen, mukbang, eat, hungry, feed, grow up, age, time, clock, future, past,
+    ancient, egypt, rome, greek, mythology, god, angel, demon, devil, hell, heaven, soul, spirit, ghost hunt, paranormal,
+    cursed, curse, evil, dark, shadow, light, fire, water, earth, wind, lightning, storm, rain, snow, ice, lava, rock, sand""")))
 
 
 def _validate_feeds():
@@ -319,7 +339,7 @@ class _Gate:
 
 # name -> (start, slowest, fastest) in requests per second
 _GATES = {
-    "explore": _Gate(1.0, 0.15, 4), "search": _Gate(1.0, 0.15, 3), "games": _Gate(4.0, 0.5, 12),
+    "explore": _Gate(1.5, 0.15, 5), "search": _Gate(1.5, 0.15, 4), "games": _Gate(5.0, 0.5, 15),
     "thumbs": _Gate(3.0, 0.5, 8), "groups": _Gate(3.0, 0.3, 8), "users": _Gate(3.0, 0.3, 8), "other": _Gate(3.0, 0.3, 8),
 }
 _GATE_HOSTS = (
@@ -1317,30 +1337,10 @@ async def _post_all(bot, selected: list, datas: dict):
         await db.flush()
 
 
-async def run_cycle(bot, post: bool = True) -> dict:
-    """One scan. With post=False nothing is posted or remembered (dry run). Returns a report."""
-    global _scan_lock
-    _scan_lock = _scan_lock or asyncio.Lock()
-    async with _scan_lock:  # a manual /feedscan never overlaps the timed scan
-        return await _run_cycle(bot, post)
-
-
-async def _run_cycle(bot, post: bool) -> dict:
-    LAST_WARNINGS.clear()
-    ids, report = await discover(DISCOVERY_SECONDS, EXPLORE_WORKERS, SEARCH_WORKERS)
-    # Games that can never match a feed are still fetched once so their CCU can be tracked; they are skipped
-    # only while already tracked (the watch loop samples them) or recently seen below the tracking minimum.
-    tracked = await db.tracked_ids()
-    fresh = [i for i in ids if not (db.is_never(i) and (i in tracked or db.recently_low(i)))]
-    games = await fetch_game_details(list(dict.fromkeys(fresh + _pending_ids(time.time()))))  # plus last scan's unchecked matches
-    aged = await ingest(games)
-    sorts_read = sum(n for n, _ in report["charts"].values())
-    report.update(found=len(ids), details=len(games), skipped=len(ids) - len(fresh), posted_mode=post, feeds=[])
-    print(
-        f"[feed] {sorts_read} sorts + {report['searches']} searches ({report['sorts_failed'] + report['searches_failed']} failed): "
-        f"{len(ids)} games, {report['skipped']} skipped, {len(games)} with details | {gate_report()}"
-    )
-
+async def _match_and_post(bot, aged: list, post: bool, report: dict) -> dict:
+    """Feed matching for games whose details were just read: filter, Discord-check, post. Fills report['feeds'] and
+    report['discord_check']. Used by the scan AND by the 15-minute pass over every tracked game.
+    Returns {universe id: links} for the games found with a Discord."""
     per_feed = [(f, _ranked(aged, f, db.posted_ids(f["channel_id"]))) for f in FEEDS]
     candidates = _interleave([m for _, m in per_feed])  # take turns between channels so each gets a share
     links_by_id: dict = {}  # universe id -> links, only games with a Discord on the game or group
@@ -1371,6 +1371,34 @@ async def _run_cycle(bot, post: bool) -> dict:
             elif uid in links_by_id:  # the full lookup failed this time, but the quick check had found one
                 d["links"] = links_by_id[uid]
         await _post_all(bot, selected, datas)
+    return links_by_id
+
+
+async def run_cycle(bot, post: bool = True) -> dict:
+    """One scan. With post=False nothing is posted or remembered (dry run). Returns a report."""
+    global _scan_lock
+    _scan_lock = _scan_lock or asyncio.Lock()
+    async with _scan_lock:  # a manual /feedscan never overlaps the timed scan
+        return await _run_cycle(bot, post)
+
+
+async def _run_cycle(bot, post: bool) -> dict:
+    LAST_WARNINGS.clear()
+    ids, report = await discover(DISCOVERY_SECONDS, EXPLORE_WORKERS, SEARCH_WORKERS)
+    # Games that can never match a feed are still fetched once so their CCU can be tracked; they are skipped
+    # only while already tracked (the watch loop samples them) or recently seen below the tracking minimum.
+    tracked = await db.tracked_ids()
+    fresh = [i for i in ids if not (db.is_never(i) and (i in tracked or db.recently_low(i)))]
+    games = await fetch_game_details(list(dict.fromkeys(fresh + _pending_ids(time.time()))))  # plus last scan's unchecked matches
+    aged = await ingest(games)
+    sorts_read = sum(n for n, _ in report["charts"].values())
+    report.update(found=len(ids), details=len(games), skipped=len(ids) - len(fresh), posted_mode=post, feeds=[])
+    print(
+        f"[feed] {sorts_read} sorts + {report['searches']} searches ({report['sorts_failed'] + report['searches_failed']} failed): "
+        f"{len(ids)} games, {report['skipped']} skipped, {len(games)} with details | {gate_report()}"
+    )
+
+    links_by_id = await _match_and_post(bot, aged, post, report)
     if post:  # /remind-on-discord: tell people whose game has linked a Discord since they asked
         try:
             await check_discord_reminders(bot, links_by_id)
@@ -1631,6 +1659,37 @@ async def sample_watched(bot, slot: int):
     ccu.update({g["id"]: g.get("playing", 0) for g in games})
     await db.add_samples([(uid, slot, c) for uid, c in ccu.items()])
     await _fire_alarms(bot, ccu)
+    _start_tracked_feed(bot, games)
+
+
+_tracked_feed_task: Optional[asyncio.Task] = None
+
+
+def _start_tracked_feed(bot, games: list):
+    """Every game the 15-minute sampler just read also goes through the feed filters (saved to the pool, matched,
+    Discord-checked, posted). Games that climbed into a feed's range are found even if no chart or search shows them.
+    Runs in the background (the sampler must not wait for it) and never overlaps a previous run."""
+    global _tracked_feed_task
+    if not games or (_tracked_feed_task is not None and not _tracked_feed_task.done()):
+        return
+
+    async def work():
+        global _scan_lock
+        aged = await ingest(games)  # also refreshes visits / age in the pool, which /games filters on
+        _scan_lock = _scan_lock or asyncio.Lock()
+        async with _scan_lock:  # never at the same time as a scan or /feedscan
+            report: dict = {"feeds": []}
+            await _match_and_post(bot, aged, True, report)
+            await db.flush()
+            posted = sum(len(e["posted"]) for e in report["feeds"])
+            print(f"[feed] tracked-games pass: {len(games)} games read, {posted} posted")
+
+    def done(t):
+        if not t.cancelled() and t.exception():
+            traceback.print_exception(type(t.exception()), t.exception(), t.exception().__traceback__)
+
+    _tracked_feed_task = asyncio.get_running_loop().create_task(work(), name="tracked-feed")
+    _tracked_feed_task.add_done_callback(done)
 
 
 async def _fire_alarms(bot, ccu: dict):
