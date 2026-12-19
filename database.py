@@ -40,7 +40,7 @@ SAMPLE_KEEP = 14 * 86400  # /watch CCU samples
 NEVER_MAX = 300_000  # permanently rejected game ids kept
 STALE_SUBMISSION = 300  # a submission that never got a ticket (crash) stops blocking after this
 MAINTENANCE_SECONDS = 600
-AUTO_TRACK_MIN_CCU = 20  # games seen with a CCU in [MIN, MAX] are tracked automatically
+AUTO_TRACK_MIN_CCU = 10  # games seen with a CCU in [MIN, MAX] are tracked automatically (every search, Discord or not)
 AUTO_TRACK_MAX_CCU = 1_000_000
 AUTO_TRACK_GRACE = 3 * 86400  # an auto-tracked game that stays below the minimum this long is dropped
 MAX_AUTO_TRACK = 500_000
@@ -900,6 +900,86 @@ async def delete_discord_wait(rid: int, user_id: Optional[int] = None) -> bool:
     if user_id is None:
         return bool(await execute("DELETE FROM discord_waiting WHERE id = ?", (rid,)))
     return bool(await execute("DELETE FROM discord_waiting WHERE id = ? AND user_id = ?", (rid, user_id)))
+
+
+# ------------------------------------------------------------------ admin export (/admin-data-request)
+
+EXPORT_GZ_ROWS = 50_000  # tables bigger than this are exported gzip-compressed
+EXPORT_CHECK_EVERY = 2000  # rows between size checks while writing
+
+
+def _write_table(cur, cols: list, base: str, gz: bool, max_bytes: int) -> list:
+    """Writes one table as CSV (split into parts if a part would pass max_bytes). Returns the file paths."""
+    import csv
+    import gzip
+    import io
+
+    paths: list = []
+    state: dict = {}
+
+    def start():
+        ext = ".csv.gz" if gz else ".csv"
+        path = f"{base}.part{len(paths) + 1}{ext}"
+        paths.append(path)
+        raw = open(path, "wb")
+        stream = gzip.GzipFile(fileobj=raw, mode="wb") if gz else raw
+        text = io.TextIOWrapper(stream, encoding="utf-8", newline="")
+        writer = csv.writer(text)
+        writer.writerow(cols)
+        state.update(raw=raw, stream=stream, text=text, writer=writer)
+
+    def finish():
+        state["text"].close()  # closes the gzip stream (writes its trailer) or the raw file
+        state["raw"].close()
+
+    def size_now() -> int:
+        state["text"].flush()
+        if gz:
+            state["stream"].flush()
+        return state["raw"].tell()
+
+    start()
+    n = 0
+    for row in cur:
+        state["writer"].writerow(row)
+        n += 1
+        if n % EXPORT_CHECK_EVERY == 0 and size_now() > max_bytes * 0.95:
+            finish()
+            start()
+    finish()
+    if len(paths) == 1:  # a single part needs no ".part1" in its name
+        final = paths[0].replace(".part1", "", 1)
+        os.replace(paths[0], final)
+        paths = [final]
+    return paths
+
+
+def _export_all(directory: str, max_bytes: int) -> list:
+    conn = sqlite3.connect(DB_PATH, check_same_thread=False)
+    try:
+        conn.execute("PRAGMA query_only=ON")
+        names = [r[0] for r in conn.execute(
+            "SELECT name FROM sqlite_master WHERE type = 'table' AND name NOT LIKE 'sqlite_%' ORDER BY name"
+        )]
+        stamp = time.strftime("%Y%m%d-%H%M%S")
+        out = []
+        for name in names:
+            total = conn.execute(f'SELECT COUNT(*) FROM "{name}"').fetchone()[0]
+            cur = conn.execute(f'SELECT * FROM "{name}"')
+            cols = [d[0] for d in cur.description]
+            base = os.path.join(directory, f"{name}-{stamp}")
+            out += _write_table(cur, cols, base, total > EXPORT_GZ_ROWS, max_bytes)
+        return out
+    finally:
+        conn.close()
+
+
+async def export_tables(directory: str, max_bytes: int) -> list:
+    """Dumps EVERY table (submissions, samples = CCU graphs, watches, watchers, alarms, reminders, discord_waiting,
+    claimed_games, dm_log, game_gcs, posted, never, discord_cache, games, meta...) into one CSV file each
+    (gzip for big tables, split into parts that fit `max_bytes`). Returns the file paths."""
+    await flush()  # write what is only in memory first
+    return await asyncio.to_thread(_export_all, directory, max_bytes)
 
 
 # ------------------------------------------------------------------ housekeeping

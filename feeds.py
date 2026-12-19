@@ -21,6 +21,7 @@ import math
 import os
 import random
 import re
+import tempfile
 import time
 import traceback
 import uuid
@@ -910,7 +911,7 @@ class GameView(discord.ui.LayoutView):
             f"**Like Ratio:** {data['ratio']}",
         ]
         growth = data.get("growth")
-        if growth and any(x is not None for x in growth):
+        if growth is not None:  # always shown (N/A until the game has a day / a week of saved CCU)
             stats.append(f"**CCU Growth:** 1d {fmt_growth(growth[0])} • 7d {fmt_growth(growth[1])}")
         if detailed:
             stats.append(f"**Max Players:** {game.get('maxPlayers', 'N/A')}")
@@ -1503,7 +1504,8 @@ async def find_games(limit: int, rules: dict, status=None) -> tuple:
         # games the feed rejected for good are skipped, but only when this search can't want them either
         days = rules.get("days_old")
         skip_never = days is not None and days[1] <= MAX_AGE_DAYS and rules["visits"][1] <= MAX_VISITS
-        new = [i for i in ids if i not in live and not (skip_never and db.is_never(i))]
+        tracked = await db.tracked_ids()  # untracked games are always read once, so their CCU history can start
+        new = [i for i in ids if i not in live and not (skip_never and db.is_never(i) and (i in tracked or db.recently_low(i)))]
         info["discovered"] = len(new)
         await refresh(new)
         picked = await _take_with_discord(_ranked(live.values(), rules), limit, links_by_id)
@@ -2110,8 +2112,44 @@ async def feedscan(interaction: discord.Interaction, post: bool = False):
     await interaction.followup.send(format_report(report), ephemeral=True)
 
 
+@app_commands.command(name="admin-data-request", description="Get every database table as files (admin only)")
+@app_commands.guild_only()
+@admin_only()
+async def admin_data_request(interaction: discord.Interaction):
+    await interaction.response.defer(ephemeral=True)
+    limit = interaction.guild.filesize_limit if interaction.guild else 8 * 1024 * 1024
+    try:
+        with tempfile.TemporaryDirectory() as tmp:
+            paths = await db.export_tables(tmp, int(limit * 0.8))
+            if not paths:
+                return await interaction.followup.send("The database has no tables.", ephemeral=True)
+            batches, cur, size = [], [], 0
+            for p in paths:  # Discord: 10 files and a total size limit per message
+                s = os.path.getsize(p)
+                if cur and (len(cur) >= 10 or size + s > limit * 0.95):
+                    batches.append(cur)
+                    cur, size = [], 0
+                cur.append(p)
+                size += s
+            batches.append(cur)
+            await interaction.followup.send(
+                f"📦 Database export: **{len(paths)} file(s)** in {len(batches)} message(s). "
+                "Big tables (like CCU samples) are `.csv.gz` and split into parts if needed.", ephemeral=True,
+            )
+            for i, batch in enumerate(batches, 1):
+                try:
+                    await interaction.followup.send(
+                        f"Part {i}/{len(batches)}", files=[discord.File(p, filename=os.path.basename(p)) for p in batch], ephemeral=True
+                    )
+                except discord.HTTPException as e:
+                    await interaction.followup.send(f"Couldn't send part {i}: HTTP {e.status} {e.text[:200]}", ephemeral=True)
+    except Exception as e:
+        traceback.print_exc()
+        await interaction.followup.send(f"Export failed: {e!r}"[:1900], ephemeral=True)
+
+
 def register(bot):
-    for cmd in (stats, prompt_command, feedscan, search_command, watch_command, unwatch_command, watchlist_command,
+    for cmd in (stats, prompt_command, feedscan, admin_data_request, search_command, watch_command, unwatch_command, watchlist_command,
                 remind_command, reminders_command, remind_on_discord_command, discord_reminders_command):
         bot.tree.add_command(cmd)
 
