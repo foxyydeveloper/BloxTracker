@@ -690,16 +690,23 @@ async def find_watches(text: str, limit: int = 25, manual_only: bool = False) ->
 
 
 async def find_graph_games(user_id: int, text: str, limit: int = 25) -> list:
-    """Tracked games matching a typed name (for /ccu-graph). Every word typed must appear in the name, in any order.
-    Best first: exact name, then names starting with it, then this person's own games, then highest latest CCU."""
-    text = text.lower().strip()
+    """Tracked games matching a typed name (for /ccu-graph, /stats suggestions and the AI). Every word typed must
+    appear in the name, in any order. Best first: exact name, names starting with it, this person's own games,
+    then highest known CCU. Nothing typed = just this person's own games (never a scan of every tracked game)."""
+    text = " ".join((text or "").lower().split())[:100]
+    limit = max(1, min(int(limit), 50))
+    if not text:
+        return await query(
+            "SELECT w.uid, w.name, w.place_id FROM watches w JOIN watchers r ON r.uid = w.uid "
+            "WHERE r.user_id = ? ORDER BY w.name LIMIT ?", (user_id, limit),
+        )
     words = text.split()[:6]
-    where = " AND ".join("instr(lower(w.name), ?) > 0" for _ in words) or "1"
+    where = " AND ".join("instr(lower(w.name), ?) > 0" for _ in words)
+    # CCU comes from the games table (one primary-key lookup) instead of a sub-select on the samples of every match
     return await query(
-        f"SELECT w.uid, w.name, w.place_id FROM watches w WHERE {where} "
+        f"SELECT w.uid, w.name, w.place_id FROM watches w LEFT JOIN games g ON g.uid = w.uid WHERE {where} "
         "ORDER BY (lower(w.name) = ?) DESC, (instr(lower(w.name), ?) = 1) DESC, "
-        "EXISTS (SELECT 1 FROM watchers r WHERE r.uid = w.uid AND r.user_id = ?) DESC, "
-        "(SELECT s.ccu FROM samples s WHERE s.uid = w.uid ORDER BY s.ts DESC LIMIT 1) DESC "
+        "(w.uid IN (SELECT uid FROM watchers WHERE user_id = ?)) DESC, COALESCE(g.ccu, 0) DESC "
         "LIMIT ?",
         (*words, text, text, user_id, limit),
     )
@@ -716,6 +723,7 @@ def slot_of(epoch: float) -> int:
 async def add_samples(rows):
     """rows: (uid, epoch, ccu)."""
     await execute_many("INSERT OR REPLACE INTO samples VALUES (?, ?, ?)", rows, chunk=500)
+    _rank_cache.clear()  # new samples: ranked lists must be rebuilt
 
 
 async def samples_since(since: int, uids=None) -> dict:
@@ -914,6 +922,11 @@ RANK_SORTS = {
 }
 
 
+RANK_CACHE_TTL = 60  # seconds a ranked list is reused: the samples only change every 15 minutes
+RANK_CACHE_MAX = 64
+_rank_cache: dict = {}  # repr(params) -> (monotonic time, rows)
+
+
 def _query_fresh(sql: str, args) -> list:
     """A heavy read on its own connection, so it never holds up the small lookups on the shared reader."""
     conn = sqlite3.connect(DB_PATH, check_same_thread=False)
@@ -934,6 +947,9 @@ async def ranked_games(ccu=None, visits=None, days=None, keywords=(), sort: str 
     was below `min_base`, which keeps 3 -> 30 CCU from topping a growth ranking).
     ccu / visits = (min, max), days = (min age, max age) in days, keywords = any word in the name.
     Growth sorts only return games that HAVE that growth; min_growth (%) applies to the sort's period (7d for growth_7d, else 1d)."""
+    cache_key = repr((ccu, visits, days, tuple(keywords or ()), sort, min_growth, int(min_base), int(limit)))
+    if (hit := _rank_cache.get(cache_key)) and time.monotonic() - hit[0] < RANK_CACHE_TTL:
+        return list(hit[1])  # the same list asked again within a minute: instant
     now = int(time.time())
     order = RANK_SORTS.get(sort, RANK_SORTS["ccu"])
     args: dict = {
@@ -977,7 +993,11 @@ async def ranked_games(ccu=None, visits=None, days=None, keywords=(), sort: str 
         "LEFT JOIN b1 ON b1.uid = cur.uid LEFT JOIN b7 ON b7.uid = cur.uid"
         f") WHERE {' AND '.join(conds)} ORDER BY {order}, ccu DESC LIMIT :limit"
     )
-    return await asyncio.to_thread(_query_fresh, sql, args)
+    rows = await asyncio.to_thread(_query_fresh, sql, args)
+    if len(_rank_cache) >= RANK_CACHE_MAX:
+        _rank_cache.clear()
+    _rank_cache[cache_key] = (time.monotonic(), rows)
+    return list(rows)
 
 
 # ------------------------------------------------------------------ admin export (/admin-data-request)

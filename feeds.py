@@ -2087,6 +2087,9 @@ async def _live_search(query: str, limit: int = 10) -> list:
     games = await fetch_game_details(ids, budget=2) if ids else []
     order = {uid: n for n, uid in enumerate(ids)}  # keep Roblox's own ranking
     games = sorted((g for g in games if g.get("rootPlaceId")), key=lambda g: order.get(g.get("id"), 99))
+    for g in games:  # the place -> universe id is now known, so opening one of these games skips that lookup
+        if g.get("id"):
+            _UNIVERSE_CACHE.put(str(g["rootPlaceId"]), g["id"])
     if games:
         _SUGGEST_CACHE.put(key, games)
     return games
@@ -2134,7 +2137,7 @@ async def stats(interaction: discord.Interaction, game: str):
 async def _stats_games(interaction: discord.Interaction, current: str):
     """Selectable suggestions while typing: games the bot tracks first, then any Roblox game. A pasted link gets none."""
     current = (current or "").strip()
-    if PLACE_RE.search(current):
+    if not is_scout(interaction.user) or PLACE_RE.search(current):  # autocomplete skips the tree's role check
         return []
     choices, seen = [], set()
 
