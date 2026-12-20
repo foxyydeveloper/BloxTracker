@@ -8,7 +8,7 @@ Results are shown as numbered pages in an embed (10 per page) with Prev / Next b
     1. [Game name](game link) · [Discord](discord link)
        👥 1,234 CCU · 👁 56,789 visits · 1d ▲12.3% · 7d ▼4.5%
 By default only games that have a Discord on the game or its group are listed (cached answers are free, the rest
-are checked live in order until the list is full). respond() is also what the AI layer (ai.py) calls.
+are checked live in order until the list is full).
 """
 
 import time
@@ -181,8 +181,7 @@ class ListView(discord.ui.View):
 
 
 async def respond(interaction, params: dict, title: str = "🔎 Games", ephemeral: bool = True):
-    """Builds the list and sends it. `interaction` can be a real one or the message shim from ai.py (both have
-    response.defer / followup.send). Already deferred callers pass ephemeral as they like."""
+    """Builds the list and sends it. `interaction` needs response.defer / followup.send. Already deferred callers pass ephemeral as they like."""
     items, info = await build_list(params)
     if not items:
         return await interaction.followup.send(

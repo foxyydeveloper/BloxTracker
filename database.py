@@ -690,7 +690,7 @@ async def find_watches(text: str, limit: int = 25, manual_only: bool = False) ->
 
 
 async def find_graph_games(user_id: int, text: str, limit: int = 25) -> list:
-    """Tracked games matching a typed name (for /ccu-graph, /stats suggestions and the AI). Every word typed must
+    """Tracked games matching a typed name (for /ccu-graph and /stats suggestions). Every word typed must
     appear in the name, in any order. Best first: exact name, names starting with it, this person's own games,
     then highest known CCU. Nothing typed = just this person's own games (never a scan of every tracked game)."""
     text = " ".join((text or "").lower().split())[:100]
@@ -910,7 +910,7 @@ async def delete_discord_wait(rid: int, user_id: Optional[int] = None) -> bool:
     return bool(await execute("DELETE FROM discord_waiting WHERE id = ? AND user_id = ?", (rid, user_id)))
 
 
-# ------------------------------------------------------------------ ranked lists (/top, /games, AI)
+# ------------------------------------------------------------------ ranked lists (/top, /games)
 
 CUR_WINDOW = 40 * 60  # a game's "current" CCU is its newest sample from the last 40 minutes
 RANK_SORTS = {
