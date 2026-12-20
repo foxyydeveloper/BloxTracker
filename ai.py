@@ -79,6 +79,7 @@ PAUSE_SECONDS = 300
 FATAL_PAUSE_SECONDS = 1800  # pause after a "wrong model / bad request" answer, or a wrong / empty key
 KEY_RATE_PAUSE = 60  # a rate limited key rests this long (or the Retry-After it was given, up to the max below)
 KEY_MAX_RATE_PAUSE = 300
+KEY_CREDIT_PAUSE = 300  # a key without credit is tried again after this (or at once after /ai-test)
 MAX_PARALLEL = 4  # requests to the models at the same time
 MAX_KEYS = 64  # APIKEY1 ... APIKEY64
 FAST_RULES = True  # clear requests are answered by the keyword parser without asking a model (faster, free)
@@ -250,15 +251,28 @@ class ProviderError(Exception):
         self.fatal, self.scope, self.wait = fatal, scope, wait
 
 
+def _clean_error(text: str) -> str:
+    """OpenAI answers with a JSON blob: show just its message, on one line, with links that don't unfurl into a big embed."""
+    try:
+        data = json.loads(text)
+        text = (data.get("error") or {}).get("message") or text if isinstance(data, dict) else text
+    except (json.JSONDecodeError, AttributeError, TypeError):
+        pass
+    text = " ".join(str(text).split())
+    return re.sub(r"(https?://[^\s<>]+?)([.,;]?(?:\s|$))", r"<\1>\2", text)
+
+
 def _http_error(status: int, text: str, retry_after) -> ProviderError:
-    message = f"HTTP {status}: {text[:200]}"
+    message = f"HTTP {status}: {_clean_error(text)[:260]}"
     if status == 429 and not re.search(r"insufficient|quota|billing|credit", text, re.I):  # plain rate limit: a short rest
         try:
             wait = min(KEY_MAX_RATE_PAUSE, max(5.0, float(retry_after)))
         except (TypeError, ValueError):
             wait = KEY_RATE_PAUSE
         return ProviderError(message, scope="key", wait=wait)
-    if status in (401, 403) or (status in (400, 402, 429) and _KEY_TEXT.search(text)):  # wrong key, or no credit left
+    if status in (400, 402, 429) and re.search(r"insufficient|quota|billing|credit", text, re.I):  # no credit: a top-up is the likely fix, so retry soon
+        return ProviderError(message, fatal=True, scope="key", wait=KEY_CREDIT_PAUSE)
+    if status in (401, 403) or (status in (400, 402, 429) and _KEY_TEXT.search(text)):  # wrong key
         return ProviderError(message, fatal=True, scope="key")
     return ProviderError(message, fatal=status in (400, 404))  # unknown model / rejected request, or a server error
 
@@ -367,7 +381,7 @@ def _failed(model: Model, error: Exception, fatal: bool = False):
 
 def _key_failed(key: ApiKey, error: ProviderError):
     key.last_error = _last_failure[0] = _redact(error)[:150]
-    key.paused_until = time.monotonic() + (FATAL_PAUSE_SECONDS if error.fatal else (error.wait or KEY_RATE_PAUSE))
+    key.paused_until = time.monotonic() + (error.wait or (FATAL_PAUSE_SECONDS if error.fatal else KEY_RATE_PAUSE))
     print(f"[ai] {key.label} resting: {key.last_error}")
 
 
@@ -977,10 +991,23 @@ def _n(text: str) -> float:
     return float(text.rstrip("km")) * mult
 
 
+_BELOW = r"(?:under|below|less than|fewer than|lower than|at most|max(?:imum)?|up to|no more than|<=?)"
+_ABOVE = r"(?:over|above|more than|greater than|higher than|at least|min(?:imum)?|no less than|>=?)"
+_BIG = 10**12  # "over 500 ccu" = 500 up to anything
+_NOT_UNIT = r"(?!\d|\.\d|\s*(?:days?|weeks?|visits?|ccu|players|concurrent|d\b))"  # that number belongs to the next filter
+
+
 def _find_range(t: str, label: str):
+    """'500-2000 ccu', 'ccu 500 to 2000', but also one-sided: 'under 100 ccu', 'ccu below 100', 'over 5k visits', '500+ ccu'."""
     for pattern in (rf"(?:{label})\s*(?:of|between|from|is|:)?\s*{_NUM}{_SEP}{_NUM}", rf"{_NUM}{_SEP}{_NUM}\s*(?:{label})"):
         if m := re.search(pattern, t):
             return [_n(m.group(1)), _n(m.group(2))]
+    for pattern in (rf"{_BELOW}\s*{_NUM}\s*(?:{label})", rf"(?:{label})\s*(?:is |of )?{_BELOW}\s*{_NUM}{_NOT_UNIT}", rf"{_NUM}\s*(?:{label})\s*(?:or (?:less|fewer|lower|below))"):
+        if m := re.search(pattern, t):
+            return [0, _n(m.group(1))]
+    for pattern in (rf"{_ABOVE}\s*{_NUM}\s*(?:{label})", rf"(?:{label})\s*(?:is |of )?{_ABOVE}\s*{_NUM}{_NOT_UNIT}", rf"{_NUM}\s*(?:{label})\s*(?:or (?:more|higher|above|over))", rf"{_NUM}\+\s*(?:{label})"):
+        if m := re.search(pattern, t):
+            return [_n(m.group(1)), _BIG]
     return None
 
 
@@ -1043,7 +1070,7 @@ def rule_parse(text: str, links: list) -> Optional[tuple]:
                 args[key] = rng
         if m := re.search(r"\b(?:top|first|list|show|give me)\s+(\d{1,3})\b", t) or re.search(r"\b(\d{1,3})\s+games\b", t):
             args["limit"] = int(m.group(1))
-        if m := re.search(r"(?:keywords?|named|containing|with) ([a-z0-9+ ,]+?)(?: in (?:the )?name|$)", t):
+        if m := re.search(r"(?:keywords?|named|containing) ([a-z0-9+ ,]+?)(?: in (?:the )?name|$)", t) or re.search(r"\bwith ([a-z0-9+ ,]+?) in (?:the )?name", t):
             args["keywords"] = m.group(1)
         if re.search(r"without discord|no discord|any game", t):
             args["discord_required"] = False
@@ -1288,7 +1315,10 @@ def _offline_reason(user_id: int) -> str:
     """What to answer when no model could. Everybody gets the short version, only the admin sees the technical error."""
     if not KEYS:
         return "My AI isn't connected: no API key was found. Add `APIKEY1` (an OpenAI key) to the bot's environment variables and restart me. The commands (`top games`, `graph <link>`...) still work."
-    text = "My AI isn't answering right now (API key or credit problem?). Commands like `top games` or `graph <link>` still work."
+    if re.search(r"credit|quota|billing", _last_failure[0], re.I):
+        text = "My AI is out of OpenAI credit, so an admin needs to top it up. Commands like `top games` or `graph <link>` still work."
+    else:
+        text = "My AI isn't answering right now (API key or credit problem?). Commands like `top games` or `graph <link>` still work."
     if feeds.is_admin(user_id):
         text += f"\n-# {_last_failure[0] or 'every model is resting after errors'} · run /ai-test for details"
     return text
@@ -1354,6 +1384,7 @@ async def handle(bot, message: discord.Message):
                 return await say(quick)
             ctx_text, links = (_message_text(replied) if replied else (None, []))
             plan, model, refusal = None, "", None  # plan = (action, args, tool name)
+            keyword_mode = False  # True when the AI could not answer and the simple keyword parser read a list request
             if fast := _fast_plan(user_text, links):  # clear command: no model, no waiting, no tokens
                 plan, model = (fast[0], fast[1], fast[0]), "keywords (fast)"
             elif CHAIN:
@@ -1376,6 +1407,7 @@ async def handle(bot, message: discord.Message):
                     return  # never guess at messages nobody addressed to the bot
                 if ruled := rule_parse(user_text, links):
                     plan, model = (ruled[0], ruled[1], ruled[0]), "keywords"
+                    keyword_mode = ruled[0] in ("games", "search")
                 else:
                     return await say(refusal or _offline_reason(uid))
             action, args, tool = plan
@@ -1397,6 +1429,8 @@ async def handle(bot, message: discord.Message):
             except app_commands.AppCommandError as e:
                 return await say(str(e) or "I couldn't do that.")
             _last_reply[key] = time.monotonic()
+            if keyword_mode:  # the filters of a free-text list request are only guessed by simple rules
+                await say("-# ⚠️ My AI is offline, so I read that with simple keyword rules. Filters like CCU may be off. Admin: run /ai-test.")
             _remember(key, user_text, f"[done: {tool} {json.dumps(cleaned, default=str)[:160]}]", _links_from(shim.sent))
     except Exception:
         traceback.print_exc()
