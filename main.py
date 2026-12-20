@@ -5,7 +5,7 @@
     feeds.py     settings, Roblox client, game cards, auto feed, /search /watch /remind /stats /feedscan
     graphs.py    /ccu-graph (CCU history chart with 1d / 7d growth)
     lists.py     /top and /games: ranked lists of tracked games (growth, CCU, visits, age) with paged embeds
-    ai.py        plain-language commands when the bot is @mentioned or replied to (Claude / Gemini / ChatGPT with fallback)
+    ai.py        plain-language assistant when the bot is @mentioned, replied to or followed up (OpenAI function calling, memory, maths)
     claims.py    claim system (game link -> card, marked DMed), /mark (Executives mark GCs), daily GC claim logs
     tickets.py   /submit-game /remove-game /transcript /log and the transcript renderer
 """
@@ -56,9 +56,15 @@ class BloxBot(commands.Bot):
         intents = discord.Intents.default()
         intents.message_content = True  # /log reads "done" and image uploads
         # nothing the bot posts pings anyone by default (game names can contain @everyone); sends that need a ping say so
-        super().__init__(command_prefix=commands.when_mentioned, intents=intents, tree_cls=RoleLockedTree, allowed_mentions=discord.AllowedMentions.none())
+        # help_command=None: discord.py's built-in "@Bot help" would answer instead of the AI
+        super().__init__(command_prefix=commands.when_mentioned, intents=intents, tree_cls=RoleLockedTree, help_command=None,
+                         allowed_mentions=discord.AllowedMentions.none())
         self.tasks: list = []
         self._ready_once = False
+
+    async def on_message(self, message: discord.Message):
+        """The bot has no prefix commands. Skipping commands.Bot's own handler stops it from logging a CommandNotFound traceback
+        for every "@Bot top games" (the extra listeners in ai.py / claims.py / tickets.py still receive every message)."""
 
     async def setup_hook(self):
         await db.init(never_limits=(feeds.MAX_AGE_DAYS, feeds.MAX_VISITS))

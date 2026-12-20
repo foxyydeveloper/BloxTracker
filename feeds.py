@@ -49,8 +49,8 @@ STAFF_ROLE_ID = 1573289357123784835  # role that can see and close every ticket 
 #   "ccu" / "visits" / "days_old": (min, max), inclusive      "keywords": game name contains ANY (+1 works too)
 # A game is only ever posted if it has a Discord link on the GAME or its GROUP.
 FEEDS = [
-    {"channel_id": 1575364097476927619, "ccu": (100, 500), "visits": (0, 1500000), "days_old": (0, 30)},
-    {"channel_id": 1575364134185336872, "ccu": (500, 5000), "visits": (0, 3000000), "days_old": (0, 60)},
+    {"channel_id": 1575364097476927619, "ccu": (100, 499), "visits": (0, 1500000), "days_old": (0, 30)},
+    {"channel_id": 1575364134185336872, "ccu": (500, 4999), "visits": (0, 3000000), "days_old": (0, 60)},
     {"channel_id": 1575364167278399588, "ccu": (5000, 10000), "visits": (0, 10000000), "days_old": (0, 60)},
 ]
 
