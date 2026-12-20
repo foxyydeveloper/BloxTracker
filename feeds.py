@@ -78,8 +78,9 @@ REMIND_POLL = 15  # seconds between checks for due reminders
 
 # --- feed scanning
 SCAN_GAP_SECONDS = 1  # pause between scans
-DISCOVERY_SECONDS = 35  # each scan reads charts + searches for this long
-EXPLORE_WORKERS, SEARCH_WORKERS = 6, 6  # chart sorts / keyword searches read side by side
+DISCOVERY_SECONDS = 45  # each scan reads charts + searches for this long (matching/posting now runs WHILE the next scan discovers)
+EXPLORE_WORKERS, SEARCH_WORKERS = 8, 10  # chart sorts / keyword searches read side by side
+MAX_PAGES = 3  # pages followed per chart sort / keyword search (when Roblox hands out a nextPageToken)
 MAX_PAUSE = 8  # a worker leaves the scan if its API is paused longer than this (after a 429)
 SORT_LIST_TTL, MAX_SORTS = 30 * 60, 60
 POSTS_PER_CYCLE = 25  # max new games posted per channel per scan
@@ -339,7 +340,7 @@ class _Gate:
 
 # name -> (start, slowest, fastest) in requests per second
 _GATES = {
-    "explore": _Gate(1.5, 0.15, 5), "search": _Gate(1.5, 0.15, 4), "games": _Gate(5.0, 0.5, 15),
+    "explore": _Gate(2.5, 0.15, 6), "search": _Gate(3.0, 0.15, 8), "games": _Gate(6.0, 0.5, 15),
     "thumbs": _Gate(3.0, 0.5, 8), "groups": _Gate(3.0, 0.3, 8), "users": _Gate(3.0, 0.3, 8), "other": _Gate(3.0, 0.3, 8),
 }
 _GATE_HOSTS = (
@@ -908,7 +909,8 @@ class GameView(discord.ui.LayoutView):
     image_names are attachments sent with the message (the game's own screenshots follow them).
     detailed=True adds creator and max players. status (/stats only) adds a "Status" line: "DMed by ..." / "Unclaimed"."""
 
-    def __init__(self, data: dict, image_names: list = (), detailed: bool = False, prompt: str = "", status: Optional[str] = None):
+    def __init__(self, data: dict, image_names: list = (), detailed: bool = False, prompt: str = "", status: Optional[str] = None,
+                 show_prompt: bool = True):
         super().__init__()
         game, links = data["game"], data.get("links") or {}
         genre = game.get("genre_l1") or game.get("genre") or "N/A"
@@ -959,7 +961,8 @@ class GameView(discord.ui.LayoutView):
         self.add_item(discord.ui.Container(*rows))
 
         if extra := fill_prompt(prompt, game):
-            self.add_item(discord.ui.Container(discord.ui.TextDisplay(extra)))
+            if show_prompt:  # show_prompt=False drops the outreach message but keeps the copyable game link container
+                self.add_item(discord.ui.Container(discord.ui.TextDisplay(extra)))
             self.add_item(discord.ui.Container(discord.ui.TextDisplay(fill_prompt("``<game_link>``", game))))
 
 
@@ -1040,6 +1043,27 @@ async def _next_sort_task(session_id: str):
         return _sort_queue.popleft() if _sort_queue else None
 
 
+async def _read_pages(base_url: str, label: str, gate: str, pages: int = MAX_PAGES) -> tuple:
+    """-> (universe ids, first page failed). Follows Roblox's nextPageToken (up to `pages` pages) so one chart sort
+    or one keyword gives many more games than its first page. Stops when there is no token, a page brings nothing
+    new (the token was ignored), or the API is paused. If Roblox never sends a token this is exactly one request."""
+    ids, seen, token = [], set(), None
+    for n in range(pages):
+        url = base_url + (f"&pageToken={quote(str(token))}" if token else "")
+        data = await safe_json(url, label, retries=1)
+        if data is None:
+            return ids, n == 0
+        page = await asyncio.to_thread(_universe_ids, data)  # big JSON walk: keep it off the event loop
+        new = [i for i in page if i not in seen]
+        seen.update(new)
+        ids.extend(new)
+        nxt = data.get("nextPageToken") if isinstance(data, dict) else None
+        if not nxt or nxt == token or not new or _GATES[gate].penalty() >= MAX_PAUSE:
+            break
+        token = nxt
+    return ids, False
+
+
 async def _explore_worker(deadline: float, session_id: str, found: list, report: dict):
     """Reads chart sorts one after another until the time is up."""
     while time.monotonic() < deadline and _GATES["explore"].penalty() < MAX_PAUSE:
@@ -1048,11 +1072,10 @@ async def _explore_worker(deadline: float, session_id: str, found: list, report:
             return
         (device, country), sort_id = task
         url = f"{EXPLORE_URL}/get-sort-content?sessionId={session_id}&device={device}&country={country}&sortId={quote(sort_id)}"
-        content = await safe_json(url, f"sort:{sort_id}", retries=1)
-        if content is None:
+        ids, failed = await _read_pages(url, f"sort:{sort_id}", "explore")
+        if failed:
             report["sorts_failed"] += 1
             continue
-        ids = await asyncio.to_thread(_universe_ids, content)  # big JSON walk: keep it off the event loop
         found.extend(ids)
         stats = report["charts"].setdefault(f"{device}/{country}", [0, 0])
         stats[0] += 1
@@ -1061,15 +1084,18 @@ async def _explore_worker(deadline: float, session_id: str, found: list, report:
 
 async def _search_worker(deadline: float, session_id: str, found: list, report: dict, keywords=()):
     """Runs keyword searches until the time is up: the given keywords first, then the endless rotation
-    (every 3rd search is a 'new game' word)."""
+    (every 3rd search is a 'new game' word, every 4th mixes two words for results the single words never give)."""
     queue = list(keywords)
     while time.monotonic() < deadline and _GATES["search"].penalty() < MAX_PAUSE:
-        kw = queue.pop(0) if queue else (_priority.next() if next(_search_turn) % 3 == 0 else _general.next())
-        result = await safe_json(f"{SEARCH_URL}?searchQuery={quote(kw)}&sessionId={session_id}&pageType=all", f"search:{kw}", retries=1)
-        if result is None:
+        if queue:
+            kw = queue.pop(0)
+        else:
+            turn = next(_search_turn)
+            kw = _priority.next() if turn % 3 == 0 else (f"{_general.next()} {_general.next()}" if turn % 4 == 1 else _general.next())
+        ids, failed = await _read_pages(f"{SEARCH_URL}?searchQuery={quote(kw)}&sessionId={session_id}&pageType=all", f"search:{kw}", "search")
+        if failed:
             report["searches_failed"] += 1
             continue
-        ids = await asyncio.to_thread(_universe_ids, result)
         found.extend(ids)
         report["searches"] += 1
         report["search_games"] += len(ids)
@@ -1268,7 +1294,9 @@ async def _precheck(candidates: list, links_by_id: dict, budget: _Budget):
 
 
 _pending: dict = {}  # universe id -> epoch first seen: matches that couldn't be Discord-checked yet
-_scan_lock: Optional[asyncio.Lock] = None
+_scan_lock: Optional[asyncio.Lock] = None  # discovery + details of a scan
+_match_lock: Optional[asyncio.Lock] = None  # Discord-check + posting (one pass at a time, may overlap the NEXT discovery)
+_finish_task: Optional[asyncio.Task] = None
 
 
 def _pending_ids(now: float) -> list:
@@ -1374,15 +1402,38 @@ async def _match_and_post(bot, aged: list, post: bool, report: dict) -> dict:
     return links_by_id
 
 
-async def run_cycle(bot, post: bool = True) -> dict:
-    """One scan. With post=False nothing is posted or remembered (dry run). Returns a report."""
+async def run_cycle(bot, post: bool = True, background: bool = False) -> dict:
+    """One scan. With post=False nothing is posted or remembered (dry run). Returns a report.
+    background=True (the timed loop): matching / posting is left running and the call returns right after the
+    games were read, so the next discovery starts at once instead of idling through the Discord checks."""
     global _scan_lock
     _scan_lock = _scan_lock or asyncio.Lock()
-    async with _scan_lock:  # a manual /feedscan never overlaps the timed scan
-        return await _run_cycle(bot, post)
+    async with _scan_lock:  # a manual /feedscan never overlaps the timed scan's discovery
+        return await _run_cycle(bot, post, background)
 
 
-async def _run_cycle(bot, post: bool) -> dict:
+async def _finish_cycle(bot, aged: list, post: bool, report: dict):
+    """Second half of a scan: filter, Discord-check, post, tell /remind-on-discord people."""
+    global _match_lock
+    _match_lock = _match_lock or asyncio.Lock()
+    async with _match_lock:  # never two matching passes at once (they share the posted / pending memory)
+        links_by_id = await _match_and_post(bot, aged, post, report)
+        if post:  # /remind-on-discord: tell people whose game has linked a Discord since they asked
+            try:
+                await check_discord_reminders(bot, links_by_id)
+            except Exception:
+                traceback.print_exc()
+        await db.flush()
+    report["warnings"] = list(LAST_WARNINGS)
+
+
+def _log_finish_error(t: asyncio.Task):
+    if not t.cancelled() and t.exception():
+        traceback.print_exception(type(t.exception()), t.exception(), t.exception().__traceback__)
+
+
+async def _run_cycle(bot, post: bool, background: bool = False) -> dict:
+    global _finish_task
     LAST_WARNINGS.clear()
     ids, report = await discover(DISCOVERY_SECONDS, EXPLORE_WORKERS, SEARCH_WORKERS)
     # Games that can never match a feed are still fetched once so their CCU can be tracked; they are skipped
@@ -1398,14 +1449,13 @@ async def _run_cycle(bot, post: bool) -> dict:
         f"{len(ids)} games, {report['skipped']} skipped, {len(games)} with details | {gate_report()}"
     )
 
-    links_by_id = await _match_and_post(bot, aged, post, report)
-    if post:  # /remind-on-discord: tell people whose game has linked a Discord since they asked
-        try:
-            await check_discord_reminders(bot, links_by_id)
-        except Exception:
-            traceback.print_exc()
-    await db.flush()
-    report["warnings"] = list(LAST_WARNINGS)
+    if background:
+        if _finish_task is not None and not _finish_task.done():
+            await _finish_task  # at most one matching pass behind: the next discovery runs while this one works
+        _finish_task = asyncio.get_running_loop().create_task(_finish_cycle(bot, aged, post, report), name="feed-match")
+        _finish_task.add_done_callback(_log_finish_error)
+        return report
+    await _finish_cycle(bot, aged, post, report)
     return report
 
 
@@ -1438,7 +1488,7 @@ async def _feed_loop(bot):
     await load_emojis(bot)  # so the very first post already has the custom emojis
     while True:
         try:
-            await run_cycle(bot)
+            await run_cycle(bot, background=True)
         except asyncio.CancelledError:
             raise
         except Exception:
@@ -1674,10 +1724,10 @@ def _start_tracked_feed(bot, games: list):
         return
 
     async def work():
-        global _scan_lock
+        global _match_lock
         aged = await ingest(games)  # also refreshes visits / age in the pool, which /games filters on
-        _scan_lock = _scan_lock or asyncio.Lock()
-        async with _scan_lock:  # never at the same time as a scan or /feedscan
+        _match_lock = _match_lock or asyncio.Lock()
+        async with _match_lock:  # never at the same time as another matching pass (a scan's discovery may run meanwhile)
             report: dict = {"feeds": []}
             await _match_and_post(bot, aged, True, report)
             await db.flush()
@@ -2119,9 +2169,12 @@ async def resolve_game_query(query: str) -> str:
 
 
 @app_commands.command(name="stats", description="Show public stats for a Roblox game")
-@app_commands.describe(game="Pick a game from the list, type its name, or paste its Roblox link")
+@app_commands.describe(
+    game="Pick a game from the list, type its name, or paste its Roblox link",
+    prompt="(Optional) Show the outreach message container (default: yes). Set to False to hide it; the game link stays",
+)
 @app_commands.checks.cooldown(1, 5.0)  # per user: spamming it would get the bot rate limited by Roblox
-async def stats(interaction: discord.Interaction, game: str):
+async def stats(interaction: discord.Interaction, game: str, prompt: bool = True):
     await interaction.response.defer()
     try:
         link = await resolve_game_query(game)
@@ -2130,7 +2183,7 @@ async def stats(interaction: discord.Interaction, game: str):
         return await interaction.followup.send(str(e), ephemeral=True)
     rec = await db.claim(data["universe_id"])  # from the claim system (claims.py)
     status = f"DMed by <@{rec['scout_id']}> <t:{rec['claimed_at']}:R>" if await db.claim_locked(rec) else "Unclaimed"
-    await interaction.followup.send(view=GameView(data, detailed=True, status=status, prompt=PROMPT))
+    await interaction.followup.send(view=GameView(data, detailed=True, status=status, prompt=PROMPT, show_prompt=prompt))
 
 
 @stats.autocomplete("game")
