@@ -329,6 +329,7 @@ def build_chain() -> list:
 
 CHAIN: list = build_chain()
 _gate: Optional[asyncio.Semaphore] = None  # created on first use (needs the running event loop on older Pythons)
+_last_failure = [""]  # the newest model / key error (already redacted), shown to the admin when the AI is down
 _usage = {"day": None, "total": 0, "users": Counter(), "tokens": 0}  # saved in the database (see _save_usage)
 
 
@@ -355,7 +356,7 @@ async def _chat(model: Model, key: ApiKey, messages: list, tools: Optional[list]
 
 def _failed(model: Model, error: Exception, fatal: bool = False):
     model.fails += 1
-    model.last_error = _redact(error)[:150]
+    model.last_error = _last_failure[0] = _redact(error)[:150]
     if fatal or model.fails >= FAIL_LIMIT:
         model.paused_until = time.monotonic() + (FATAL_PAUSE_SECONDS if fatal else PAUSE_SECONDS)
         model.fails = 0
@@ -365,7 +366,7 @@ def _failed(model: Model, error: Exception, fatal: bool = False):
 
 
 def _key_failed(key: ApiKey, error: ProviderError):
-    key.last_error = _redact(error)[:150]
+    key.last_error = _last_failure[0] = _redact(error)[:150]
     key.paused_until = time.monotonic() + (FATAL_PAUSE_SECONDS if error.fatal else (error.wait or KEY_RATE_PAUSE))
     print(f"[ai] {key.label} resting: {key.last_error}")
 
@@ -613,6 +614,7 @@ def calc_fast(text: str) -> Optional[str]:
 
 _GREET = re.compile(r"^(?:hi|hello|hey|hii+|yo|sup|gm|hola|howdy|wassup|what'?s up|good (?:morning|afternoon|evening))\b[\s!.,?]*(?:bot|bloxbot|there|man|bro)?[\s!.?]*$", re.I)
 _THANKS = re.compile(r"^(?:thanks|thank you|thx|ty|tysm|cheers|nice|great|cool|good bot)\b[\s!.,]*(?:bot|man|bro|a lot)?[\s!.]*$", re.I)
+_PING = re.compile(r"^(?:(?:are )?(?:you|u|ya|r u) ?(?:r )?(?:still )?(?:there|alive|up|here|online|awake|busy|free|working)|anyone (?:there|here)|hello\?+|bot\?+)\b.*$", re.I)
 _HOWRU = re.compile(r"^(?:how are you|how r u|hru|how'?s it going)\b[\s!.?]*$", re.I)
 
 
@@ -626,6 +628,8 @@ def quick_reply(text: str, chat_ok: bool = True) -> Optional[str]:
         return random.choice(["Hey! Ask me for top games, stats, graphs, or just a quick calc. 👋", "Yo! What are we scouting today?", "Hi! Need a list, a graph, or a game lookup?"])
     if _THANKS.match(text):
         return random.choice(["Anytime! 🙌", "np!", "Happy scouting!"])
+    if _PING.match(text) and len(text) <= 40:
+        return random.choice(["Yep, I'm here! What do you need?", "Here and ready. Top games, a graph, a lookup?", "Never too busy for you. What's up?"])
     if _HOWRU.match(text):
         return "Running smooth. What do you need?"
     return None
@@ -1280,6 +1284,16 @@ async def converse(user_text: str, ctx_text: Optional[str], links: list, mem: Me
 # ------------------------------------------------------------------ the message handler
 
 
+def _offline_reason(user_id: int) -> str:
+    """What to answer when no model could. Everybody gets the short version, only the admin sees the technical error."""
+    if not KEYS:
+        return "My AI isn't connected: no API key was found. Add `APIKEY1` (an OpenAI key) to the bot's environment variables and restart me. The commands (`top games`, `graph <link>`...) still work."
+    text = "My AI isn't answering right now (API key or credit problem?). Commands like `top games` or `graph <link>` still work."
+    if feeds.is_admin(user_id):
+        text += f"\n-# {_last_failure[0] or 'every model is resting after errors'} · run /ai-test for details"
+    return text
+
+
 def _links_from(messages: list) -> list:
     """Roblox links (in order) of the messages the bot just sent, so 'graph the second one' works next turn."""
     out: list = []
@@ -1351,7 +1365,7 @@ async def handle(bot, message: discord.Message):
                         text = out["text"]
                         if followup and text.upper().startswith("IGNORE"):
                             return  # people talking to each other: stay quiet
-                        text = text if text and not text.upper().startswith("IGNORE") else HELP
+                        text = text if text and not text.upper().startswith("IGNORE") else "I didn't catch that. Try `top games`, `graph <link>` or `5k robux in usd`."
                         print(f"[ai] {message.author} -> chat via {out['model']}")
                         _remember(key, user_text, text)
                         return await say(text[:MAX_REPLY_CHARS])
@@ -1363,7 +1377,7 @@ async def handle(bot, message: discord.Message):
                 if ruled := rule_parse(user_text, links):
                     plan, model = (ruled[0], ruled[1], ruled[0]), "keywords"
                 else:
-                    return await say(refusal or HELP)
+                    return await say(refusal or _offline_reason(uid))
             action, args, tool = plan
             try:
                 cleaned = clean_args(action, args, links or mem.links)
