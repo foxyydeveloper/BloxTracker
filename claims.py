@@ -6,7 +6,8 @@
                CLAIMS_CHANNEL_ID and saves the game link, scout id and time. No thread, owner ID or screenshot.
                While a game is locked, a scout posting it is told who DMed it and when it opens again.
     /stats     shows "Status: DMed / Unclaimed" (see feeds.py, it reads the claim from the database).
-    /mark      Executives only. Marks a claimed game as GC with a studio name. One game can have many GCs.
+    /mark      Executives only. Marks a claimed game as GC / Denied / Deal done, with an optional typed studio name.
+               One game can have many marks. Only GC keeps a game locked and goes into the daily log.
     CLAIM LOGS Every day at 00:00 UTC the previous day's GCs are posted in GC_LOG_CHANNEL_ID as links only
                (one game-card link per GC). A missed day (bot offline at midnight) is posted on the next start.
 """
@@ -29,7 +30,9 @@ GC_LOG_CHANNEL_ID = 1579067690289733632  # daily claim logs (links only)
 EXECUTIVE_ROLE_ID = 1573289357123784835  # who may use /mark
 
 MAX_LINKS_PER_MESSAGE = 5  # games claimed from one message
-KNOWN_STUDIOS = ("Ape Studios", "Increates", "Indigo VC", "Creator Exchange", "Misfits", "Mockybird Studios")  # /mark suggestions
+KNOWN_STUDIOS = ("Ape Studios", "Increates", "Indigo VC", "Creator Exchange", "Misfits", "Mockybird Studios")  # typed studio names that match one get its exact spelling
+STATUSES = ("GC", "Denied", "Deal done")  # /mark: what a game is marked as
+STATUS_CHOICES = [app_commands.Choice(name=s, value=s) for s in STATUSES]
 LOG_LOOP_RETRY = 300  # seconds before a failed daily log is tried again
 LOG_DAY_KEY = "gc_log_day"  # meta: the last UTC day whose GCs were logged
 
@@ -71,7 +74,7 @@ async def _get_channel(client, channel_id: int):
 
 async def _already_claimed_text(rec: dict) -> str:
     where = f" · {rec['card_url']}" if rec.get("card_url") else " (still being set up)"
-    if await db.gcs_for(rec["uid"]):
+    if await db.gcs_for(rec["uid"], "GC"):
         opens = "It is marked GC, so it stays locked."
     else:
         opens = f"It can be claimed again <t:{rec['claimed_at'] + db.CLAIM_LOCK}:R>."
@@ -158,12 +161,17 @@ async def _find_claim(text: str) -> Optional[dict]:
     return rec if rec and rec["message_id"] else None
 
 
-@app_commands.command(name="mark", description="Mark a claimed game as GC with a studio (Executives only)")
-@app_commands.describe(game="Pick a claimed game, or paste its Roblox link", studio="The studio the GC is with")
+@app_commands.command(name="mark", description="Mark a claimed game as GC, Denied or Deal done, optionally with a studio (Executives only)")
+@app_commands.describe(
+    game="Pick a claimed game, or paste its Roblox link",
+    status="GC, Denied or Deal done",
+    studio="(Optional) The studio name: just type it",
+)
+@app_commands.choices(status=STATUS_CHOICES)
 @app_commands.guild_only()
 @app_commands.checks.cooldown(1, 3.0)
 @executives_only()
-async def mark_command(interaction: discord.Interaction, game: str, studio: str):
+async def mark_command(interaction: discord.Interaction, game: str, status: app_commands.Choice[str], studio: Optional[str] = None):
     await interaction.response.defer(ephemeral=True)
 
     async def reply(text: str):
@@ -172,17 +180,18 @@ async def mark_command(interaction: discord.Interaction, game: str, studio: str)
     rec = await _find_claim(game)
     if rec is None:
         return await reply("I couldn't find that claimed game. Pick it from the list, or paste its Roblox link (only claimed games can be marked).")
-    studio = _clean_studio(studio)
-    if not studio:
-        return await reply("Type the studio name.")
-    if not await db.add_gc(rec["uid"], studio, interaction.user.id):
-        return await reply(f"**{_esc(rec['name'])}** is already marked as GC with **{_esc(studio)}**.")
+    label = status.value if status.value in STATUSES else "GC"
+    studio = _clean_studio(studio)  # "" when left empty
+    with_studio = f" with **{_esc(studio)}**" if studio else ""
+    if not await db.add_gc(rec["uid"], studio, interaction.user.id, label):
+        return await reply(f"**{_esc(rec['name'])}** is already marked as **{label}**{with_studio}.")
 
-    total = len(await db.gcs_for(rec["uid"]))
-    await reply(
-        f"✅ **{_esc(rec['name'])}** marked as **GC** with **{_esc(studio)}** "
-        f"({total} GC{'s' if total != 1 else ''} on this game). It goes into the next 12 AM UTC claim log."
-    )
+    total = len(await db.gcs_for(rec["uid"], label))
+    if label == "GC":
+        tail = f"({total} GC{'s' if total != 1 else ''} on this game). It goes into the next 12 AM UTC claim log."
+    else:
+        tail = f"({total} {label} mark{'s' if total != 1 else ''} on this game). It is not part of the GC claim log."
+    await reply(f"✅ **{_esc(rec['name'])}** marked as **{label}**{with_studio} {tail}")
 
 
 @mark_command.autocomplete("game")
@@ -191,17 +200,9 @@ async def _mark_games(interaction: discord.Interaction, current: str):
         return []
     rows = await db.find_claims(current)
     return [
-        app_commands.Choice(name=(f"{r['name']} · {r['gcs']} GC" if r["gcs"] else r["name"])[:100], value=str(r["uid"]))
+        app_commands.Choice(name=(f"{r['name']} · {r['statuses'].replace(',', ', ')}" if r["statuses"] else r["name"])[:100], value=str(r["uid"]))
         for r in rows
     ]
-
-
-@mark_command.autocomplete("studio")
-async def _mark_studios(interaction: discord.Interaction, current: str):
-    if not is_executive(interaction.user):
-        return []
-    cur = current.strip().casefold()
-    return [app_commands.Choice(name=s, value=s) for s in KNOWN_STUDIOS if cur in s.casefold()]
 
 
 # ============================================================ daily claim logs (00:00 UTC, links only)

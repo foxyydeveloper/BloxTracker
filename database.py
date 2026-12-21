@@ -12,7 +12,7 @@ mirrored in memory and written through, so drawing a card or running a scan neve
     reminders      /remind
     claimed_games  the claim system: the latest claim of each game (card link, scout, time)
     dm_log         every "marked as DMed" ever made: game link, scout id, time
-    game_gcs       /mark: one row per GC (a game can have several, one per studio)
+    game_gcs       /mark: one row per mark (status GC / Denied / Deal done, studio optional; a game can have several)
 
 Nothing in here imports discord or roblox code, so every other module can import it freely.
 To move to MySQL/Postgres later, only this file has to change.
@@ -109,8 +109,9 @@ CREATE TABLE IF NOT EXISTS dm_log (
 ) WITHOUT ROWID;
 INSERT OR IGNORE INTO dm_log SELECT uid, game_url, scout_id, claimed_at FROM claimed_games WHERE message_id IS NOT NULL;
 CREATE TABLE IF NOT EXISTS game_gcs (
-    id INTEGER PRIMARY KEY AUTOINCREMENT, uid INTEGER NOT NULL, studio TEXT NOT NULL COLLATE NOCASE,
-    marked_by INTEGER NOT NULL, marked_at INTEGER NOT NULL, UNIQUE(uid, studio));
+    id INTEGER PRIMARY KEY AUTOINCREMENT, uid INTEGER NOT NULL, studio TEXT NOT NULL DEFAULT '' COLLATE NOCASE,
+    status TEXT NOT NULL DEFAULT 'GC' COLLATE NOCASE,
+    marked_by INTEGER NOT NULL, marked_at INTEGER NOT NULL, UNIQUE(uid, studio, status));
 CREATE INDEX IF NOT EXISTS game_gcs_at ON game_gcs(marked_at);
 """
 
@@ -191,6 +192,19 @@ def _connect():
     conn.executescript(SCHEMA)
     if "thread_url" in {r["name"] for r in conn.execute("PRAGMA table_info(claimed_games)")}:  # claims had threads before
         conn.execute("ALTER TABLE claimed_games RENAME COLUMN thread_url TO card_url")
+    if "status" not in {r["name"] for r in conn.execute("PRAGMA table_info(game_gcs)")}:
+        # /mark used to only make GCs, always with a studio: rebuild the table (every old row becomes status 'GC')
+        conn.executescript(
+            "ALTER TABLE game_gcs RENAME TO game_gcs_old;"
+            "CREATE TABLE game_gcs ("
+            "id INTEGER PRIMARY KEY AUTOINCREMENT, uid INTEGER NOT NULL, studio TEXT NOT NULL DEFAULT '' COLLATE NOCASE, "
+            "status TEXT NOT NULL DEFAULT 'GC' COLLATE NOCASE, "
+            "marked_by INTEGER NOT NULL, marked_at INTEGER NOT NULL, UNIQUE(uid, studio, status));"
+            "INSERT INTO game_gcs (id, uid, studio, status, marked_by, marked_at) "
+            "SELECT id, uid, studio, 'GC', marked_by, marked_at FROM game_gcs_old;"
+            "DROP TABLE game_gcs_old;"
+            "CREATE INDEX IF NOT EXISTS game_gcs_at ON game_gcs(marked_at);"
+        )
     if first_time:  # games watched before per-person watching existed belong to the person who added them
         conn.execute("INSERT OR IGNORE INTO watchers SELECT uid, added_by FROM watches WHERE added_by != 0")
     conn.commit()
@@ -414,7 +428,7 @@ async def begin_claim(rec: dict) -> Optional[dict]:
         f"ON CONFLICT(uid) DO UPDATE SET {sets}, channel_id = NULL, message_id = NULL, card_url = NULL "
         "WHERE (claimed_games.message_id IS NULL AND claimed_games.claimed_at < ?) "
         "OR (claimed_games.message_id IS NOT NULL AND claimed_games.claimed_at <= ? "
-        "AND NOT EXISTS (SELECT 1 FROM game_gcs g WHERE g.uid = claimed_games.uid))"
+        "AND NOT EXISTS (SELECT 1 FROM game_gcs g WHERE g.uid = claimed_games.uid AND g.status = 'GC'))"
     )
     now = int(time.time())
     changed = await execute(sql, [rec[c] for c in _CLAIM_COLS] + [now - STALE_SUBMISSION, now - CLAIM_LOCK])
@@ -445,37 +459,42 @@ async def claim_locked(rec: Optional[dict]) -> bool:
     """True while this claim stops anyone from claiming the game again."""
     if not rec:
         return False
-    return time.time() - rec["claimed_at"] < CLAIM_LOCK or bool(await gcs_for(rec["uid"]))
+    return time.time() - rec["claimed_at"] < CLAIM_LOCK or bool(await gcs_for(rec["uid"], "GC"))  # only a GC keeps it locked
 
 
 async def find_claims(text: str, limit: int = 25) -> list:
-    """Fully claimed games matching a name (or id) for the /mark list, newest claim first, with their GC count."""
+    """Fully claimed games matching a name (or id) for the /mark list, newest claim first, with the statuses
+    already marked on them (e.g. 'GC,Denied', or None)."""
     text = text.lower().strip()
     return await query(
-        "SELECT c.uid, c.name, (SELECT COUNT(*) FROM game_gcs g WHERE g.uid = c.uid) AS gcs FROM claimed_games c "
+        "SELECT c.uid, c.name, (SELECT group_concat(DISTINCT g.status) FROM game_gcs g WHERE g.uid = c.uid) AS statuses "
+        "FROM claimed_games c "
         "WHERE c.message_id IS NOT NULL AND (? = '' OR instr(lower(c.name), ?) > 0 OR instr(CAST(c.uid AS TEXT), ?) > 0) "
         "ORDER BY c.claimed_at DESC LIMIT ?",
         (text, text, text, limit),
     )
 
 
-async def add_gc(uid, studio: str, by: int) -> bool:
-    """True if saved, False if this game already has a GC with that studio (case-insensitive)."""
+async def add_gc(uid, studio: str, by: int, status: str = "GC") -> bool:
+    """True if saved, False if this game already has that status with that studio (case-insensitive; studio '' = none)."""
     return bool(await execute(
-        "INSERT OR IGNORE INTO game_gcs (uid, studio, marked_by, marked_at) VALUES (?, ?, ?, ?)",
-        (int(uid), studio, by, int(time.time())),
+        "INSERT OR IGNORE INTO game_gcs (uid, studio, status, marked_by, marked_at) VALUES (?, ?, ?, ?, ?)",
+        (int(uid), studio or "", status, by, int(time.time())),
     ))
 
 
-async def gcs_for(uid) -> list:
-    return await query("SELECT * FROM game_gcs WHERE uid = ? ORDER BY id", (int(uid),))
+async def gcs_for(uid, status: Optional[str] = None) -> list:
+    """Every mark on a game (GC / Denied / Deal done), or only those with `status`."""
+    if status is None:
+        return await query("SELECT * FROM game_gcs WHERE uid = ? ORDER BY id", (int(uid),))
+    return await query("SELECT * FROM game_gcs WHERE uid = ? AND status = ? ORDER BY id", (int(uid), status))
 
 
 async def gcs_between(start: int, end: int) -> list:
-    """Every GC made in [start, end) (epoch seconds), oldest first, with the game card link."""
+    """Every GC made in [start, end) (epoch seconds), oldest first, with the game card link. Denied / Deal done marks are not logged."""
     return await query(
         "SELECT g.id, g.uid, g.studio, g.marked_by, g.marked_at, c.name, c.card_url FROM game_gcs g "
-        "JOIN claimed_games c ON c.uid = g.uid WHERE g.marked_at >= ? AND g.marked_at < ? AND c.card_url IS NOT NULL "
+        "JOIN claimed_games c ON c.uid = g.uid WHERE g.status = 'GC' AND g.marked_at >= ? AND g.marked_at < ? AND c.card_url IS NOT NULL "
         "ORDER BY g.marked_at, g.id",
         (start, end),
     )
