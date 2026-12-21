@@ -33,7 +33,7 @@ DB_PATH = os.getenv("DB_PATH") or os.path.join(BASE_DIR, "bot.db")
 # ------------------------------------------------------------------ retention
 DISCORD_HAS_TTL = 24 * 3600  # a Discord link found for a game is reused this long
 DISCORD_NONE_TTL = 6 * 3600  # a game found without Discord is not re-checked this long
-POOL_KEEP = 24 * 3600  # /search pool: games not seen for this long are dropped
+POOL_KEEP = 3 * 24 * 3600  # /search pool: games not seen for this long are dropped (a wider pool = more games /search can use)
 CLAIM_LOCK = 72 * 3600  # a DMed game can be claimed again after this long (games marked GC stay locked)
 POSTED_KEEP = 90 * 86400  # posted-game memory per channel
 SAMPLE_KEEP = 14 * 86400  # /watch CCU samples
@@ -48,7 +48,7 @@ LOW_CCU_RECHECK = 30 * 60  # a rejected-for-feeds game seen below the minimum is
 DISCORD_REMIND_KEEP = 30 * 86400  # /remind-on-discord waits this long for a game to link a Discord
 GROWTH_DAYS = (1, 7)
 GROWTH_TOL = (2 * 3600, 6 * 3600)  # how far from "exactly 1d / 7d ago" a saved sample may be
-POOL_CCU_SLACK = (0.6, 1.5)  # pool CCU may be minutes old: look at a wider CCU band, then re-check live
+POOL_CCU_SLACK = (0.5, 2.0)  # pool CCU may be hours old: look at a wider CCU band, then re-check live
 
 CCU_HISTORY_RESET_ID = "2026-12-03"  # change this value to delete ALL saved CCU history once more on the next start (watches, alarms etc. stay)
 DATA_RESET_ID = "2026-12-03"  # change this value to wipe the database once more on the next start
@@ -611,27 +611,48 @@ async def recent_ccu(since: int) -> dict:
     return {r["uid"]: r["ccu"] for r in await query("SELECT uid, ccu FROM games WHERE seen >= ?", (since,))}
 
 
-async def search_pool(ccu: tuple, visits: tuple, days: Optional[tuple], keywords: tuple, limit: int) -> list:
+async def search_pool(ccu: tuple, visits: tuple, days: Optional[tuple], keywords: tuple, limit: int,
+                      match_all: bool = False, exclude: tuple = ()) -> list:
     """Universe ids of recently seen games that COULD fit (CCU band widened, visits only upper-bounded because
-    they only grow), closest to the middle of the CCU range first. Games known to have no Discord are left out."""
+    they only grow). Games already known to HAVE a Discord come first (they cost no lookups), then the rest,
+    closest to the middle of the CCU range first. Games known to have no Discord are left out.
+    keywords: any of them (or all of them with match_all) must be in the name; none of `exclude` may be."""
+    await flush()  # so Discord answers found a moment ago count as known
     now = time.time()
     mid = (ccu[0] + ccu[1]) / 2
     where = [
-        "seen >= ?", "ccu BETWEEN ? AND ?", "visits <= ?",
-        "uid NOT IN (SELECT uid FROM discord_cache WHERE links IS NULL AND found_at >= ?)",
+        "g.seen >= ?", "g.ccu BETWEEN ? AND ?", "g.visits <= ?",
+        "NOT (d.uid IS NOT NULL AND d.links IS NULL AND d.found_at >= ?)",
     ]
     args = [now - POOL_KEEP, int(ccu[0] * POOL_CCU_SLACK[0]), int(ccu[1] * POOL_CCU_SLACK[1]) + 1, visits[1],
             now - DISCORD_NONE_TTL]
     if days is not None:
-        where.append("created BETWEEN ? AND ?")
+        where.append("g.created BETWEEN ? AND ?")
         args += [now - days[1] * 86400, now - days[0] * 86400]
     if keywords:
-        where.append("(" + " OR ".join("instr(name, ?) > 0" for _ in keywords) + ")")
+        where.append("(" + (" AND " if match_all else " OR ").join("instr(g.name, ?) > 0" for _ in keywords) + ")")
         args += list(keywords)
+    for word in exclude:
+        where.append("instr(g.name, ?) = 0")
+        args.append(word)
     rows = await query(
-        f"SELECT uid FROM games WHERE {' AND '.join(where)} ORDER BY ABS(ccu - ?) LIMIT ?", args + [mid, limit]
+        "SELECT g.uid FROM games g LEFT JOIN discord_cache d ON d.uid = g.uid "
+        f"WHERE {' AND '.join(where)} "
+        "ORDER BY (d.links IS NOT NULL AND d.found_at >= ?) DESC, ABS(g.ccu - ?) LIMIT ?",
+        args + [now - DISCORD_HAS_TTL, mid, limit],
     )
     return [r["uid"] for r in rows]
+
+
+async def pool_names(ccu: tuple, limit: int = 400) -> list:
+    """Casefolded names of a random sample of recently seen games around a CCU range: the words in them are what
+    games of that size are called, which makes good search words for /search."""
+    now = time.time()
+    rows = await query(
+        "SELECT name FROM games WHERE seen >= ? AND ccu BETWEEN ? AND ? ORDER BY RANDOM() LIMIT ?",
+        (now - POOL_KEEP, int(ccu[0] * POOL_CCU_SLACK[0]), int(ccu[1] * POOL_CCU_SLACK[1]) + 1, limit),
+    )
+    return [r["name"] for r in rows]
 
 
 # ------------------------------------------------------------------ /watch (with its CCU alarms)
