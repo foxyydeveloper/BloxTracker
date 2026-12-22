@@ -51,7 +51,6 @@ GROWTH_TOL = (2 * 3600, 6 * 3600)  # how far from "exactly 1d / 7d ago" a saved 
 POOL_CCU_SLACK = (0.5, 2.0)  # pool CCU may be hours old: look at a wider CCU band, then re-check live
 
 CCU_HISTORY_RESET_ID = "2026-12-03"  # change this value to delete ALL saved CCU history once more on the next start (watches, alarms etc. stay)
-DATA_RESET_ID = "2026-12-03"  # change this value to wipe the database once more on the next start
 
 SCHEMA = """
 DROP TABLE IF EXISTS claims;  -- the old Messaged / claim system is gone
@@ -232,29 +231,10 @@ def _connect_reader():
     return conn
 
 
-def _reset_once():
-    """Runs once per DATA_RESET_ID: the old database is MOVED aside (bot.db.backup-<time>), so a fresh one starts empty."""
-    marker = DB_PATH + ".reset-id"
-    try:
-        with open(marker) as f:
-            if f.read().strip() == DATA_RESET_ID:
-                return
-    except OSError:
-        pass
-    stamp = time.strftime("%Y%m%d-%H%M%S")
-    for suffix in ("", "-wal", "-shm"):
-        if os.path.exists(DB_PATH + suffix):
-            os.replace(DB_PATH + suffix, f"{DB_PATH}.backup-{stamp}{suffix}")
-            print(f"[db] reset: old data moved to {DB_PATH}.backup-{stamp}{suffix}")
-    with open(marker, "w") as f:
-        f.write(DATA_RESET_ID)
-
-
 async def init(never_limits: tuple = (float("inf"), float("inf"))):
     """Opens the database and loads the hot data into memory. never_limits = (max age days, max visits)
     of the feeds: the 'never' list is only trusted if those limits did not get wider since it was saved."""
     global _conn, _rconn
-    _reset_once()
     _conn = await asyncio.to_thread(_connect)
     await transact(_import_legacy)
     _rconn = await asyncio.to_thread(_connect_reader)
@@ -644,14 +624,15 @@ async def search_pool(ccu: tuple, visits: tuple, days: Optional[tuple], keywords
     return [r["uid"] for r in rows]
 
 
-async def pool_names(ccu: tuple, limit: int = 400) -> list:
-    """Casefolded names of a random sample of recently seen games around a CCU range: the words in them are what
-    games of that size are called, which makes good search words for /search."""
+async def pool_names(ccu: tuple, limit: int = 400, days: Optional[tuple] = None) -> list:
+    """Casefolded names of a random sample of recently seen games around a CCU range (and age range): the words in
+    them are what games like these are called, which makes good search words for /search."""
     now = time.time()
-    rows = await query(
-        "SELECT name FROM games WHERE seen >= ? AND ccu BETWEEN ? AND ? ORDER BY RANDOM() LIMIT ?",
-        (now - POOL_KEEP, int(ccu[0] * POOL_CCU_SLACK[0]), int(ccu[1] * POOL_CCU_SLACK[1]) + 1, limit),
-    )
+    where, args = ["seen >= ?", "ccu BETWEEN ? AND ?"], [now - POOL_KEEP, int(ccu[0] * POOL_CCU_SLACK[0]), int(ccu[1] * POOL_CCU_SLACK[1]) + 1]
+    if days is not None:
+        where.append("created BETWEEN ? AND ?")
+        args += [now - days[1] * 86400, now - days[0] * 86400]
+    rows = await query(f"SELECT name FROM games WHERE {' AND '.join(where)} ORDER BY RANDOM() LIMIT ?", args + [limit])
     return [r["name"] for r in rows]
 
 

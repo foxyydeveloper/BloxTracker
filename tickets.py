@@ -26,6 +26,7 @@ from discord import app_commands
 from PIL import Image, ImageChops, ImageDraw, ImageFilter, ImageFont
 
 import database as db
+from claims import EXECUTIVE_ROLE_ID, is_executive
 from feeds import (
     ADMIN_ID, PLACE_RE, STAFF_ROLE_ID, THUMBNAILS, GameStatsError, GameView, admin_only, fetch_game_data, get_emoji,
     is_admin, scouts_only,
@@ -67,34 +68,44 @@ def is_image(att) -> bool:
 
 
 # ============================================================ TRANSCRIPT RENDERER
-# Dark Discord look: round avatars, STAFF / BOT tags, timestamps, date dividers, reply previews, embed cards
-# with a coloured bar, buttons, inline images and a "closed by" footer.
+# Dark Discord look, drawn at 2x so it stays sharp when zoomed: server header, ticket summary, role colours,
+# APP / STAFF tags, replies, full markdown, code blocks, embeds, image grids, stickers, reactions and buttons.
 # Fonts: the first Inter / Roboto / Segoe UI / Arial / DejaVu / Liberation found is used. To force a look, put
 # Inter-Regular.ttf and Inter-Bold.ttf in a "fonts" folder next to this file.
 
 MAX_MESSAGES = 5000  # hard cap so a huge channel can't eat the bot's memory
 MAX_IMAGES, MAX_EMOJIS = 250, 300  # downloads per transcript
-WIDTH, PDF_PAGE_HEIGHT, PDF_DPI = 980, 2400, 110
-HEADER_H, PAD, AVATAR = 64, 24, 44
-BODY_X = PAD + AVATAR + 14
-BODY_W = WIDTH - BODY_X - PAD
-CARD_W = 700
-IMG_MAX = (520, 380)
+CHAT_W, PDF_PAGE_HEIGHT, PDF_DPI = 860, 2000, 100
+MEMBERS_W = 240
+WIDTH = CHAT_W + MEMBERS_W
+SS = 2  # supersampling: layout is in 1x units, pixels are drawn at SS times that
+HEADER_H, PAD, AVATAR = 60, 16, 44
+BODY_X = PAD + AVATAR + 12
+BODY_W = CHAT_W - BODY_X - PAD
+CARD_W = min(BODY_W, 600)
+INVITE_RE = re.compile(r"(?:discord\.gg|discord(?:app)?\.com/invite)/([A-Za-z0-9-]{2,32})")
+INVITE_API = "https://discord.com/api/v10/invites/{code}?with_counts=true"
+IMG_MAX = (550, 350)
 STACK_GAP = 5
 GROUP_SECONDS = 7 * 60  # same author within this long = one group (no repeated name)
 TWEMOJI = "https://cdn.jsdelivr.net/gh/jdecked/twemoji@15.1.0/assets/72x72/{code}.png"
 CUSTOM_EMOJI = "https://cdn.discordapp.com/emojis/{id}.png?size=64"
 ALLOWED_HOSTS = ("discordapp.com", "discordapp.net", "discord.com", "rbxcdn.com", "jsdelivr.net")  # a ticket message can't make the bot fetch anything else
 
-BG, HEAD_BG, CARD_BG, LINE = (49, 51, 56), (43, 45, 49), (43, 45, 49), (63, 65, 71)
-TEXT, WHITE, MUTED, LINK = (219, 222, 225), (255, 255, 255), (148, 155, 164), (0, 168, 252)
-MENTION_BG, MENTION_FG, CODE_BG, BLURPLE = (61, 66, 112), (201, 205, 251), (30, 31, 34), (88, 101, 242)
-BUTTON_COLORS = {"primary": BLURPLE, "secondary": (78, 80, 88), "success": (36, 128, 70), "danger": (218, 55, 60), "link": (78, 80, 88)}
+# Discord's current dark theme
+BG, HEAD_BG, CARD_BG, LINE = (26, 26, 30), (18, 18, 20), (36, 36, 41), (48, 48, 54)
+TEXT, WHITE, MUTED, LINK = (220, 221, 225), (251, 251, 251), (148, 150, 160), (90, 169, 255)
+MENTION_BG, MENTION_FG, CODE_BG, BLURPLE = (43, 46, 83), (189, 196, 255), (17, 17, 20), (88, 101, 242)
+BUTTON_COLORS = {"primary": BLURPLE, "secondary": (54, 54, 60), "success": (0, 134, 58), "danger": (208, 44, 50), "link": (54, 54, 60)}
+DIVIDER, DARKEST, GREEN, YELLOW = (72, 72, 80), (17, 17, 20), (35, 165, 90), (240, 178, 50)
+PING_BG, BORDER = (46, 40, 30), (54, 54, 61)
 AVATAR_COLORS = [BLURPLE, (87, 242, 135), (254, 231, 92), (235, 69, 158), (237, 66, 69)]
 
 _FONT_FILES = {
     "regular": ["Inter-Regular.ttf", "Inter.ttf", "Roboto-Regular.ttf", "segoeui.ttf", "NotoSans-Regular.ttf", "Arial.ttf", "arial.ttf", "LiberationSans-Regular.ttf", "DejaVuSans.ttf", "Helvetica.ttc"],
     "bold": ["Inter-SemiBold.ttf", "Inter-Bold.ttf", "Roboto-Bold.ttf", "segoeuib.ttf", "NotoSans-Bold.ttf", "Arial Bold.ttf", "arialbd.ttf", "LiberationSans-Bold.ttf", "DejaVuSans-Bold.ttf"],
+    "italic": ["Inter-Italic.ttf", "Roboto-Italic.ttf", "segoeuii.ttf", "NotoSans-Italic.ttf", "ariali.ttf", "LiberationSans-Italic.ttf", "DejaVuSans-Oblique.ttf"],
+    "bolditalic": ["Inter-SemiBoldItalic.ttf", "Inter-BoldItalic.ttf", "Roboto-BoldItalic.ttf", "segoeuiz.ttf", "NotoSans-BoldItalic.ttf", "arialbi.ttf", "LiberationSans-BoldItalic.ttf", "DejaVuSans-BoldOblique.ttf"],
     "mono": ["JetBrainsMono-Regular.ttf", "DejaVuSansMono.ttf", "consola.ttf", "Menlo.ttc", "LiberationMono-Regular.ttf", "cour.ttf"],
 }
 _FONT_DIRS = [
@@ -147,16 +158,25 @@ EMOJI_RE = re.compile(
 )
 TOKEN_RE = re.compile(
     r"""
-    (?P<custom><a?:\w+:(?P<eid>\d+)>)
+    (?P<esc>\\(?P<esct>[*_~|`>\\]))
+   |(?P<custom><a?:\w+:(?P<eid>\d+)>)
    |(?P<mark>\x01(?P<mtxt>[^\x02]*)\x02)
-   |(?P<bold>\*\*(?P<btxt>.+?)\*\*)
    |(?P<code>`(?P<ctxt>[^`\n]+)`)
-   |(?P<link>\[(?P<ltxt>[^\]]+)\]\(https?://[^)\s]+\))
-   |(?P<url>https?://[^\s<>]+)
+   |(?P<link>\[(?P<ltxt>[^\]]+)\]\(<?https?://[^)\s]+\))
+   |(?P<url><?https?://[^\s<>]+>?)
+   |(?P<bi>\*\*\*(?P<bit>.+?)\*\*\*)
+   |(?P<bold>\*\*(?P<btxt>.+?)\*\*(?!\*))
+   |(?P<under>__(?P<utxt>.+?)__)
+   |(?P<strike>~~(?P<stxt>.+?)~~)
+   |(?P<spoil>\|\|(?P<sptxt>.+?)\|\|)
+   |(?P<star>\*(?![\s*])(?P<itxt>[^*]+?)(?<!\s)\*)
+   |(?P<lodash>(?<!\w)_(?!_)(?P<i2txt>.+?)_(?!\w))
    |(?P<every>@everyone|@here)
     """,
-    re.X | re.S,
+    re.X,
 )
+_WRAPPERS = (("bi", "bit", "bi"), ("bold", "btxt", "b"), ("under", "utxt", "u"), ("strike", "stxt", "s"),
+             ("spoil", "sptxt", "p"), ("star", "itxt", "i"), ("lodash", "i2txt", "i"))
 
 
 def twemoji_code(char: str) -> str:
@@ -165,39 +185,44 @@ def twemoji_code(char: str) -> str:
     return "-".join(f"{ord(c):x}" for c in char)
 
 
-def _split_emoji(text: str) -> list:
+def _split_emoji(text: str, style: frozenset) -> list:
     out, pos = [], 0
     for m in EMOJI_RE.finditer(text):
         if m.start() > pos:
-            out.append(("t", text[pos : m.start()]))
-        out.append(("emoji", twemoji_code(m.group(0))))
+            out.append(("t", text[pos : m.start()], style))
+        out.append(("emoji", twemoji_code(m.group(0)), style))
         pos = m.end()
-    return out + ([("t", text[pos:])] if pos < len(text) else [])
+    return out + ([("t", text[pos:], style)] if pos < len(text) else [])
 
 
-def tokenize(line: str) -> list:
-    """One line of Discord markdown -> [(kind, value)]: t, bold, code, link, mention, emoji."""
+def tokenize(line: str, style: frozenset = frozenset()) -> list:
+    """One line of Discord markdown -> [(kind, value, style flags)]; nested styles are combined."""
     out, pos = [], 0
     for m in TOKEN_RE.finditer(line):
         if m.start() > pos:
-            out.extend(_split_emoji(line[pos : m.start()]))
+            out += _split_emoji(line[pos : m.start()], style)
         pos = m.end()
-        if m["custom"]:
-            out.append(("emoji", "c" + m["eid"]))
-        elif m["mark"]:
-            out.append(("mention", m["mtxt"]))
-        elif m["bold"]:
-            out.append(("bold", m["btxt"]))
+        if m["esc"]:
+            out.append(("t", m["esct"], style))
+        elif m["custom"]:
+            out.append(("emoji", "c" + m["eid"], style))
+        elif m["mark"] is not None:
+            out.append(("mention", m["mtxt"], style))
         elif m["code"]:
-            out.append(("code", m["ctxt"]))
+            out.append(("code", m["ctxt"], style))
         elif m["link"]:
-            out.append(("link", m["ltxt"]))
+            out.append(("t", m["ltxt"], style | {"l"}))
         elif m["url"]:
-            out.append(("link", m["url"].rstrip(".,;:!?)")))
+            out.append(("t", m["url"].strip("<>").rstrip(".,;:!?)"), style | {"l"}))
+        elif m["every"]:
+            out.append(("mention", m["every"], style))
         else:
-            out.append(("mention", m["every"]))
+            for name, group, flags in _WRAPPERS:
+                if m[name]:
+                    out += tokenize(m[group], style | set(flags))
+                    break
     if pos < len(line):
-        out.extend(_split_emoji(line[pos:]))
+        out += _split_emoji(line[pos:], style)
     return out
 
 
@@ -209,47 +234,130 @@ class Atom:
     color: tuple
     w: int
     size: int
+    style: frozenset = frozenset()
 
 
-def _line_style(line: str):
-    """-> (size, bold, muted, text) for headings (#), small text (-#) and quotes (>)."""
-    if m := re.match(r"^(#{1,3})\s+(.*)$", line):
-        return {1: 30, 2: 25, 3: 22}[len(m[1])], True, False, m[2]
-    if line.startswith("-# "):
-        return 15, False, True, line[3:]
-    return (20, False, False, line[2:]) if line.startswith("> ") else (20, False, False, line)
+CODE_RE = re.compile(
+    r"""(?P<com>--\[\[.*?\]\]|--.*$|\#.*$|//.*$)
+   |(?P<str>"(?:\\.|[^"\\])*"|'(?:\\.|[^'\\])*')
+   |(?P<kw>\b(?:and|as|async|await|break|class|const|continue|def|do|elif|else|elseif|end|except|export|false|False|for|from|function|if|import|in|let|local|nil|None|not|null|or|repeat|return|then|true|True|try|until|var|while|with)\b)
+   |(?P<num>\b\d+(?:\.\d+)?\b)
+   |(?P<fn>\b[A-Za-z_]\w*(?=\())""",
+    re.X,
+)
+CODE_COLORS = {"com": (124, 130, 140), "str": (152, 195, 121), "kw": (198, 146, 234), "num": (247, 140, 108), "fn": (97, 175, 239)}
+CODE_LANGS = {"lua": "--", "luau": "--", "py": "#", "python": "#", "js": "//", "ts": "//", "javascript": "//", "typescript": "//", "json": ""}
+
+
+def _highlight(line: str, lang: str, plain: tuple) -> list:
+    """-> [(text, colour)]. Unknown languages stay plain, as in Discord."""
+    if lang not in CODE_LANGS:
+        return [(line, plain)]
+    out, pos = [], 0
+    for m in CODE_RE.finditer(line):
+        kind, text = m.lastgroup, m.group(0)
+        if kind == "com" and not (CODE_LANGS[lang] and text.startswith(CODE_LANGS[lang])):
+            continue
+        out += [(line[pos : m.start()], plain), (text, CODE_COLORS[kind])]
+        pos = m.end()
+    return out + [(line[pos:], plain)]
+
+
+def _invite_codes(text: str) -> list:
+    return list(dict.fromkeys(INVITE_RE.findall(text or "")))[:5]
+
+
+def _blocks(markdown: str):
+    """-> (kind, line). kind: line | quote | code. Handles ``` fences, > and >>> quotes."""
+    parts = (markdown or "").split("```")
+    if len(parts) % 2 == 0:  # an unclosed fence is just text
+        parts[-2:] = ["```".join(parts[-2:])]
+    quote_rest = False
+    for i, part in enumerate(parts):
+        if i % 2:
+            head = re.match(r"^([A-Za-z0-9_+-]*)\n", part)
+            yield "code", (head[1].lower() if head else "", part[head.end() if head else 0 :].strip("\n"))
+            continue
+        if len(parts) > 1:
+            part = part.strip("\n")
+            if not part:
+                continue
+        for line in part.split("\n"):
+            if line.startswith(">>> "):
+                quote_rest, line = True, line[4:]
+            if quote_rest:
+                yield "quote", line
+            elif line.startswith("> "):
+                yield "quote", line[2:]
+            else:
+                yield "line", line
 
 
 class TextBlock:
-    """Wrapped, styled text. Built once (so its height is known), drawn later."""
+    """Wrapped, styled Discord markdown. Laid out once (so its height is known), drawn later."""
 
-    def __init__(self, markdown: str, width: int, assets: dict, color=TEXT, size=None, bold=False):
-        self.assets, self.lines = assets, []  # lines: (line height, [(atom, x)])
-        for raw in (markdown or "").split("\n"):
-            lsize, lbold, muted, text = _line_style(raw)
-            lsize = size or lsize
-            self._wrap(self._atoms(tokenize(text), lsize, lbold or bold, MUTED if muted else color), width, int(lsize * 1.45))
-        self.h = sum(lh for lh, _ in self.lines)
+    def __init__(self, markdown: str, width: int, assets: dict, color=TEXT, size=None, bold=False, edited=False):
+        self.assets, self.width, self.rows = assets, width, []  # rows: (height, indent, deco, [(atom, x)])
+        for kind, raw in _blocks(markdown):
+            if kind == "code":
+                self._code(raw[1], raw[0], width, color)
+                continue
+            lsize, lbold, muted, indent, deco, text = size or 18, bold, False, 0, None, raw
+            if h := re.match(r"^(#{1,3})\s+(.*)$", text):
+                lsize, lbold, text = size or {1: 30, 2: 25, 3: 21}[len(h[1])], True, h[2]
+            elif text.startswith("-# "):
+                lsize, muted, text = 14, True, text[3:]
+            elif b := re.match(r"^(\s*)([-*]|\d+\.)\s+(.*)$", text):
+                level = 1 if len(b[1]) >= 2 else 0
+                indent, text = 26 + 24 * level, b[3]
+                deco = ("num", b[2]) if b[2][0].isdigit() else ("dot", level)
+            if kind == "quote":
+                indent, deco = indent + 16, ("quote", None)
+            atoms = self._atoms(tokenize(text), lsize, lbold, MUTED if muted else color)
+            self._wrap(atoms, width - indent, int(lsize * 1.45), indent, deco)
+        if edited:
+            f = font("regular", 13)
+            tag = Atom("text", "(edited)", f, MUTED, int(f.getlength("(edited)")), 13)
+            last = self.rows[-1] if self.rows else None
+            end = max((x + a.w for a, x in last[3]), default=0) if last and last[2] is None else 0
+            if last and last[2] is None and end + 6 + tag.w <= width:
+                last[3].append((tag, end + 6))
+            else:
+                self.rows.append((20, 0, None, [(tag, 0)]))
+        self.h = sum(r[0] for r in self.rows)
+
+    def _code(self, body, lang, width, color):
+        f, lines = font("mono", 16), []
+        for line in body.replace("\t", "    ").split("\n"):
+            while f.getlength(line) > width - 28 and len(line) > 1:
+                cut = max(1, int(len(line) * (width - 28) / f.getlength(line)))
+                lines.append(line[:cut])
+                line = line[cut:]
+            lines.append(line)
+        atoms = [_highlight(s, lang, color) for s in lines]
+        self.rows.append((len(lines) * 23 + 24, 0, ("block", None), atoms))
 
     def _atoms(self, tokens, size, bold, color) -> list:
-        reg, bld = font("regular", size), font("bold", size)
         atoms = []
-        for kind, value in tokens:
-            if kind in ("t", "bold", "link"):
-                f = bld if (kind == "bold" or bold) else reg
-                c = LINK if kind == "link" else (WHITE if kind == "bold" else color)
+        for kind, value, style in tokens:
+            b, i = bold or "b" in style, "i" in style
+            f = font("bolditalic" if b and i else "bold" if b else "italic" if i else "regular", size)
+            if kind == "t":
+                c = LINK if "l" in style else (WHITE if "b" in style else color)
                 for part in re.findall(r"\s+|\S+", value):
-                    atoms.append(Atom("space" if part.isspace() else "text", " " if part.isspace() else part, f, c, int(f.getlength(" " if part.isspace() else part)), size))
+                    part = " " if part.isspace() else part
+                    atoms.append(Atom("space" if part == " " else "text", part, f, c, int(f.getlength(part)), size, style))
             elif kind == "code":
-                f = font("mono", max(12, size - 2))
-                atoms.append(Atom("code", value, f, TEXT, int(f.getlength(value)) + 10, size))
+                cf = font("mono", max(12, size - 3))
+                atoms.append(Atom("code", value, cf, TEXT, int(cf.getlength(value)) + 10, size, style))
             elif kind == "mention":
-                atoms.append(Atom("mention", value, bld, MENTION_FG, int(bld.getlength(value)) + 10, size))
+                mf = font("bold", size - 1)
+                atoms.append(Atom("mention", value, mf, MENTION_FG, int(mf.getlength(value)) + 8, size, style))
             elif kind == "emoji" and ("e", value) in self.assets:
-                atoms.append(Atom("emoji", value, None, color, size + 6, size))
+                atoms.append(Atom("emoji", value, None, color, size + 5, size, style))
         return atoms
 
-    def _wrap(self, atoms, width, lh):
+    def _wrap(self, atoms, width, lh, indent, deco):
         rows, cur, x = [], [], 0
 
         def trim():
@@ -270,70 +378,123 @@ class TextBlock:
                 extra, piece = (10 if a.kind == "code" else 0), ""
                 for ch in a.text:
                     if a.f.getlength(piece + ch) > width - extra and piece:
-                        cur.append((Atom(a.kind, piece, a.f, a.color, int(a.f.getlength(piece)) + extra, a.size), 0))
+                        cur.append((Atom(a.kind, piece, a.f, a.color, int(a.f.getlength(piece)) + extra, a.size, a.style), 0))
                         rows.append(cur)
                         cur, piece = [], ""
                     piece += ch
                 if piece:
                     x = int(a.f.getlength(piece)) + extra
-                    cur.append((Atom(a.kind, piece, a.f, a.color, x, a.size), 0))
+                    cur.append((Atom(a.kind, piece, a.f, a.color, x, a.size, a.style), 0))
                 continue
             cur.append((a, x))
             x += a.w
         trim()
         rows.append(cur)
-        self.lines += [(lh, row) for row in rows]
+        for n, row in enumerate(rows):  # bullets only on the first wrapped row, quote bars on all of them
+            self.rows.append((lh, indent, deco if n == 0 or (deco and deco[0] == "quote") else None, row))
 
     def draw(self, cv, x: int, y: int):
-        for lh, row in self.lines:
-            base = y + int(lh * 0.74)
+        for lh, indent, deco, row in self.rows:
+            base, left = y + int(lh * 0.74), x + indent
+            if deco and deco[0] == "block":
+                cv.rect((x, y + 4, x + self.width, y + lh - 4), 6, fill=CARD_BG, outline=BORDER)
+                f = font("mono", 16)
+                for n, pieces in enumerate(row):
+                    cx = x + 14
+                    for text, colour in pieces:
+                        cv.text((cx, y + 29 + n * 23), text, f, colour, "ls")
+                        cx += f.getlength(text)
+                y += lh
+                continue
+            if deco and deco[0] == "quote":
+                cv.rect((x, y, x + 4, y + lh), 2, fill=DIVIDER)
+            elif deco and deco[0] == "num":
+                cv.text((left - 6, base), deco[1], font("regular", 18), TEXT, "rs")
+            elif deco:
+                cx, cy = left - 13, y + lh // 2
+                cv.ellipse((cx - 3, cy - 3, cx + 3, cy + 3), fill=TEXT if deco[1] == 0 else None, outline=TEXT)
             for a, dx in row:
-                ax = x + dx
-                if a.kind in ("text", "space"):
-                    cv.d.text((ax, base), a.text, font=a.f, fill=a.color, anchor="ls")
-                elif a.kind in ("code", "mention"):
-                    cv.d.rounded_rectangle((ax, base - a.size, ax + a.w, base + 6), 4, fill=CODE_BG if a.kind == "code" else MENTION_BG)
-                    cv.d.text((ax + 5, base), a.text, font=a.f, fill=a.color, anchor="ls")
-                elif (im := self.assets.get(("e", a.text))) is not None:
-                    s = a.size + 2
-                    small = im.resize((s, s), LANCZOS)
-                    cv.img.paste(small, (ax + 2, base - s + 3), small)
+                ax = left + dx
+                if a.kind in ("code", "mention"):
+                    cv.rect((ax, base - a.size, ax + a.w, base + 6), 4, fill=CODE_BG if a.kind == "code" else MENTION_BG)
+                    cv.text((ax + (5 if a.kind == "code" else 4), base), a.text, a.f, a.color, "ls")
+                elif a.kind == "emoji":
+                    s = a.size + 3
+                    cv.paste(self.assets[("e", a.text)], ax + 1, base - s + 4, s, s)
+                else:
+                    if "p" in a.style:  # spoilers are shown revealed, on a dark strip
+                        cv.rect((ax, base - a.size, ax + a.w, base + 6), 3, fill=DARKEST)
+                    cv.text((ax, base), a.text, a.f, a.color, "ls")
+                    for flag, ly in (("u", base + 3), ("s", base - int(a.size * 0.3))):
+                        if flag in a.style:
+                            cv.line((ax, ly, ax + a.w, ly), fill=a.color, width=1)
             y += lh
 
 
 # ---- drawing helpers
 
 
-def _flat(im, bg) -> Image.Image:
-    """RGBA picture -> RGB on a solid background."""
-    if im.mode != "RGBA":
-        return im.convert("RGB")
-    base = Image.new("RGB", im.size, bg)
-    base.paste(im, mask=im.split()[3])
-    return base
+@lru_cache(maxsize=256)
+def _scaled(f):
+    return f.font_variant(size=int(f.size * SS))
 
 
-def _paste_rounded(cv, im, x, y, radius=8, bg=BG):
-    im = _flat(im, bg)
-    mask = Image.new("L", im.size, 0)
-    ImageDraw.Draw(mask).rounded_rectangle((0, 0, im.width - 1, im.height - 1), radius, fill=255)
-    cv.img.paste(im, (x, y), mask)
+def _s(box):
+    return tuple(int(round(v * SS)) for v in box)
+
+
+class Canvas:
+    """A page. Everything is addressed in 1x units and drawn SS times bigger."""
+
+    def __init__(self, w, h):
+        self.img = Image.new("RGB", (w * SS, h * SS), BG)
+        self.d = ImageDraw.Draw(self.img)
+
+    def text(self, xy, text, f, fill, anchor="la"):
+        self.d.text(_s(xy), text, font=_scaled(f), fill=fill, anchor=anchor)
+
+    def rect(self, box, radius=0, fill=None, outline=None, width=1):
+        self.d.rounded_rectangle(_s(box), radius * SS, fill=fill, outline=outline, width=width * SS)
+
+    def line(self, pts, fill, width=1):
+        self.d.line(_s(pts), fill=fill, width=width * SS)
+
+    def arc(self, box, start, end, fill, width=2):
+        self.d.arc(_s(box), start, end, fill=fill, width=width * SS)
+
+    def ellipse(self, box, fill=None, outline=None):
+        self.d.ellipse(_s(box), fill=fill, outline=outline, width=SS)
+
+    def paste(self, im, x, y, w, h, radius=0, bg=BG):
+        big = im.resize((max(1, w * SS), max(1, h * SS)), LANCZOS)
+        if radius:
+            mask = Image.new("L", big.size, 0)
+            ImageDraw.Draw(mask).rounded_rectangle((0, 0, big.width - 1, big.height - 1), radius * SS, fill=255)
+            if big.mode == "RGBA":
+                mask = ImageChops.multiply(mask, big.getchannel("A"))
+            self.img.paste(big.convert("RGB"), _s((x, y)), mask)
+        else:
+            self.img.paste(big, _s((x, y)), big if big.mode == "RGBA" else None)
 
 
 def _draw_avatar(cv, assets, url, name, uid, x, y, size):
-    big = Image.new("L", (size * 4, size * 4), 0)
-    ImageDraw.Draw(big).ellipse((0, 0, size * 4 - 1, size * 4 - 1), fill=255)
-    mask = big.resize((size, size), LANCZOS)
     if (im := assets.get(("a", url)) if url else None) is not None:
-        face = _flat(im, BG).resize((size, size), LANCZOS)
+        cv.paste(im, x, y, size, size, radius=size // 2)
     else:
-        face = Image.new("RGB", (size, size), AVATAR_COLORS[(uid or 0) % len(AVATAR_COLORS)])
-        ImageDraw.Draw(face).text((size / 2, size / 2), (name or "?")[:1].upper(), font=font("bold", int(size * 0.5)), fill=WHITE, anchor="mm")
-    cv.img.paste(face, (x, y), mask)
+        cv.ellipse((x, y, x + size, y + size), fill=AVATAR_COLORS[(uid or 0) % len(AVATAR_COLORS)])
+        cv.text((x + size / 2, y + size / 2), (name or "?")[:1].upper(), font("bold", int(size * 0.5)), WHITE, "mm")
+
+
+def _fit(text: str, f, width: int) -> str:
+    if f.getlength(text) <= width:
+        return text
+    while text and f.getlength(text + "...") > width:
+        text = text[:-1]
+    return text + "..."
 
 
 def _fmt_dt(dt: datetime) -> str:
-    return dt.astimezone(timezone.utc).strftime("%d/%m/%Y, %H:%M:%S")
+    return dt.astimezone(timezone.utc).strftime("%m/%d/%Y %I:%M %p")
 
 
 def _fmt_size(n: float) -> str:
@@ -344,99 +505,275 @@ def _fmt_size(n: float) -> str:
     return f"{n:.1f} GB"
 
 
+def _fmt_span(seconds: float) -> str:
+    mins = int(seconds // 60)
+    d, h, m = mins // 1440, mins % 1440 // 60, mins % 60
+    return f"{d}d {h}h" if d else f"{h}h {m}m" if h else f"{m}m"
+
+
 # ---- page elements
 
 
 class ImageBlock:
-    def __init__(self, im, bg):
-        self.im, self.bg = im, bg
-        im.thumbnail(IMG_MAX, LANCZOS)
-        self.w, self.h = im.size
+    def __init__(self, im, bg, max_size=IMG_MAX, play=False):
+        self.im, self.bg, self.play = im, bg, play
+        k = min(1, max_size[0] / im.width, max_size[1] / im.height)
+        self.w, self.h = max(1, int(im.width * k)), max(1, int(im.height * k))
 
     def draw(self, cv, x, y):
-        _paste_rounded(cv, self.im, x, y, 8, self.bg)
+        cv.paste(self.im, x, y, self.w, self.h, radius=8, bg=self.bg)
+        if self.play:
+            cx, cy = x + self.w // 2, y + self.h // 2
+            cv.ellipse((cx - 28, cy - 28, cx + 28, cy + 28), fill=DARKEST, outline=WHITE)
+            cv.d.polygon([_s((cx - 9, cy - 14)), _s((cx - 9, cy + 14)), _s((cx + 15, cy))], fill=WHITE)
+
+
+class Gallery:
+    """The app's picture mosaic: 2 = pair, 4 = 2x2, otherwise a big first row (when needed) then rows of three."""
+
+    def __init__(self, images: list, width: int):
+        n, gap = len(images), 5
+        if n in (2, 4):
+            rows = [2] * (n // 2)
+        else:
+            rows = ([n % 3] if n % 3 else []) + [3] * (n // 3)
+        self.cells, y, i = [], 0, 0
+        for count in rows:
+            cw = (width - gap * (count - 1)) // count
+            ch = int(width * 0.6) if count == 1 else int(cw * 0.66) if n == 4 else cw
+            for k in range(count):
+                self.cells.append((images[i], k * (cw + gap), y, cw, ch))
+                i += 1
+            y += ch + gap
+        self.h = max(0, y - gap)
+
+    def draw(self, cv, x, y):
+        for im, dx, dy, cw, ch in self.cells:
+            k = max(cw / im.width, ch / im.height)
+            w, h = min(im.width, int(cw / k)), min(im.height, int(ch / k))
+            left, top = (im.width - w) // 2, (im.height - h) // 2
+            cv.paste(im.crop((left, top, left + w, top + h)), x + dx, y + dy, cw, ch, radius=6)
+
+
+class Separator:
+    def __init__(self, width):
+        self.w, self.h = width, 9
+
+    def draw(self, cv, x, y):
+        cv.line((x, y + 4, x + self.w, y + 4), fill=DIVIDER)
+
+
+class Section:
+    """Text with a thumbnail on the right."""
+
+    def __init__(self, body, thumb, width):
+        self.body, self.thumb, self.width = body, thumb, width
+        self.h = max(body.h, thumb.h if thumb else 0)
+
+    def draw(self, cv, x, y):
+        self.body.draw(cv, x, y)
+        if self.thumb:
+            self.thumb.draw(cv, x + self.width - self.thumb.w, y)
+
+
+class Container:
+    """A Components V2 container, its blocks in their original order (buttons stay inside)."""
+
+    def __init__(self, spec: dict, assets):
+        self.color, inner = spec.get("color"), CARD_W - 32
+        self.parts = []
+        for kind, *value in spec["blocks"]:
+            if kind == "text":
+                self.parts.append(TextBlock(value[0], inner, assets))
+            elif kind == "sep":
+                self.parts.append(Separator(inner))
+            elif kind == "buttons":
+                self.parts.append(ButtonRow(value[0], inner, assets))
+            elif kind == "section":
+                im = assets.get(("i", value[1])) if value[1] else None
+                thumb = ImageBlock(im, CARD_BG, (72, 72)) if im is not None else None
+                body = TextBlock(value[0], inner - (84 if thumb else 0), assets)
+                self.parts.append(Section(body, thumb, inner))
+            elif kind == "gallery":
+                pics = [im for url in value[0] if (im := assets.get(("i", url))) is not None]
+                if len(pics) == 1:
+                    self.parts.append(ImageBlock(pics[0], CARD_BG, (inner, 350)))
+                elif pics:
+                    self.parts.append(Gallery(pics, inner))
+        self.parts = [p for p in self.parts if p.h > 0]
+        self.h = sum(p.h for p in self.parts) + 10 * (len(self.parts) - 1) + 28 if self.parts else 0
+
+    def draw(self, cv, x, y):
+        if self.color:
+            cv.rect((x, y, x + CARD_W, y + self.h), 10, fill=tuple(self.color))
+        cv.rect((x + (4 if self.color else 0), y, x + CARD_W, y + self.h), 10, fill=CARD_BG, outline=BORDER)
+        cy = y + 14
+        for p in self.parts:
+            p.draw(cv, x + 18, cy)
+            cy += p.h + 10
+
+
+class InviteCard:
+    """The invite embed. info is what Discord's invite lookup returned ({} = unknown, None = expired)."""
+
+    def __init__(self, code: str, info: Optional[dict]):
+        self.info, self.w, self.h = info, 432, 132
+
+    def draw(self, cv, x, y):
+        info = self.info or {}
+        channel, guild = info.get("channel") or {}, info.get("guild")
+        if self.info is None:
+            head, name = "INVITE", "Expired or invalid invite"
+        elif guild:
+            head, name = "INVITE TO JOIN A SERVER", guild.get("name") or "Server"
+        else:
+            names = ", ".join(r.get("username", "") for r in channel.get("recipients") or [])
+            head, name = "INVITE TO JOIN A GROUP DM", channel.get("name") or names or "Group chat"
+        cv.rect((x, y, x + self.w, y + self.h), 6, fill=CARD_BG)
+        cv.text((x + 14, y + 22), head, font("bold", 13), MUTED, "lm")
+        f = font("bold", 18)
+        cv.text((x + self.w // 2, y + 55), _fit(name, f, self.w - 28), f, WHITE, "mm")
+        cv.rect((x + 14, y + 78, x + self.w - 14, y + 118), 6, fill=DIVIDER if self.info is None else BUTTON_COLORS["success"])
+        cv.text((x + self.w // 2, y + 98), "Unavailable" if self.info is None else "Join", font("bold", 15), WHITE, "mm")
 
 
 class FileBlock:
-    """Files and videos (which can't be decoded here) as a small file chip."""
+    """Files and videos (which can't be decoded here) as Discord's attachment card."""
 
     def __init__(self, name, size):
-        self.text = f"{name if len(name) < 46 else name[:43] + '...'}  ({_fmt_size(size)})"
-        self.f = font("regular", 18)
-        self.w, self.h = int(self.f.getlength(self.text)) + 52, 46
+        self.f, self.sf = font("regular", 18), font("regular", 14)
+        self.name, self.size = _fit(name, self.f, 370), _fmt_size(size) if size else "Sticker"
+        self.w, self.h = 440, 66
 
     def draw(self, cv, x, y):
-        cv.d.rounded_rectangle((x, y, x + self.w, y + self.h), 8, fill=CARD_BG, outline=LINE)
-        cv.d.rounded_rectangle((x + 14, y + 10, x + 32, y + 36), 3, outline=MUTED, width=2)
-        cv.d.text((x + 42, y + self.h // 2), self.text, font=self.f, fill=LINK, anchor="lm")
+        cv.rect((x, y, x + self.w, y + self.h), 8, fill=CARD_BG, outline=BORDER)
+        cv.rect((x + 14, y + 14, x + 42, y + 52), 4, fill=(201, 205, 251))
+        for n in range(3):
+            cv.line((x + 20, y + 30 + n * 6, x + 36, y + 30 + n * 6), fill=BLURPLE, width=2)
+        cv.text((x + 54, y + 23), self.name, self.f, LINK, "lm")
+        cv.text((x + 54, y + 46), self.size, self.sf, MUTED, "lm")
 
 
 class ButtonRow:
     def __init__(self, buttons: list, width: int, assets):
-        self.rows, x, f = [[]], 0, font("bold", 17)
+        self.rows, x, f = [[]], 0, font("bold", 16)
         for label, style, emoji in buttons:
             em = assets.get(("e", emoji)) if emoji else None
-            w = int(f.getlength(label)) + 32 + (26 if em is not None else 0)
+            icons = (26 if em is not None else 0) + (20 if style == "link" else 0)
+            w = max(60, int(f.getlength(label)) + 32 + icons)
             if x + w > width and self.rows[-1]:
                 self.rows.append([])
                 x = 0
             self.rows[-1].append((label, style, em, w, x))
-            x += w + 10
+            x += w + 8
         self.h = len(self.rows) * 46 - 8 if buttons else 0
 
     def draw(self, cv, x, y):
-        f = font("bold", 17)
+        f = font("bold", 16)
         for row in self.rows:
             for label, style, em, w, dx in row:
                 bx, tx = x + dx, x + dx + 16
-                cv.d.rounded_rectangle((bx, y, bx + w, y + 38), 8, fill=BUTTON_COLORS.get(style, BUTTON_COLORS["secondary"]))
+                cv.rect((bx, y, bx + w, y + 38), 8, fill=BUTTON_COLORS.get(style, BUTTON_COLORS["secondary"]))
                 if em is not None:
-                    icon = em.resize((20, 20), LANCZOS)
-                    cv.img.paste(icon, (tx, y + 9), icon)
+                    cv.paste(em, tx, y + 9, 20, 20)
                     tx += 26
-                cv.d.text((tx, y + 19), label, font=f, fill=WHITE, anchor="lm")
+                cv.text((tx, y + 19), label, f, WHITE, "lm")
+                if style == "link":  # the little "opens elsewhere" arrow
+                    ax = bx + w - 24
+                    cv.line((ax, y + 24, ax + 10, y + 14), fill=WHITE, width=2)
+                    cv.line((ax + 3, y + 14, ax + 10, y + 14, ax + 10, y + 21), fill=WHITE, width=2)
             y += 46
+
+
+class Reactions:
+    def __init__(self, reactions: list, assets):
+        self.f, self.items, x, row = font("bold", 15), [], 0, 0
+        for code, name, count, me in reactions:
+            em = assets.get(("e", code)) if code else None
+            label = str(count) if em is not None else f":{name}: {count}"
+            w = int(self.f.getlength(label)) + 20 + (26 if em is not None else 0)
+            if x + w > BODY_W and x:
+                x, row = 0, row + 1
+            self.items.append((em, label, me, w, x, row * 36))
+            x += w + 6
+        self.h = (row + 1) * 36 - 6 if self.items else 0
+
+    def draw(self, cv, x, y):
+        for em, label, me, w, dx, dy in self.items:
+            bx, by = x + dx, y + dy
+            cv.rect((bx, by, bx + w, by + 30), 8, fill=MENTION_BG if me else CARD_BG, outline=BLURPLE if me else None)
+            if em is not None:
+                cv.paste(em, bx + 9, by + 5, 20, 20)
+            cv.text((bx + w - 10, by + 15), label, self.f, MENTION_FG if me else TEXT, "rm")
+
+
+class Fields:
+    """Embed fields; inline ones share a row (up to three), as in Discord."""
+
+    def __init__(self, fields: list, width: int, assets):
+        rows = []
+        for name, value, *rest in fields:
+            inline = bool(rest and rest[0])
+            if inline and rows and rows[-1][0] and len(rows[-1][1]) < 3:
+                rows[-1][1].append((name, value))
+            else:
+                rows.append((inline, [(name, value)]))
+        self.cells, y = [], 0
+        for _inline, row in rows:
+            cw, tallest = (width - 12 * (len(row) - 1)) // len(row), 0
+            for n, (name, value) in enumerate(row):
+                head = TextBlock(name, cw, assets, color=WHITE, size=16, bold=True)
+                body = TextBlock(value, cw, assets, size=16)
+                self.cells.append((n * (cw + 12), y, head, body))
+                tallest = max(tallest, head.h + body.h)
+            y += tallest + 8
+        self.h = max(0, y - 8)
+
+    def draw(self, cv, x, y):
+        for dx, dy, head, body in self.cells:
+            head.draw(cv, x + dx, y + dy)
+            body.draw(cv, x + dx, y + dy + head.h)
 
 
 class Card:
     """An embed / Components V2 container: coloured bar on the left, text, fields, pictures."""
 
     def __init__(self, spec: dict, assets):
-        self.color = tuple(spec["color"]) if spec.get("color") else (30, 31, 34)
+        self.color = tuple(spec["color"]) if spec.get("color") else DIVIDER
         thumb = assets.get(("i", spec["thumb"])) if spec.get("thumb") else None
-        self.thumb = thumb.copy() if thumb is not None else None
-        if self.thumb is not None:
-            self.thumb.thumbnail((72, 72), LANCZOS)
-        text_w = CARD_W - 32 - (88 if self.thumb is not None else 0)
+        self.thumb = ImageBlock(thumb, CARD_BG, (80, 80)) if thumb is not None else None
+        text_w = CARD_W - 34 - (96 if self.thumb else 0)
         self.parts = []
         if spec.get("author"):
-            self.parts.append(TextBlock(spec["author"], text_w, assets, color=WHITE, size=17, bold=True))
+            self.parts.append(TextBlock(spec["author"], text_w, assets, color=WHITE, size=16, bold=True))
         if spec.get("title"):
-            self.parts.append(TextBlock(spec["title"], text_w, assets, color=WHITE, bold=True))
+            self.parts.append(TextBlock(spec["title"], text_w, assets, color=WHITE, size=19, bold=True))
         if spec.get("text"):
-            self.parts.append(TextBlock(spec["text"], text_w, assets))
-        for name, value in spec.get("fields", []):
-            self.parts.append(TextBlock(name, text_w, assets, color=WHITE, bold=True))
-            if value:
-                self.parts.append(TextBlock(value, text_w, assets))
-        for url in spec.get("images", []):
-            if (im := assets.get(("i", url))) is not None:
-                self.parts.append(ImageBlock(im.copy(), CARD_BG))
+            self.parts.append(TextBlock(spec["text"], text_w, assets, size=17))
+        if spec.get("fields"):
+            self.parts.append(Fields(spec["fields"], text_w, assets))
+        pics = [im for url in spec.get("images", []) if (im := assets.get(("i", url))) is not None]
+        if len(pics) > 1:
+            self.parts.append(Gallery(pics, CARD_W - 34))
+        elif pics:
+            self.parts.append(ImageBlock(pics[0], CARD_BG, (CARD_W - 34, 420), play=spec.get("video", False)))
         if spec.get("footer"):
-            self.parts.append(TextBlock(spec["footer"], text_w, assets, color=MUTED, size=15))
-        text_h = sum(p.h for p in self.parts) + 6 * max(0, len(self.parts) - 1)
-        self.h, self.w = max(text_h, self.thumb.height if self.thumb is not None else 0) + 24, CARD_W
+            self.parts.append(TextBlock(spec["footer"], text_w, assets, color=MUTED, size=14))
+        text_h = sum(p.h for p in self.parts) + 8 * max(0, len(self.parts) - 1)
+        self.h, self.w = max(text_h, self.thumb.h if self.thumb else 0) + 28, CARD_W
+        if not self.parts and not self.thumb:
+            self.h = 0
         self.buttons = ButtonRow(spec.get("buttons", []), CARD_W, assets)
 
     def draw(self, cv, x, y):
-        cv.d.rounded_rectangle((x, y, x + self.w, y + self.h - 1), 6, fill=CARD_BG)
-        cv.d.rounded_rectangle((x, y, x + 5, y + self.h - 1), 3, fill=self.color)
-        cy = y + 12
+        cv.rect((x, y, x + self.w, y + self.h - 1), 8, fill=self.color)
+        cv.rect((x + 4, y, x + self.w, y + self.h - 1), 6, fill=CARD_BG, outline=BORDER)
+        cy = y + 14
         for p in self.parts:
-            p.draw(cv, x + 18, cy)
-            cy += p.h + 6
-        if self.thumb is not None:
-            _paste_rounded(cv, self.thumb, x + self.w - 14 - self.thumb.width, y + 12, 8, CARD_BG)
+            p.draw(cv, x + 20, cy)
+            cy += p.h + 8
+        if self.thumb:
+            self.thumb.draw(cv, x + self.w - 14 - self.thumb.w, y + 14)
 
 
 class Stack:
@@ -458,93 +795,165 @@ class Stack:
 class MessageItem:
     def __init__(self, m: dict, grouped: bool, date_label, assets):
         self.m, self.assets, self.grouped, self.date_label, self.system = m, assets, grouped, date_label, m.get("system")
-        y = (44 if date_label else 0) + (4 if grouped else 16)
+        y = (44 if date_label else 0) + (2 if grouped else 18)
+        self.top = y - (0 if grouped else 4)
         self.reply = None
-        if m.get("reply") and not self.system:
-            self.reply_y, self.reply = y, m["reply"]
-            y += 28
+        if not self.system and (m.get("reply") or m.get("used_by")):
+            self.reply_y, self.reply = y, m.get("reply") or {"used_by": m["used_by"]}
+            y += 26
         self.header_y = y
         body = []
         if self.system:
-            body.append(TextBlock(f"-# {m['content']}", BODY_W, assets))
+            body.append(TextBlock(m["content"], BODY_W - 110, assets, color=MUTED, size=18))
             y += 2
         else:
             y += 0 if grouped else 28
-            if m.get("content"):
-                body.append(TextBlock(m["content"], BODY_W, assets))
+            if m.get("content") or m.get("edited"):
+                body.append(TextBlock(m.get("content", ""), BODY_W, assets, edited=m.get("edited", False)))
+            pics, files = [], []
             for att in m.get("attachments", []):
                 im = assets.get(("i", att["url"])) if att["kind"] == "image" else None
-                body.append(ImageBlock(im.copy(), BG) if im is not None else FileBlock(att["name"], att["size"]))
+                if im is not None:
+                    pics.append(im)
+                else:
+                    files.append(FileBlock(att["name"], att["size"]))
+            if len(pics) > 1:
+                body.append(Gallery(pics, 550))
+            elif pics:
+                body.append(ImageBlock(pics[0], BG))
+            body += files
+            for st in m.get("stickers", []):
+                im = assets.get(("i", st["url"]))
+                body.append(ImageBlock(im, BG, (160, 160)) if im is not None else FileBlock(st["name"], 0))
+            for code in _invite_codes(m.get("content", "")):
+                body.append(InviteCard(code, assets.get(("v", code), {})))
             for spec in m.get("cards", []):
-                card = Card(spec, assets)
-                body += [card, card.buttons]
+                if "blocks" in spec:
+                    body.append(Container(spec, assets))
+                else:
+                    card = Card(spec, assets)
+                    body += [card, card.buttons]
             if m.get("buttons"):
                 body.append(ButtonRow(m["buttons"], CARD_W, assets))
+            if m.get("reactions"):
+                body.append(Reactions(m["reactions"], assets))
         self.body, self.body_y = Stack(body), y
-        self.h = y + self.body.h + 2
+        self.h = y + self.body.h + 4
 
-    def draw(self, cv, _x0: int, y: int):
+    def draw(self, cv, y: int):
         m = self.m
+        if m.get("ping"):
+            cv.rect((0, y + self.top, CHAT_W, y + self.h), 0, fill=PING_BG)
+            cv.rect((0, y + self.top, 3, y + self.h), 0, fill=YELLOW)
         if self.date_label:
-            ly = y + 22
-            cv.d.line((PAD, ly, WIDTH - PAD, ly), fill=LINE, width=1)
-            f = font("bold", 15)
+            ly, f = y + 24, font("bold", 13)
             tw = int(f.getlength(self.date_label))
-            cv.d.rectangle((WIDTH // 2 - tw // 2 - 12, ly - 12, WIDTH // 2 + tw // 2 + 12, ly + 12), fill=BG)
-            cv.d.text((WIDTH // 2, ly), self.date_label, font=f, fill=MUTED, anchor="mm")
+            cv.line((PAD, ly, CHAT_W - PAD, ly), fill=LINE)
+            cv.rect((CHAT_W // 2 - tw // 2 - 10, ly - 10, CHAT_W // 2 + tw // 2 + 10, ly + 10), 0, fill=BG)
+            cv.text((CHAT_W // 2, ly), self.date_label, f, MUTED, "mm")
         if self.reply:
-            ry, sx, x = y + self.reply_y + 13, PAD + AVATAR // 2, BODY_X
-            cv.d.line((sx, ry + 15, sx, ry + 2), fill=MUTED, width=2)
-            cv.d.line((sx, ry + 2, sx + 22, ry + 2), fill=MUTED, width=2)
-            if self.reply.get("name") is not None:
-                _draw_avatar(cv, self.assets, self.reply.get("avatar"), self.reply["name"], 0, x, ry - 7, 20)
-                f, name = font("bold", 16), "@" + self.reply["name"]
-                cv.d.text((x + 26, ry + 3), name, font=f, fill=MUTED, anchor="lm")
-                x += 26 + int(f.getlength(name)) + 8
-            f, text = font("regular", 16), self.reply.get("text") or ""
-            if f.getlength(text) > WIDTH - PAD - x:
-                while text and f.getlength(text + "...") > WIDTH - PAD - x:
-                    text = text[:-1]
-                text += "..."
-            cv.d.text((x, ry + 3), text, font=f, fill=MUTED, anchor="lm")
-        if self.system:
-            cv.d.text((PAD + AVATAR // 2, y + self.body_y + 12), ">", font=font("bold", 18), fill=MUTED, anchor="mm")
+            ry, sx, x = y + self.reply_y + 10, PAD + AVATAR // 2, BODY_X
+            cv.arc((sx, ry, sx + 16, ry + 16), 180, 270, fill=DIVIDER)  # the curved spine
+            cv.line((sx + 1, ry + 8, sx + 1, ry + 20), fill=DIVIDER, width=2)
+            cv.line((sx + 8, ry + 1, BODY_X - 6, ry + 1), fill=DIVIDER, width=2)
+            r = self.reply
+            if who := r.get("used_by") or (r if r.get("name") is not None else None):
+                _draw_avatar(cv, self.assets, who.get("avatar"), who["name"], 0, x, ry - 8, 18)
+                f, name = font("bold", 15), who["name"]
+                cv.text((x + 24, ry + 1), name, f, who.get("color") or WHITE, "lm")
+                x += 24 + int(f.getlength(name)) + 7
+            f = font("regular", 15)
+            text = "used a command" if "used_by" in r else r.get("text") or ""
+            cv.text((x, ry + 1), _fit(text, f, CHAT_W - PAD - x), f, MUTED, "lm")
+        if self.system and m.get("pin"):
+            cx, cy = PAD + AVATAR // 2, y + self.body_y + 12
+            cv.rect((cx - 6, cy - 10, cx + 6, cy), 2, fill=MUTED)
+            cv.line((cx - 10, cy + 1, cx + 10, cy + 1), fill=MUTED, width=3)
+            cv.line((cx, cy + 2, cx, cy + 11), fill=MUTED, width=2)
+        elif self.system:
+            cx, cy = PAD + AVATAR // 2, y + self.body_y + 13
+            cv.line((cx - 8, cy, cx + 8, cy), fill=GREEN, width=2)
+            cv.line((cx + 2, cy - 6, cx + 8, cy, cx + 2, cy + 6), fill=GREEN, width=2)
+            cv.text((CHAT_W - PAD, cy), f"{m['ts'].astimezone(timezone.utc):%I:%M}", font("regular", 13), MUTED, "rm")
         elif not self.grouped:
             hy = y + self.header_y
             _draw_avatar(cv, self.assets, m.get("avatar"), m["author"], m.get("author_id"), PAD, hy + 2, AVATAR)
-            f = font("bold", 21)
-            cv.d.text((BODY_X, hy + 14), m["author"], font=f, fill=WHITE, anchor="lm")
-            x = BODY_X + int(f.getlength(m["author"])) + 8
+            f = font("bold", 18)
+            name = _fit(m["author"], f, 220)
+            cv.text((BODY_X, hy + 14), name, f, m.get("color") or WHITE, "lm")
+            x = BODY_X + int(f.getlength(name)) + 7
             for tag in m.get("tags", []):
-                tf = font("bold", 12)
-                tw = int(tf.getlength(tag)) + 12
-                cv.d.rounded_rectangle((x, hy + 4, x + tw, hy + 23), 4, fill=BLURPLE)
-                cv.d.text((x + tw // 2, hy + 14), tag, font=tf, fill=WHITE, anchor="mm")
-                x += tw + 8
-            cv.d.text((x + 2, hy + 15), _fmt_dt(m["ts"]), font=font("regular", 15), fill=MUTED, anchor="lm")
+                tf, check = font("bold", 11), tag == "APP" and m.get("verified")
+                tw = int(tf.getlength(tag)) + 10 + (12 if check else 0)
+                cv.rect((x, hy + 6, x + tw, hy + 23), 4, fill=GREEN if tag == "STAFF" else BLURPLE)
+                if check:
+                    cv.line((x + 5, hy + 14, x + 8, hy + 18, x + 13, hy + 10), fill=WHITE, width=2)
+                cv.text((x + tw - 5, hy + 15), tag, tf, WHITE, "rm")
+                x += tw + 7
+            if clan := m.get("clan"):
+                cf = font("bold", 12)
+                cw = int(cf.getlength(clan)) + 12
+                cv.rect((x, hy + 6, x + cw, hy + 23), 5, fill=CARD_BG, outline=BORDER)
+                cv.text((x + cw / 2, hy + 15), clan, cf, WHITE, "mm")
+                x += cw + 7
+            cv.text((x + 2, hy + 15), _fmt_dt(m["ts"]), font("regular", 13), MUTED, "lm")
+        else:  # grouped: a small time in the gutter, so every line in the record is datable
+            cv.text((PAD + AVATAR // 2, y + self.body_y + 15), f"{m['ts'].astimezone(timezone.utc):%I:%M}", font("regular", 12), MUTED, "mm")
         self.body.draw(cv, BODY_X, y + self.body_y)
 
 
+class SummaryItem:
+    """The channel's own welcome block, as the app shows it at the top."""
+
+    def __init__(self, channel_name, msgs, closed_by, reason, when, assets, topic=None):
+        width = CHAT_W - 2 * PAD
+        about = f"This is the start of the #{channel_name} **private** channel." + (f" {topic}" if topic else "")
+        self.parts = [
+            TextBlock(f"## Welcome to #{channel_name}!", width, assets),
+            TextBlock(about, width, assets),
+            TextBlock(f"-# {reason}. Saved by @{closed_by}", width, assets),
+        ]
+        self.h = 108 + sum(p.h + 6 for p in self.parts)
+
+    def draw(self, cv, y):
+        cv.ellipse((PAD, y + 20, PAD + 72, y + 92), fill=CARD_BG)
+        cv.text((PAD + 33, y + 58), "#", font("regular", 46), WHITE, "mm")
+        cv.arc((PAD + 45, y + 35, PAD + 55, y + 47), 180, 360, fill=WHITE)
+        cv.rect((PAD + 42, y + 41, PAD + 58, y + 53), 2, fill=WHITE)
+        y += 104
+        for p in self.parts:
+            p.draw(cv, PAD, y)
+            y += p.h + 6
+
+
+class Screenshot:
+    """One uploaded picture, whole, after the chat so the numbers stay readable."""
+
+    def __init__(self, im, n, total):
+        self.pic, self.label = ImageBlock(im, BG, (CHAT_W - 2 * PAD, 1500)), f"Screenshot {n} of {total}"
+        self.h = self.pic.h + 48
+
+    def draw(self, cv, y):
+        cv.text((PAD, y + 24), self.label, font("bold", 14), MUTED, "lm")
+        self.pic.draw(cv, PAD, y + 40)
+
+
 class FooterItem:
-    """'Closed by' card at the very end."""
+    """The end of the ticket: the message box, locked."""
 
-    def __init__(self, closed_by: str, reason: str, when: datetime, assets):
-        md = f"🔒  **Closed by:** {MARK_L}@{closed_by}{MARK_R}\n**Reason:** {reason}\n-# Transcript generated at: {_fmt_dt(when)} UTC"
-        self.text = TextBlock(md, WIDTH - 2 * PAD - 48, assets)
-        self.h = self.text.h + 44
+    def __init__(self, when: datetime):
+        self.when, self.h = when, 108
 
-    def draw(self, cv, _x0, y):
-        cv.d.rounded_rectangle((PAD, y + 12, WIDTH - PAD, y + self.h - 12), 8, fill=CARD_BG)
-        self.text.draw(cv, PAD + 22, y + 24)
+    def draw(self, cv, y):
+        cv.rect((PAD, y + 20, CHAT_W - PAD, y + 72), 16, fill=CARD_BG, outline=BORDER)
+        lx, mid = PAD + 28, y + 46
+        cv.arc((lx - 6, mid - 12, lx + 6, mid + 2), 180, 360, fill=MUTED)
+        cv.rect((lx - 9, mid - 5, lx + 9, mid + 10), 3, fill=MUTED)
+        cv.text((PAD + 50, mid), "This ticket is closed.", font("regular", 17), MUTED, "lm")
+        cv.text((CHAT_W // 2, y + 90), f"Saved {_fmt_dt(self.when)}. All times in UTC.", font("regular", 12), MUTED, "mm")
 
 
 # ---- pages and the PDF
-
-
-class Canvas:
-    def __init__(self, w, h):
-        self.img = Image.new("RGB", (w, h), BG)
-        self.d = ImageDraw.Draw(self.img)
 
 
 def _paginate(items: list, max_h: int) -> list:
@@ -558,30 +967,53 @@ def _paginate(items: list, max_h: int) -> list:
     return pages + [cur]
 
 
-def _render_pages(pages: list, channel_name: str, count: int, scale: float) -> list:
-    out = []
-    for n, page in enumerate(pages, 1):
-        cv = Canvas(WIDTH, HEADER_H + sum(it.h for it in page) + 20)
-        cv.d.rectangle((0, 0, WIDTH, HEADER_H), fill=HEAD_BG)
-        cv.d.line((0, HEADER_H, WIDTH, HEADER_H), fill=(30, 31, 34), width=2)
-        cv.d.text((PAD, HEADER_H // 2), "#", font=font("bold", 28), fill=MUTED, anchor="lm")
-        cv.d.text((PAD + 24, HEADER_H // 2), channel_name, font=font("bold", 24), fill=WHITE, anchor="lm")
-        cv.d.text((WIDTH - PAD, HEADER_H // 2), f"{count} messages  •  page {n}/{len(pages)}  •  times in UTC", font=font("regular", 15), fill=MUTED, anchor="rm")
-        y = HEADER_H + 4
-        for it in page:
-            it.draw(cv, 0, y)
-            y += it.h
-        im = cv.img
-        out.append(im.resize((int(im.width * scale), int(im.height * scale)), LANCZOS) if scale < 1 else im)
-    return out
+def _draw_members(cv, members: list, assets):
+    """The right-hand member list: who spoke in the ticket, grouped like the desktop app."""
+    bottom = cv.img.height // SS
+    cv.rect((CHAT_W, HEADER_H + 1, WIDTH, bottom), 0, fill=HEAD_BG)
+    y = HEADER_H + 24
+    for title, group in (("Staff", [m for m in members if m["staff"] and not m["bot"]]),
+                         ("Members", [m for m in members if not m["staff"] and not m["bot"]]),
+                         ("Apps", [m for m in members if m["bot"]])):
+        if not group:
+            continue
+        cv.text((CHAT_W + 16, y), f"{title} \u2014 {len(group)}", font("bold", 13), MUTED, "lm")
+        y += 16
+        for m in group[:8]:
+            _draw_avatar(cv, assets, m.get("avatar"), m["author"], m.get("author_id"), CHAT_W + 16, y + 4, 32)
+            f = font("bold", 15)
+            cv.text((CHAT_W + 58, y + 20), _fit(m["author"], f, MEMBERS_W - 70), f, m.get("color") or TEXT, "lm")
+            y += 42
+        y += 20
 
 
-def make_pdf(pages: list) -> bytes:
+def _render_page(page, n, total, channel_name, meta, assets) -> Image.Image:
+    cv = Canvas(WIDTH, max(560, HEADER_H + sum(it.h for it in page) + 16))
+    cv.line((0, HEADER_H, CHAT_W, HEADER_H), fill=LINE)
+    f = font("bold", 18)
+    name = "# " + _fit(channel_name, f, 340)
+    cv.text((PAD, 30), name, f, WHITE, "lm")
+    x = PAD + int(f.getlength(name)) + 14
+    if topic := meta.get("topic"):
+        cv.line((x, 20, x, 40), fill=DIVIDER)
+        small = font("regular", 14)
+        cv.text((x + 14, 30), _fit(topic, small, WIDTH - x - 220), small, MUTED, "lm")
+    cv.rect((WIDTH - PAD - 160, 17, WIDTH - PAD, 43), 6, fill=DARKEST, outline=BORDER)
+    cv.text((WIDTH - PAD - 150, 30), f"Page {n} of {total}", font("regular", 13), MUTED, "lm")
+    _draw_members(cv, meta.get("members") or [], assets)
+    y = HEADER_H + 4
+    for it in page:
+        it.draw(cv, y)
+        y += it.h
+    return cv.img
+
+
+def make_pdf(pages: list, dpi: float) -> bytes:
     """Tiny PDF writer: one JPEG per page [(jpeg_bytes, width_px, height_px)]. No extra library needed."""
     objs = [b"", b""]  # 1 = catalog, 2 = page tree (filled in below)
     kids = []
     for jpg, w, h in pages:
-        wp, hp = round(w * 72 / PDF_DPI, 2), round(h * 72 / PDF_DPI, 2)
+        wp, hp = round(w * 72 / dpi, 2), round(h * 72 / dpi, 2)
         no = len(objs) + 1
         content = f"q {wp} 0 0 {hp} 0 0 cm /Im0 Do Q".encode()
         objs.append(f"<< /Type /Page /Parent 2 0 R /MediaBox [0 0 {wp} {hp}] /Contents {no + 1} 0 R /Resources << /XObject << /Im0 {no + 2} 0 R >> >> >>".encode())
@@ -655,7 +1087,8 @@ def _resolver(guild, mentions):
 
     def stamp(m):
         try:
-            return datetime.fromtimestamp(int(m[1]), timezone.utc).strftime("%d/%m/%Y, %H:%M")
+            dt = datetime.fromtimestamp(int(m[1]), timezone.utc)
+            return f"{dt:%B} {dt.day}, {dt.year}" if m[2] in ("D", "d", "R") else _fmt_dt(dt)
         except (OverflowError, OSError, ValueError):  # <t:99999999999999999> from a troll
             return m[0]
 
@@ -664,12 +1097,39 @@ def _resolver(guild, mentions):
         text = re.sub(r"<@!?(\d+)>", user, text)
         text = re.sub(r"<@&(\d+)>", role, text)
         text = re.sub(r"<#(\d+)>", chan, text)
-        return re.sub(r"<t:(-?\d+)(?::[a-zA-Z])?>", stamp, text)
+        return re.sub(r"<t:(-?\d+)(?::([a-zA-Z]))?>", stamp, text)
 
     return resolve
 
 
 _DEFAULT_TYPES = {getattr(discord.MessageType, n, None) for n in ("default", "reply", "chat_input_command", "context_menu_command")}
+
+
+def _component_blocks(comp, resolve) -> list:
+    """One component -> ordered [(kind, ...)] blocks: text, section, gallery, sep, buttons."""
+    name = type(comp).__name__.lower()
+    if "textdisplay" in name:
+        return [("text", resolve(comp.content))]
+    if "separator" in name:
+        return [("sep",)]
+    if "mediagallery" in name:
+        return [("gallery", [u for u in map(_media_url, comp.items) if u])]
+    if "section" in name:
+        text = "\n".join(resolve(c.content) for c in comp.children if getattr(c, "content", None))
+        acc = comp.accessory
+        if "button" in type(acc).__name__.lower():
+            return [("text", text)] + _component_blocks(acc, resolve)
+        return [("section", text, _media_url(acc))]
+    if name == "button":
+        label, emoji = comp.label or "", _btn_emoji(comp.emoji)
+        return [("buttons", [(label, comp.style.name, emoji)])] if label or emoji else []
+    out = []
+    for child in getattr(comp, "children", None) or []:
+        out += _component_blocks(child, resolve)
+    if "actionrow" in name:  # its buttons sit side by side
+        buttons = [b for kind, *v in out if kind == "buttons" for b in v[0]]
+        return [("buttons", buttons)] if buttons else []
+    return out
 
 
 def extract_message(message, guild):
@@ -682,14 +1142,31 @@ def extract_message(message, guild):
     )
     m = {
         "ts": message.created_at, "author_id": author.id, "author": author.display_name,
-        "avatar": str(author.display_avatar.with_size(64).url), "content": "", "attachments": [], "cards": [],
+        "avatar": str(author.display_avatar.with_size(128).url), "color": _colour(getattr(author, "colour", None)),
+        "verified": bool(getattr(getattr(author, "public_flags", None), "verified_bot", False)),
+        "edited": bool(getattr(message, "edited_at", None)) and not author.bot, "ping": bool(getattr(message, "mention_everyone", False) or (getattr(message, "mentions", None) and not getattr(message, "reference", None))),
+        "pin": getattr(message.type, "name", "") == "pins_add",
+        "clan": getattr(getattr(author, "primary_guild", None), "tag", None),
+        "reactions": [], "stickers": [], "used_by": None, "content": "", "attachments": [], "cards": [],
         "buttons": [], "reply": None, "system": is_system, "bot": bool(author.bot), "staff": is_staff,
-        "tags": (["BOT"] if author.bot else []) + (["STAFF"] if is_staff and not author.bot else []),
+        "tags": (["APP"] if author.bot else []) + (["STAFF"] if is_staff and not author.bot else []),
     }
     if is_system:
         m["content"] = resolve(getattr(message, "system_content", "") or "")
         return m if m["content"] else None
     m["content"] = resolve(message.content or "")
+    for snap in getattr(message, "message_snapshots", None) or []:
+        quoted = "\n".join("> " + line for line in (resolve(snap.content) or "(attachment)").split("\n"))
+        m["content"] += ("\n" if m["content"] else "") + "-# *Forwarded*\n" + quoted
+        for att in snap.attachments:
+            kind = "image" if (att.content_type or "").startswith("image/") and "svg" not in att.content_type else "file"
+            m["attachments"].append({"name": att.filename, "url": att.url, "kind": kind, "size": att.size or 0})
+    for r in getattr(message, "reactions", None) or []:
+        code = _btn_emoji(r.emoji) if not isinstance(r.emoji, str) else twemoji_code(r.emoji)
+        m["reactions"].append((code, getattr(r.emoji, "name", r.emoji), r.count, bool(r.me)))
+    m["stickers"] = [{"name": s.name, "url": s.url} for s in getattr(message, "stickers", None) or []]
+    if (used := getattr(getattr(message, "interaction_metadata", None), "user", None)) is not None:
+        m["used_by"] = {"name": used.display_name, "avatar": str(used.display_avatar.with_size(32).url), "color": _colour(getattr(used, "colour", None))}
 
     ref = getattr(message, "reference", None)
     if ref is not None:
@@ -698,60 +1175,53 @@ def extract_message(message, guild):
             snippet = target.content or ("Click to see attachment" if target.attachments else "(message)")
             m["reply"] = {
                 "name": target.author.display_name, "avatar": str(target.author.display_avatar.with_size(32).url),
+                "color": _colour(getattr(target.author, "colour", None)),
                 "text": re.sub(r"\s+", " ", resolve(snippet)).replace(MARK_L, "").replace(MARK_R, "")[:100],
             }
         else:
             m["reply"] = {"name": None, "text": "Original message was deleted"}
 
-    attach_names = {a.filename for a in message.attachments}
     for att in message.attachments:
         ctype = (att.content_type or "").lower()
         kind = "image" if ctype.startswith("image/") and "svg" not in ctype else "file"
         m["attachments"].append({"name": att.filename, "url": att.url, "kind": kind, "size": att.size or 0})
 
+    shown = set()
     for comp in message.components or []:
         try:
-            texts, images, thumb, buttons = [], [], None, []
-            for n in _walk(comp):
-                nname = type(n).__name__.lower()
-                if "textdisplay" in nname and getattr(n, "content", None):
-                    texts.append(resolve(n.content))
-                elif "thumbnail" in nname:
-                    thumb = _media_url(n) or thumb
-                elif "mediagallery" in nname:
-                    images += [u for u in map(_media_url, getattr(n, "items", None) or []) if u]
-                elif nname == "button":
-                    label = getattr(n, "label", None) or ""
-                    emoji = _btn_emoji(getattr(n, "emoji", None))
-                    if label or emoji:
-                        buttons.append((label, getattr(getattr(n, "style", None), "name", "secondary"), emoji))
-            # pictures attached to this same message are drawn from the attachments instead
-            images = [u for u in images if os.path.basename(urlparse(u).path) not in attach_names]
+            blocks = _component_blocks(comp, resolve)
+            for kind, *v in blocks:
+                urls = v[0] if kind == "gallery" else [v[1]] if kind == "section" and v[1] else []
+                shown.update(os.path.basename(urlparse(u).path) for u in urls)
             if "container" in type(comp).__name__.lower():
-                card = {
-                    "color": _colour(getattr(comp, "accent_colour", None) or getattr(comp, "accent_color", None)),
-                    "text": "\n\n".join(texts), "images": images, "thumb": thumb, "buttons": buttons,
-                }
-                if card["text"] or images or buttons:
-                    m["cards"].append(card)
+                color = _colour(getattr(comp, "accent_colour", None) or getattr(comp, "accent_color", None))
+                if blocks:
+                    m["cards"].append({"color": color, "blocks": blocks})
             else:
-                if texts:
-                    m["content"] = (m["content"] + "\n" if m["content"] else "") + "\n".join(texts)
-                m["buttons"].extend(buttons)
+                for kind, *v in blocks:
+                    if kind == "text":
+                        m["content"] = (m["content"] + "\n" if m["content"] else "") + v[0]
+                    elif kind == "buttons":
+                        m["buttons"].extend(v[0])
         except Exception as e:  # a strange component must never break the whole transcript
             print(f"[transcript] skipped a component: {e!r}")
+    # a picture shown by a component isn't drawn a second time as a loose attachment
+    m["attachments"] = [a for a in m["attachments"] if a["name"] not in shown]
 
     for e in message.embeds or []:
-        if getattr(e, "type", "rich") == "rich":
+        kind = getattr(e, "type", "rich")
+        if kind in ("rich", "link", "article", "video"):
+            thumb = (e.thumbnail.proxy_url or e.thumbnail.url) if e.thumbnail else None
+            big = kind == "video"
             m["cards"].append({
-                "color": _colour(e.color), "author": resolve(e.author.name) if e.author and e.author.name else None,
+                "color": _colour(e.color), "author": resolve(e.author.name) if e.author and e.author.name else getattr(getattr(e, "provider", None), "name", None), "video": big,
                 "title": resolve(e.title) if e.title else None, "text": resolve(e.description) if e.description else None,
-                "fields": [(resolve(f.name), resolve(f.value)) for f in e.fields],
+                "fields": [(resolve(f.name), resolve(f.value), f.inline) for f in e.fields],
                 "footer": resolve(e.footer.text) if e.footer and e.footer.text else None,
-                "images": [u for u in ((e.image.proxy_url or e.image.url) if e.image else None,) if u],
-                "thumb": (e.thumbnail.proxy_url or e.thumbnail.url) if e.thumbnail else None, "buttons": [],
+                "images": [u for u in (((e.image.proxy_url or e.image.url) if e.image else None) or (thumb if big else None),) if u],
+                "thumb": None if big else thumb, "buttons": [],
             })
-    return m if (m["content"] or m["attachments"] or m["cards"] or m["buttons"]) else None
+    return m if (m["content"] or m["attachments"] or m["cards"] or m["buttons"] or m["stickers"]) else None
 
 
 def _needs(msgs, extra_emoji=()) -> dict:
@@ -759,21 +1229,33 @@ def _needs(msgs, extra_emoji=()) -> dict:
     need, images, text = {}, [], []
     for m in msgs:
         need[("a", m["avatar"])] = m["avatar"]
+        if m.get("used_by"):
+            need[("a", m["used_by"]["avatar"])] = m["used_by"]["avatar"]
+        images += [s["url"] for s in m.get("stickers", [])]
         if m.get("reply") and m["reply"].get("avatar"):
             need[("a", m["reply"]["avatar"])] = m["reply"]["avatar"]
             text.append(m["reply"].get("text") or "")
         images += [a["url"] for a in m["attachments"] if a["kind"] == "image"]
         text.append(m["content"])
         for c in m["cards"]:
+            for kind, *v in c.get("blocks", []):
+                if kind == "gallery":
+                    images += v[0]
+                elif kind in ("text", "section"):
+                    text.append(v[0])
+                    images += v[1:]
+                elif kind == "buttons":
+                    extra_emoji = list(extra_emoji) + [b[2] for b in v[0] if b[2]]
             images += c.get("images", []) + ([c["thumb"]] if c.get("thumb") else [])
             text += [c.get("text") or "", c.get("title") or "", c.get("author") or "", c.get("footer") or ""]
-            text += [f"{n} {v}" for n, v in c.get("fields", [])]
-    for url in list(dict.fromkeys(images))[:MAX_IMAGES]:
+            text += [f"{n} {v}" for n, v, *_ in c.get("fields", [])]
+    for url in list(dict.fromkeys(filter(None, images)))[:MAX_IMAGES]:
         need[("i", url)] = url
     blob = "\n".join(text)
+    extra_emoji = list(extra_emoji) + [r[0] for m in msgs for r in m.get("reactions", []) if r[0]]
     codes = set(extra_emoji) | {twemoji_code(x) for x in EMOJI_RE.findall(blob)} | {"c" + i for i in re.findall(r"<a?:\w+:(\d+)>", blob)}
     for m in msgs:
-        codes.update(e for _l, _s, e in m["buttons"] + [b for c in m["cards"] for b in c["buttons"]] if e)
+        codes.update(e for _l, _s, e in m["buttons"] + [b for c in m["cards"] for b in c.get("buttons", [])] if e)
     for code in sorted(codes)[:MAX_EMOJIS]:
         need[("e", code)] = CUSTOM_EMOJI.format(id=code[1:]) if code.startswith("c") else TWEMOJI.format(code=code)
     return need
@@ -784,7 +1266,7 @@ def _decode(data: bytes, key) -> Optional[Image.Image]:
         im = Image.open(io.BytesIO(data))
         im.load()
         im = im.convert("RGBA")
-        im.thumbnail((96, 96) if key[0] in ("a", "e") else (IMG_MAX[0] * 2, IMG_MAX[1] * 2), LANCZOS)
+        im.thumbnail((128, 128) if key[0] in ("a", "e") else (1600, 1600), LANCZOS)
         return im
     except Exception:
         return None
@@ -819,6 +1301,25 @@ async def _fetch_assets(need: dict) -> dict:
     return assets
 
 
+async def _fetch_invites(msgs: list) -> dict:
+    """("v", code) -> invite info, or None when Discord says it's gone. Lookup failures are left out."""
+    codes = list(dict.fromkeys(c for m in msgs for c in _invite_codes(m["content"])))[:25]
+    out = {}
+    if not codes:
+        return out
+    async with aiohttp.ClientSession(timeout=aiohttp.ClientTimeout(total=10)) as session:
+        for code in codes:  # one at a time: this endpoint is rate limited
+            try:
+                async with session.get(INVITE_API.format(code=code), allow_redirects=False) as r:
+                    if r.status == 200:
+                        out[("v", code)] = await r.json()
+                    elif r.status == 404:
+                        out[("v", code)] = None
+            except Exception as e:
+                print(f"[transcript] invite lookup failed: {e!r}")
+    return out
+
+
 # ---- the result
 
 
@@ -830,15 +1331,25 @@ class Transcript:
     opened_at: Optional[datetime]
     closed_at: datetime
     authors: dict = field(default_factory=dict)  # author id -> (name, message count, is staff)
+    invites: list = field(default_factory=list)  # invite codes posted by people in the ticket
+
+
+def _uploads(msgs) -> list:
+    """Pictures people uploaded (not game thumbnails from Roblox), in chat order."""
+    urls = []
+    for m in msgs:
+        urls += [a["url"] for a in m["attachments"] if a["kind"] == "image"]
+        urls += [u for c in m["cards"] for kind, *v in c.get("blocks", []) if kind == "gallery" for u in v[0]]
+    return [u for u in dict.fromkeys(urls) if "discordapp" in (urlparse(u).hostname or "")]
 
 
 def _build_items(msgs, assets) -> list:
     items, prev, prev_day = [], None, None
     for m in msgs:
         day = m["ts"].astimezone(timezone.utc).date()
-        label = f"{day.day} {day:%B %Y}" if day != prev_day else None
+        label = f"{day:%B} {day.day}, {day.year}" if day != prev_day else None
         grouped = bool(
-            prev and not label and not m["system"] and not prev["system"] and not m["reply"]
+            prev and not label and not m["system"] and not prev["system"] and not m["reply"] and not m.get("used_by")
             and prev["author_id"] == m["author_id"] and (m["ts"] - prev["ts"]).total_seconds() < GROUP_SECONDS
         )
         items.append(MessageItem(m, grouped, label, assets))
@@ -846,16 +1357,24 @@ def _build_items(msgs, assets) -> list:
     return items
 
 
-def _render_pdf(msgs, assets, channel_name, closed_by, reason, size_limit) -> bytes:
-    items = _build_items(msgs, assets) + [FooterItem(closed_by, reason, datetime.now(timezone.utc), assets)]
+def _render_pdf(msgs, assets, channel_name, closed_by, reason, size_limit, meta=None) -> bytes:
+    meta, now = dict(meta or {}), datetime.now(timezone.utc)
+    meta["members"] = list({m["author_id"]: m for m in msgs if not m["system"]}.values())
+    items = [SummaryItem(channel_name, msgs, closed_by, reason, now, assets, meta.get("topic"))] + _build_items(msgs, assets) + [FooterItem(now)]
+    shots = [im for url in _uploads(msgs) if (im := assets.get(("i", url))) is not None]
+    items += [Screenshot(im, n, len(shots)) for n, im in enumerate(shots, 1)]
     pages, pdf = _paginate(items, PDF_PAGE_HEIGHT), b""
-    for scale, quality in ((1.0, 85), (1.0, 68), (0.8, 65), (0.65, 55)):  # shrink until Discord accepts it
+    # shrink (relative to the 2x drawing) until Discord accepts it
+    for scale, quality in ((1.0, 85), (0.75, 80), (0.6, 74), (0.5, 68), (0.4, 58)):
         jpegs = []
-        for im in _render_pages(pages, channel_name, len(msgs), scale):
+        for n, page in enumerate(pages, 1):  # one page in memory at a time
+            im = _render_page(page, n, len(pages), channel_name, meta, assets)
+            if scale < 1:
+                im = im.resize((int(im.width * scale), int(im.height * scale)), LANCZOS)
             buf = io.BytesIO()
             im.save(buf, "JPEG", quality=quality, subsampling=0, optimize=True)
             jpegs.append((buf.getvalue(), im.width, im.height))
-        pdf = make_pdf(jpegs)
+        pdf = make_pdf(jpegs, PDF_DPI * SS * scale)
         if len(pdf) <= size_limit:
             break
     return pdf
@@ -872,9 +1391,15 @@ async def build_transcript(channel, closed_by, reason: str, size_limit: int) -> 
             continue
         if m:
             msgs.append(m)
-    assets = await _fetch_assets(_needs(msgs, extra_emoji=("1f512",)))  # 1f512 = the lock in the footer
+    icon = getattr(guild, "icon", None)
+    meta = {"topic": getattr(channel, "topic", None), "guild": getattr(guild, "name", None), "icon": str(icon.with_size(128).url) if icon else None}
+    need = _needs(msgs)
+    if meta["icon"]:
+        need[("a", meta["icon"])] = meta["icon"]
+    assets = await _fetch_assets(need)
+    assets.update(await _fetch_invites(msgs))
     name = getattr(channel, "name", "ticket")
-    pdf = await asyncio.to_thread(_render_pdf, msgs, assets, name, getattr(closed_by, "display_name", None) or "unknown", reason, size_limit)
+    pdf = await asyncio.to_thread(_render_pdf, msgs, assets, name, getattr(closed_by, "display_name", None) or "unknown", reason, size_limit, meta)
     if len(pdf) > size_limit:
         raise ValueError("transcript is too big for Discord's upload limit")
     counts = Counter(m["author_id"] for m in msgs if not m["bot"] and not m["system"])
@@ -883,7 +1408,8 @@ async def build_transcript(channel, closed_by, reason: str, size_limit: int) -> 
         if m["author_id"] in counts and m["author_id"] not in authors:
             authors[m["author_id"]] = (m["author"], counts[m["author_id"]], m["staff"])
     safe = re.sub(r"[^A-Za-z0-9_.-]+", "-", name).strip("-") or "ticket"
-    return Transcript(pdf, f"transcript-{safe}.pdf", len(msgs), msgs[0]["ts"] if msgs else None, datetime.now(timezone.utc), authors)
+    return Transcript(pdf, f"transcript-{safe}.pdf", len(msgs), msgs[0]["ts"] if msgs else None, datetime.now(timezone.utc), authors,
+                      list(dict.fromkeys(c for m in msgs if not m["bot"] for c in _invite_codes(m["content"]))))
 
 
 # ============================================================ TICKETS
@@ -941,6 +1467,17 @@ def can_manage(member, rec: Optional[dict]) -> bool:
     return isinstance(member, discord.Member) and bool(
         (STAFF_ROLE_ID and member.get_role(STAFF_ROLE_ID)) or member.guild_permissions.manage_channels
     )
+
+
+def can_close(member, channel, rec: Optional[dict]) -> bool:
+    """Executives (anytime), the scout who submitted, or staff. The channel topic names the scout if the record is gone."""
+    scout = re.search(r"scout (\d+)", getattr(channel, "topic", None) or "")
+    return is_executive(member) or can_manage(member, rec or ({"scout_id": int(scout[1])} if scout else None))
+
+
+def find_ticket(guild, uid: int):
+    """The open ticket channel of a game, going by Discord itself (works even if the database lost it)."""
+    return next((c for c in guild.text_channels if f"universe {uid} •" in (c.topic or "")), None)
 
 
 def _game_link(rec: dict) -> str:
@@ -1015,13 +1552,11 @@ class CloseSubmissionButton(discord.ui.DynamicItem[discord.ui.Button], template=
 
     async def callback(self, interaction: discord.Interaction):
         await interaction.response.defer(ephemeral=True)  # Discord shows "didn't respond" after 3 seconds
-        rec = await db.submission(self.uid)
-        if rec is None or rec["channel_id"] != interaction.channel_id:
-            return await interaction.followup.send("This submission is no longer open.", ephemeral=True)
-        if not can_manage(interaction.user, rec):
-            return await interaction.followup.send("Only the scout who submitted this, or staff, can close it.", ephemeral=True)
+        rec = await db.submission_by_channel(interaction.channel_id)
+        if not can_close(interaction.user, interaction.channel, rec):
+            return await interaction.followup.send("Only Executives, staff or the scout who submitted this can close it.", ephemeral=True)
         await interaction.followup.send(
-            "Close this submission? A transcript is saved first, then the channel is deleted.", view=ConfirmClose(self.uid), ephemeral=True
+            "Close this submission? A transcript is saved first, then the channel is deleted.", view=ConfirmClose(), ephemeral=True
         )
 
     async def on_error(self, interaction: discord.Interaction, error: Exception):
@@ -1029,9 +1564,8 @@ class CloseSubmissionButton(discord.ui.DynamicItem[discord.ui.Button], template=
 
 
 class ConfirmClose(discord.ui.View):
-    def __init__(self, uid: int):
+    def __init__(self):
         super().__init__(timeout=60)
-        self.uid = uid
 
     async def on_error(self, interaction: discord.Interaction, error: Exception, item) -> None:
         await _report_error(interaction, error, "Something went wrong. Check the bot console.")
@@ -1039,8 +1573,8 @@ class ConfirmClose(discord.ui.View):
     @discord.ui.button(label="Yes, close it", style=discord.ButtonStyle.danger)
     async def confirm(self, interaction: discord.Interaction, button: discord.ui.Button):
         self.stop()
-        rec = await db.submission(self.uid)
-        if rec is None or rec["channel_id"] != interaction.channel_id or not can_manage(interaction.user, rec):
+        rec = await db.submission_by_channel(interaction.channel_id)
+        if not can_close(interaction.user, interaction.channel, rec):
             return await interaction.response.edit_message(content="This submission can't be closed from here.", view=None)
         await interaction.response.edit_message(content="🔒 Saving the transcript and closing...", view=None)
         try:
@@ -1049,7 +1583,7 @@ class ConfirmClose(discord.ui.View):
             )
         except discord.HTTPException:
             pass
-        ok, note = await close_ticket(interaction.client, interaction.channel, interaction.user, self.uid)
+        ok, note = await close_ticket(interaction.client, interaction.channel, interaction.user)
         try:  # shown even after the channel is gone (it is the ephemeral reply)
             await interaction.edit_original_response(content=note if ok else f"⚠️ {note}")
         except discord.HTTPException:
@@ -1076,7 +1610,7 @@ class SubmissionView(GameView):
             row.append(link("Owner Discord", f"https://discord.com/users/{rec['owner_discord_id']}", "discord"))
         row.append(CloseSubmissionButton(uid))
         owner = (
-            f"**Roblox Owner:** [{discord.utils.escape_markdown(rec.get('owner_name') or 'Owner')}](https://www.roblox.com/users/{rec['owner_id']}/profile)"
+            f"**Roblox Owner:** [{rec.get('owner_name') or 'Owner'}](https://www.roblox.com/users/{rec['owner_id']}/profile)"
             if rec.get("owner_id") else "**Roblox Owner:** unknown"
         )
         top = discord.ui.Container(
@@ -1100,19 +1634,28 @@ class TranscriptView(discord.ui.LayoutView):
     def __init__(self, rec: Optional[dict], channel_name: str, closed_by, t: Transcript, reason: str):
         super().__init__()
         opened = int((t.opened_at or t.closed_at).timestamp())
-        lines = ["## 🧾 Ticket Closed", f"**Ticket Name**\n{discord.utils.escape_markdown(channel_name)}"]
+        closed = int(t.closed_at.timestamp())
+        ui = discord.ui
+        top = f"## 🔒 #{discord.utils.escape_markdown(channel_name)}"
         if rec:
-            lines.append(f"**Ticket Author**\n<@{rec['scout_id']}>")
-        lines += [f"**Closed By**\n{closed_by.mention}", f"**Open Date**\n<t:{opened}:f>", f"**Close Date**\n<t:{int(t.closed_at.timestamp())}:f>"]
-        if rec:
-            lines.append(f"**Game**\n{discord.utils.escape_markdown(rec['name'])} • {rec['deal']}\n{_game_link(rec)}")
-        lines.append(f"**Ticket Close Reason**\n{reason}")
+            top += f"\n**[{discord.utils.escape_markdown(rec['name'])}]({_game_link(rec)})**\n{rec['deal']}"
+        people = f"**Scout** <@{rec['scout_id']}>\n" if rec else ""
+        people += f"**Closed by** {closed_by.mention}\n**Reason** {reason}"
+        span = _fmt_span(max(0, closed - opened))
+        parts = [
+            ui.TextDisplay(top), ui.Separator(), ui.TextDisplay(people),
+            ui.TextDisplay(f"**Opened** <t:{opened}:f>\n**Closed** <t:{closed}:f> (<t:{closed}:R>)"),
+            ui.TextDisplay(f"-# Open for {span} • {t.count:,} messages"),
+        ]
         counts = sorted(t.authors.items(), key=lambda kv: (not kv[1][2], -kv[1][1]))  # staff first, then busiest
         if counts:
-            lines.append(f"**Message Count** ({t.count} total)\n" + "\n".join(f"[ {n} ] - <@{uid}>" for uid, (_name, n, _staff) in counts[:15]))
-        self.add_item(discord.ui.Container(
-            discord.ui.TextDisplay("\n".join(lines)), discord.ui.File(f"attachment://{t.filename}"), accent_colour=discord.Colour(0xF1C40F)
-        ))
+            rows = "\n".join(f"`{n:>3}` <@{uid}>" + (" • Staff" if staff else "") for uid, (_name, n, staff) in counts[:15])
+            parts += [ui.Separator(), ui.TextDisplay(f"**Participants**\n{rows}")]
+        if t.invites:
+            links = "\n".join(f"<https://discord.gg/{c}>" for c in t.invites[:5])
+            parts += [ui.Separator(), ui.TextDisplay(f"**Group chat invites**\n{links}")]
+        parts += [ui.Separator(), ui.File(f"attachment://{t.filename}")]
+        self.add_item(ui.Container(*parts, accent_colour=discord.Colour.blurple()))
 
 
 async def create_ticket(interaction: discord.Interaction, uid: int, game_name: str) -> discord.TextChannel:
@@ -1128,6 +1671,8 @@ async def create_ticket(interaction: discord.Interaction, uid: int, game_name: s
     }
     if (staff := guild.get_role(STAFF_ROLE_ID) if STAFF_ROLE_ID else None):
         overwrites[staff] = can_talk
+    if (executive := guild.get_role(EXECUTIVE_ROLE_ID)):
+        overwrites[executive] = can_talk
     if (admin := guild.get_member(ADMIN_ID) if ADMIN_ID else None):
         overwrites[admin] = can_talk
     name = re.sub(r"[^a-z0-9]+", "-", game_name.lower()).strip("-")[:90] or f"submission-{uid}"
@@ -1150,23 +1695,23 @@ async def create_ticket(interaction: discord.Interaction, uid: int, game_name: s
             return await make(await pick_ticket_category(guild, force_new=True))  # our count was out of date: it really is full
 
 
-async def close_ticket(client, channel, closed_by, uid: Optional[int]):
+async def close_ticket(client, channel, closed_by):
     """Saves the transcript, then deletes the channel (only once the transcript reached the log channel or the
     scout's DMs). Returns (ok, message)."""
     if channel.id in _closing:
         return False, "This ticket is already being closed."
     _closing.add(channel.id)
     try:
-        return await _close_ticket(client, channel, closed_by, uid)
+        return await _close_ticket(client, channel, closed_by)
     finally:
         _closing.discard(channel.id)
 
 
-async def _close_ticket(client, channel, closed_by, uid: Optional[int]):
+async def _close_ticket(client, channel, closed_by):
     """A ticket can ALWAYS be closed. The transcript is best effort: if it can't be built or delivered the channel is
     still deleted (and the caller is told). The game is freed (database) only AFTER the channel is really gone, so it
     can never be submitted again while its ticket is still open."""
-    rec = await db.submission(uid) if uid else None
+    rec = await db.submission_by_channel(channel.id)
     guild = channel.guild
     notes = []
     t = None
@@ -1207,8 +1752,8 @@ async def _close_ticket(client, channel, closed_by, uid: Optional[int]):
     except discord.HTTPException as e:
         print(f"[tickets] couldn't delete #{channel.name}: {e!r}")
         return False, "I couldn't delete the channel (check my Manage Channels permission), so the submission is still open."
-    if uid:  # only now is the ticket really closed: the game can be submitted again
-        await db.close_submission(uid, closed_by.id)
+    if rec:  # only now is the ticket really closed: the game can be submitted again
+        await db.close_submission(rec["uid"], closed_by.id)
     return True, "Closed." + (f" Note: {'; '.join(notes)}." if notes else "")
 
 
@@ -1291,6 +1836,8 @@ async def submit_game(
         "owner_name": roblox_name, "owner_discord_id": owner_dc, "deal": deal_text(key, price_usd, percent),
         "scout_id": interaction.user.id, "submitted_at": int(time.time()),
     }
+    if open_ticket := find_ticket(interaction.guild, uid):
+        return await reply(f"⚠️ This game already has an open ticket: {open_ticket.mention}")
     existing = await db.begin_submission(rec)  # one atomic write: two scouts at once can't both get through
     if existing and existing["channel_id"] and existing["closed_at"] is None:
         try:  # the ticket was deleted while the bot missed it: it is not open any more, so the game is free
@@ -1382,7 +1929,7 @@ async def remove_game(interaction: discord.Interaction, game: str):
         except discord.HTTPException:
             channel = None
         if channel is not None:
-            ok, note = await close_ticket(interaction.client, channel, interaction.user, rec["uid"])
+            ok, note = await close_ticket(interaction.client, channel, interaction.user)
             if not ok:
                 return await interaction.followup.send(f"⚠️ {note} Nothing was removed.", ephemeral=True)
             ticket_note = "Its ticket was closed and the transcript saved. "

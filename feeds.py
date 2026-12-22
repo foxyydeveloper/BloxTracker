@@ -61,11 +61,10 @@ PROMPT = "``*Hey there! Hope you're doing well!\nI'm reaching out from Evernight
 
 # --- /search
 MAX_LIMIT = 100  # most games one /search can return
-SEARCH_MAX_SECONDS = 8 * 60  # a search hunts at most this long (Discord's interaction token dies after 15 minutes)
-SEARCH_ROUND_SECONDS = 20  # one live-discovery round on Roblox (rounds repeat until the limit is filled)
-SEARCH_STALL_ROUNDS = 8  # this many rounds in a row without ONE new matching game ends the hunt
+SEARCH_MAX_SECONDS = 10 * 60  # a search hunts at most this long (Discord's interaction token dies after 15 minutes)
+SEARCH_STALL_SECONDS = 150  # no NEW game from Roblox for this long (and nothing left to check) ends the hunt
 SEARCH_PAGES = 8  # pages followed per keyword search / chart sort during /search (the feed uses MAX_PAGES)
-SEARCH_EXPLORE_WORKERS, SEARCH_SEARCH_WORKERS = 3, 6
+SEARCH_EXPLORE_WORKERS, SEARCH_SEARCH_WORKERS = 3, 7  # run non-stop in the background for the whole hunt
 SEARCH_POOL = 12000  # saved games /search may re-check live (taken in slices, only as many as needed)
 POOL_SLICE = 1000  # saved games re-read from Roblox at a time
 SEARCH_CHECK_WORKERS = 16  # games Discord-checked side by side during /search
@@ -73,6 +72,9 @@ SEARCH_BATCH_MAX = 96  # most games Discord-checked per round
 SEARCH_AHEAD = 6  # keep this many unchecked candidates per game still missing, else look for more games
 SEARCH_RETRIES = 3  # a game whose Discord lookup keeps failing is given up on after this many tries
 SEARCH_STATUS_EVERY = 4  # seconds between progress edits
+SEARCH_ABSORB = 400  # most newly found games read in detail per loop (the loop also has checks to run)
+SEARCH_BACKLOG = 2500  # discovery pauses while this many found games still wait to be read
+SEARCH_SNOWBALL = 300  # most game names (and their words) fed back in as search queries per hunt
 SEARCH_COOLDOWN = 30  # seconds, per user
 MAX_KEYWORDS = 5
 SEND_DELAY = 0.3  # seconds between result cards
@@ -1096,6 +1098,27 @@ def _universe_ids(obj) -> list:
     return [d["universeId"] for d in _walk(obj) if isinstance(d.get("universeId"), (int, str))]
 
 
+_SEEN_CCU: dict = {}  # universe id -> (players, monotonic time) as shown by chart / search results
+SEEN_CCU_TTL = 600
+
+
+def _ids_and_counts(obj) -> tuple:
+    """(universe ids, {universe id: players right now}) of one chart / search page; counts only where Roblox shows them."""
+    ids, counts = [], {}
+    for d in _walk(obj):
+        uid = d.get("universeId")
+        if not isinstance(uid, (int, str)):
+            continue
+        ids.append(uid)
+        pc = d.get("playerCount")
+        if isinstance(pc, int) and not isinstance(pc, bool):
+            try:
+                counts[int(uid)] = pc
+            except ValueError:
+                pass
+    return ids, counts
+
+
 def _game_sort_ids(obj) -> list:
     return list(dict.fromkeys(
         d["sortId"] for d in _walk(obj)
@@ -1144,7 +1167,12 @@ async def _read_pages(base_url: str, label: str, gate: str, pages: int = MAX_PAG
         data = await safe_json(url, label, retries=1)
         if data is None:
             return ids, n == 0
-        page = await asyncio.to_thread(_universe_ids, data)  # big JSON walk: keep it off the event loop
+        page, counts = await asyncio.to_thread(_ids_and_counts, data)  # big JSON walk: keep it off the event loop
+        if counts:
+            if len(_SEEN_CCU) > 80000:
+                _SEEN_CCU.clear()
+            t = time.monotonic()
+            _SEEN_CCU.update({k: (v, t) for k, v in counts.items()})
         new = [i for i in page if i not in seen]
         seen.update(new)
         ids.extend(new)
@@ -1705,85 +1733,133 @@ def parse_keywords(text: Optional[str]) -> tuple:
 
 
 class _Plan:
-    """Search queries handed out one at a time to every search worker; `done` once none are left."""
+    """Search queries handed out one at a time to every search worker, never the same one twice. Queries pushed in
+    (names of games that fit) go before the planned ones: games that fit tend to have look-alikes that fit too."""
 
     def __init__(self, gen):
         self._gen, self.done = gen, False
+        self._front: deque = deque(maxlen=3000)
+        self.seen: set = set()
+
+    def push(self, query: str) -> bool:
+        q = " ".join((query or "").split())
+        if q and q not in self.seen:
+            self._front.append(q)
+            return True
+        return False
 
     def next(self) -> Optional[str]:
-        if self.done:
-            return None
-        q = next(self._gen, None)
-        if q is None:
-            self.done = True
-        return q
+        while True:
+            if self._front:
+                q = self._front.popleft()
+            elif self.done:
+                return None
+            else:
+                q = next(self._gen, None)
+                if q is None:
+                    self.done = True
+                    return None
+                q = " ".join(q.split())
+            if q and q not in self.seen:
+                self.seen.add(q)
+                return q
 
 
 def _hunt_plan(keywords: tuple, mined: list):
-    """Every query a hunt will try, best first, never the same twice. With keywords: each one alone, then together,
-    then each with modifiers / words common among games of that size (both orders), then pairs, then random mixes.
+    """Every query a hunt will try, best first. With keywords: each one alone, then together, then each with
+    modifiers / words common among games of that size (both orders), then pairs, then random mixes.
     Without: words mined from games of that size, generic words and 'new game' words taken in turns, then mixes."""
-    seen = set()
     rnd = random.Random()
-
-    def fresh(q: str) -> Optional[str]:
-        q = " ".join(q.split())
-        if q and q not in seen:
-            seen.add(q)
-            return q
-        return None
-
     if keywords:
         base = list(keywords) + ([" ".join(keywords)] if len(keywords) > 1 else [])
-        for q in base:
-            if q := fresh(q):
-                yield q
+        yield from base
         mods = list(dict.fromkeys(SEARCH_MODIFIERS[:12] + mined[:40] + SEARCH_MODIFIERS[12:] + mined[40:100]))
         for mod in mods:
             for kw in keywords:
-                for q in (f"{kw} {mod}", f"{mod} {kw}"):
-                    if q := fresh(q):
-                        yield q
+                yield f"{kw} {mod}"
+                yield f"{mod} {kw}"
         for a, b in itertools.permutations(keywords, 2):
-            if q := fresh(f"{a} {b}"):
-                yield q
+            yield f"{a} {b}"
         for _ in range(5000):
-            if q := fresh(f"{rnd.choice(keywords)} {rnd.choice(SEARCH_KEYWORDS)}"):
-                yield q
+            yield f"{rnd.choice(keywords)} {rnd.choice(SEARCH_KEYWORDS)}"
         return
-    lanes = [list(mined[:200]), rnd.sample(SEARCH_KEYWORDS, len(SEARCH_KEYWORDS)), list(mined[:200]),
-             rnd.sample(SEARCH_KEYWORDS, len(SEARCH_KEYWORDS)), rnd.sample(PRIORITY_KEYWORDS, len(PRIORITY_KEYWORDS))]
+    lanes = [list(mined[:200]), rnd.sample(PRIORITY_KEYWORDS, len(PRIORITY_KEYWORDS)),
+             rnd.sample(SEARCH_KEYWORDS, len(SEARCH_KEYWORDS)), list(mined[:200]),
+             rnd.sample(SEARCH_KEYWORDS, len(SEARCH_KEYWORDS))]
     iters = [iter(lane) for lane in lanes]
     while iters:
         for it in list(iters):
             if (w := next(it, None)) is None:
                 iters.remove(it)
-            elif q := fresh(w):
-                yield q
+            else:
+                yield w
     pool = list(dict.fromkeys(SEARCH_KEYWORDS + mined))
     for _ in range(20000):
-        if q := fresh(f"{rnd.choice(pool)} {rnd.choice(pool)}"):
-            yield q
+        yield f"{rnd.choice(pool)} {rnd.choice(pool)}"
+
+
+_FRESH_SORT = re.compile(r"up-and-coming|new|trending|rising|fresh|recent|latest|release|hot|spotlight|discover", re.I)
+
+
+class _SortFeed:
+    """Chart sorts for a hunt, across ALL country / device variants (each country's charts show different small
+    games). Sorts that look like 'new / rising' ones come first when the search wants young games."""
+
+    def __init__(self, session_id: str, prefer_fresh: bool):
+        self.sid, self.prefer = session_id, prefer_fresh
+        self.variants = random.sample(CHART_VARIANTS, len(CHART_VARIANTS))
+        self.vi = 0
+        self.queue: deque = deque()
+        self.rest: deque = deque()
+        self.lock = asyncio.Lock()
+
+    async def next(self):
+        async with self.lock:
+            while not self.queue:
+                if self.vi < len(self.variants):
+                    v = self.variants[self.vi]
+                    self.vi += 1
+                    if v in _dead_variants:
+                        continue
+                    ids = await _sort_ids_for(v, f"sessionId={self.sid}&device={v[0]}&country={v[1]}")
+                    fresh = [s for s in ids if _FRESH_SORT.search(s)] if self.prefer else list(ids)
+                    self.queue.extend((v, s) for s in fresh)
+                    self.rest.extend((v, s) for s in ids if s not in fresh)
+                elif self.rest:
+                    self.queue.extend(random.sample(list(self.rest), len(self.rest)))
+                    self.rest.clear()
+                else:
+                    return None
+            return self.queue.popleft()
 
 
 class _Hunt:
-    """One /search: finds games until `limit` of them have a Discord, or time / games run out."""
+    """One /search: finds games until `limit` of them have a Discord, or time / new games run out.
+    Discovery workers run NON-STOP in the background (charts of every country + keyword searches); this loop reads the
+    games they bring, Discord-checks the ones that fit, and hands each batch of hits to `on_found` right away."""
 
-    def __init__(self, limit: int, rules: dict, status=None):
-        self.limit, self.rules, self.status = limit, rules, status
+    def __init__(self, limit: int, rules: dict, status=None, on_found=None):
+        self.limit, self.rules, self.status, self.on_found = limit, rules, status, on_found
         self.t0 = time.monotonic()
         self.deadline = self.t0 + SEARCH_MAX_SECONDS
         self.live: dict = {}  # universe id -> (game, age): always the freshest reading
         self.links: dict = {}  # universe id -> links, games that HAVE a Discord
+        self.reported: set = set()  # hits already handed to on_found
         self.settled: set = set()  # games whose Discord check is final (none found, or given up on)
         self.seen_ids: set = set()  # every id already considered (read, or skipped on purpose)
         self.tries: dict = {}
         self.budget = _Budget(checks=10**9, deadline=self.deadline)
-        self.rounds = self.dry_rounds = 0
+        self.found: list = []  # ids the workers bring in; read from self.pos on
+        self.pos = 0
+        self.sid = str(uuid.uuid4())
+        self.report = {"sorts": 0, "sorts_failed": 0, "searches": 0, "searches_failed": 0}
         self.plan: Optional[_Plan] = None
-        self.task: Optional[asyncio.Task] = None
+        self.sorts: Optional[_SortFeed] = None
+        self.workers: list = []
         self.stop = "limit"
-        self.stats = {"pool": 0, "discovered": 0, "checked": 0, "no_discord": 0, "given_up": 0, "cooldowns": 0}
+        self.snow_used = 0
+        self.last_novel = self.t0
+        self.stats = {"pool": 0, "new_ids": 0, "prefiltered": 0, "checked": 0, "no_discord": 0, "given_up": 0, "cooldowns": 0}
         self._last_say = 0.0
         days = rules.get("days_old")
         # games the feed rejected for good are skipped, but only when this search can't want them either
@@ -1800,7 +1876,7 @@ class _Hunt:
         try:
             await self.status(
                 f"⏳ Searching... **{len(self.links)}/{self.limit}** games with a Discord so far · "
-                f"{self.stats['checked']:,} checked · {len(self.live):,} games scanned · {int(now - self.t0)}s"
+                f"{self.stats['new_ids']:,} games seen · {self.stats['checked']:,} Discord-checked · {int(now - self.t0)}s"
             )
         except Exception:
             pass  # a failed progress edit must never stop the hunt
@@ -1808,8 +1884,80 @@ class _Hunt:
     def candidates(self) -> list:
         return _ranked(self.live.values(), self.rules, self.settled | self.links.keys(), self.rules.get("sort", "ccu"))
 
-    def stalled(self) -> bool:
-        return self.dry_rounds >= SEARCH_STALL_ROUNDS or (self.plan is not None and self.plan.done)
+    # ---- discovery workers (non-stop, restart-proof)
+    def start_workers(self):
+        keywords = bool(self.rules.get("keywords"))
+        n_explore = 0 if keywords else SEARCH_EXPLORE_WORKERS  # charts can't know about keywords
+        n_search = SEARCH_SEARCH_WORKERS + (2 if keywords else 0)
+        self.workers = [asyncio.ensure_future(self._explore_loop()) for _ in range(n_explore)]
+        self.workers += [asyncio.ensure_future(self._search_loop()) for _ in range(n_search)]
+        self.last_novel = time.monotonic()
+
+    async def _explore_loop(self):
+        while self.left() > 0:
+            try:
+                if _GATES["explore"].penalty() >= MAX_PAUSE:
+                    await asyncio.sleep(3)
+                    continue
+                if len(self.found) - self.pos > SEARCH_BACKLOG:  # far ahead of the reader: let it catch up
+                    await asyncio.sleep(0.5)
+                    continue
+                task = await self.sorts.next()
+                if task is None:
+                    return
+                (device, country), sort_id = task
+                url = f"{EXPLORE_URL}/get-sort-content?sessionId={self.sid}&device={device}&country={country}&sortId={quote(sort_id)}"
+                ids, failed = await _read_pages(url, f"sort:{sort_id}", "explore", SEARCH_PAGES)
+                if failed:
+                    self.report["sorts_failed"] += 1
+                else:
+                    self.report["sorts"] += 1
+                    self.found.extend(ids)
+            except asyncio.CancelledError:
+                raise
+            except Exception as e:
+                warn(f"[search] chart worker hiccup: {e!r}")
+                await asyncio.sleep(2)
+
+    async def _search_loop(self):
+        while self.left() > 0:
+            try:
+                if _GATES["search"].penalty() >= MAX_PAUSE:
+                    await asyncio.sleep(3)
+                    continue
+                if len(self.found) - self.pos > SEARCH_BACKLOG:
+                    await asyncio.sleep(0.5)
+                    continue
+                kw = self.plan.next()
+                if kw is None:  # plan used up: wait, snowballed queries may still come
+                    await asyncio.sleep(3)
+                    continue
+                url = f"{SEARCH_URL}?searchQuery={quote(kw)}&sessionId={self.sid}&pageType=all"
+                ids, failed = await _read_pages(url, f"search:{kw}", "search", SEARCH_PAGES)
+                if failed:
+                    self.report["searches_failed"] += 1
+                else:
+                    self.report["searches"] += 1
+                    self.found.extend(ids)
+            except asyncio.CancelledError:
+                raise
+            except Exception as e:
+                warn(f"[search] search worker hiccup: {e!r}")
+                await asyncio.sleep(2)
+
+    # ---- reading games
+    def snowball(self, name: str):
+        """A game that fits: search for its name and its words, to find look-alikes that fit too."""
+        if self.plan is None or self.snow_used >= SEARCH_SNOWBALL:
+            return
+        clean = " ".join(re.sub(r"[^\w+\[\]']+", " ", (name or "").casefold()).split()[:5])
+        if len(clean) < 3:
+            return
+        added = self.plan.push(clean)
+        for w in _WORD_RE.findall(clean):
+            if len(w) > 3 and w not in _STOP_WORDS:
+                added |= self.plan.push(w)
+        self.snow_used += 1 if added else 0
 
     async def refresh(self, ids: list):
         ids = [i for i in dict.fromkeys(ids) if i not in self.live]
@@ -1818,28 +1966,41 @@ class _Hunt:
         games = await fetch_game_details(ids, budget=len(ids) // DETAILS_CHUNK + 10)
         for g, age in await ingest(games):
             self.live[g["id"]] = (g, age)
+            if matches(g, self.rules, age):
+                self.snowball(g.get("name"))
 
-    async def absorb(self, ids: list) -> bool:
-        """Reads the games a discovery round found. True if that brought at least one new candidate."""
-        tracked = await db.tracked_ids()  # untracked games are always read once, so their CCU history can start
-        new = [i for i in ids if i not in self.seen_ids
-               and not (self.skip_never and db.is_never(i) and (i in tracked or db.recently_low(i)))]
-        self.seen_ids.update(ids)
-        self.stats["discovered"] += len(new)
-        before = len(self.candidates())
+    async def absorb(self) -> int:
+        """Reads the games the workers brought since last time. -> how many ids were new."""
+        ids = self.found[self.pos : self.pos + SEARCH_ABSORB]
+        self.pos += len(ids)
+        if not ids:
+            return 0
+        tracked = await db.tracked_ids() if self.skip_never else set()  # untracked games are read once, so their history can start
+        lo, hi = self.rules["ccu"]
+        now, novel, new = time.monotonic(), 0, []
+        for raw in ids:
+            try:
+                uid = int(raw)
+            except (TypeError, ValueError):
+                continue
+            if uid in self.seen_ids:
+                continue
+            self.seen_ids.add(uid)
+            novel += 1
+            shown = _SEEN_CCU.get(uid)  # the chart / search result already told us the players: don't read hopeless games
+            if shown and now - shown[1] < SEEN_CCU_TTL and not (lo * 0.4 <= shown[0] <= hi * 2.5 + 5):
+                self.stats["prefiltered"] += 1
+            elif self.skip_never and db.is_never(uid) and (uid in tracked or db.recently_low(uid)):
+                continue
+            else:
+                new.append(uid)
+        if novel:
+            self.last_novel = time.monotonic()
+            self.stats["new_ids"] += novel
         await self.refresh(new)
-        return len(self.candidates()) > before
+        return novel
 
-    def start_round(self) -> asyncio.Task:
-        self.rounds += 1
-        if self.rules.get("keywords"):
-            explore = 0  # charts can't know about the keywords
-        else:
-            explore = SEARCH_EXPLORE_WORKERS if self.rules["ccu"][1] >= 500 else 1  # low-CCU games hide from the charts
-        return asyncio.ensure_future(
-            discover(SEARCH_ROUND_SECONDS, explore, SEARCH_SEARCH_WORKERS, plan=self.plan, pages=SEARCH_PAGES)
-        )
-
+    # ---- Discord checks
     async def cooldown(self):
         """Roblox is rate limiting: wait for the pause to end instead of giving up on the rest of the games."""
         wait = max(5.0, min(30.0, max(g.penalty() for g in _GATES.values()) + 2))
@@ -1853,7 +2014,7 @@ class _Hunt:
         await asyncio.sleep(wait)
 
     async def check(self, cands: list):
-        """Discord-checks the next batch of candidates (more per round the further from the limit)."""
+        """Discord-checks the next batch of candidates, then hands the hits over (highest CCU first)."""
         b, need = self.budget, self.limit - len(self.links)
         batch = cands[: min(SEARCH_BATCH_MAX, max(SEARCH_CHECK_WORKERS, need * 4))]
         await _precheck(batch, self.links, b, SEARCH_CHECK_WORKERS)
@@ -1873,10 +2034,22 @@ class _Hunt:
                 self.settled.add(uid)
                 self.stats["no_discord"] += 1
         self.stats["checked"] += len(batch)
+        if self.on_found:
+            hits = [g for g in batch if g["id"] in self.links and g["id"] not in self.reported]
+            hits = hits[: max(0, self.limit - len(self.reported))]
+            self.reported.update(g["id"] for g in hits)
+            if hits:
+                try:
+                    await self.on_found(hits, self.links)
+                except asyncio.CancelledError:
+                    raise
+                except Exception:
+                    traceback.print_exc()
         if limited:
             await self.cooldown()
             b.strikes = 0
 
+    # ---- the hunt
     async def run(self):
         try:
             await self._run()
@@ -1886,22 +2059,24 @@ class _Hunt:
             traceback.print_exc()
             self.stop = "error"
         finally:
-            if self.task is not None and not self.task.done():
-                self.task.cancel()
-                await asyncio.gather(self.task, return_exceptions=True)
+            for w in self.workers:
+                w.cancel()
+            await asyncio.gather(*self.workers, return_exceptions=True)
             await db.flush()
 
     async def _run(self):
         r = self.rules
         keywords = r.get("keywords", ())
+        days = r.get("days_old")
         try:
-            mined = mine_words(await db.pool_names(r["ccu"]))
+            mined = mine_words(await db.pool_names(r["ccu"], days=days))
         except Exception as e:
             warn(f"[search] couldn't read the pool's words: {e!r}")
             mined = []
         self.plan = _Plan(_hunt_plan(keywords, [w for w in mined if w not in keywords]))
+        self.sorts = _SortFeed(self.sid, prefer_fresh=days is not None and days[1] <= 120)
         pool = await db.search_pool(
-            r["ccu"], r["visits"], r.get("days_old"), keywords, SEARCH_POOL, r.get("all_keywords", False), r.get("exclude", ())
+            r["ccu"], r["visits"], days, keywords, SEARCH_POOL, r.get("all_keywords", False), r.get("exclude", ())
         )
         self.stats["pool"], pos = len(pool), 0
         while True:
@@ -1911,18 +2086,11 @@ class _Hunt:
             if self.left() <= 0:
                 self.stop = "time"
                 return
-            if self.task is not None and self.task.done():
-                try:
-                    ids, _report = self.task.result()
-                except Exception as e:
-                    warn(f"[search] discovery round failed: {e!r}")
-                    ids = []
-                self.task = None
-                self.dry_rounds = 0 if await self.absorb(ids) else self.dry_rounds + 1
+            got = await self.absorb() if self.workers else 0
             cands = self.candidates()
             if len(cands) < (self.limit - len(self.links)) * SEARCH_AHEAD:  # not enough to be sure: widen the net
-                if self.task is None and not self.stalled() and pos >= min(len(pool), 2 * POOL_SLICE):
-                    self.task = self.start_round()  # runs on Roblox while the saved games below are read and checked
+                if not self.workers:
+                    self.start_workers()  # from now on Roblox is searched in the background, non-stop
                 if pos < len(pool):
                     part, pos = pool[pos : pos + POOL_SLICE], pos + POOL_SLICE
                     self.seen_ids.update(part)
@@ -1930,23 +2098,26 @@ class _Hunt:
                     await self.say()
                     continue
             if not cands:
-                if self.task is not None:
-                    await asyncio.wait({self.task}, timeout=max(0.1, min(self.left(), SEARCH_ROUND_SECONDS + 20)))
-                    continue
-                self.stop = "exhausted"
-                return
+                if self.workers and not got and self.pos >= len(self.found) and time.monotonic() - self.last_novel > SEARCH_STALL_SECONDS:
+                    self.stop = "exhausted"  # Roblox hasn't shown one NEW game for a long time, and nothing is left to check
+                    return
+                await self.say()
+                await asyncio.sleep(1.0)
+                continue
             await self.check(cands)
             await self.say()
 
 
-async def find_games(limit: int, rules: dict, status=None) -> tuple:
-    """-> (games to show, {universe id: links}, info). Hunts until `limit` games with a Discord are found."""
-    hunt = _Hunt(limit, rules, status)
+async def find_games(limit: int, rules: dict, status=None, on_found=None) -> tuple:
+    """-> (games to show, {universe id: links}, info). Hunts until `limit` games with a Discord are found.
+    on_found(games, links) is awaited with each batch of hits as they come in (to post them right away)."""
+    hunt = _Hunt(limit, rules, status, on_found)
     await hunt.run()
     ranked = _ranked(hunt.live.values(), rules, (), rules.get("sort", "ccu"))
     picked = [g for g in ranked if g["id"] in hunt.links][:limit]
-    info = {**hunt.stats, "scanned": len(hunt.live), "rounds": hunt.rounds, "stop": hunt.stop,
-            "seconds": int(time.monotonic() - hunt.t0)}
+    info = {**hunt.stats, **hunt.report, "scanned": len(hunt.live), "stop": hunt.stop,
+            "seconds": int(time.monotonic() - hunt.t0), "hits": len(hunt.links)}
+    print(f"[search] limit={limit} -> {info}")
     return picked, hunt.links, info
 
 
@@ -1972,22 +2143,17 @@ def _summary(shown: int, rules: dict) -> str:
     return f"🔎 **{shown} game{'s' if shown != 1 else ''}** with Discord · " + " · ".join(parts)
 
 
-_STOP_TEXT = {
-    "time": "I ran out of search time",
-    "exhausted": "I ran out of games to check",
-    "error": "the search hit an error",
-    "limit": "",
-}
-
-
 def _shortfall(shown: int, limit: int, info: dict) -> str:
-    why = _STOP_TEXT.get(info["stop"], "")
-    if info["stop"] != "time" and info["rounds"] >= SEARCH_STALL_ROUNDS:
+    if info["stop"] == "time":
+        why = f"I used my full {max(1, SEARCH_MAX_SECONDS // 60)} minute{'s' if SEARCH_MAX_SECONDS >= 120 else ''}"
+    elif info["stop"] == "error":
+        why = "the search hit an error"
+    else:
         why = "Roblox stopped showing me new games that fit"
     return (
-        f"\n⚠️ Only **{shown}** of the {limit} you asked for exist right now ({why}). "
-        f"I scanned {info['scanned']:,} games and Discord-checked {info['checked']:,} of them in {_fmt_secs(info['seconds'])}. "
-        "Try a wider CCU / visits range or fewer keywords, and run it again later."
+        f"\n⚠️ Only **{shown}** of the {limit} you asked for turned up ({why}). "
+        f"I saw {info['new_ids']:,} different games and Discord-checked {info['checked']:,} of those that fit, in {_fmt_secs(info['seconds'])}. "
+        "A narrower range hides in few places: widen the CCU / visits / age range or drop keywords, then run it again."
     )
 
 
@@ -2027,7 +2193,7 @@ async def _send_card(interaction, data: dict, ephemeral: bool, state: dict) -> b
     days_old="(Optional) Game age in days, as a range. Example: 0-60 (type null to leave blank)",
     keywords='(Optional) Name words. "quoted phrase" ok, -word excludes. Example: +1 ragdoll -obby',
     all_keywords="The name must hold ALL the keywords (default: any one of them)",
-    sort="Order of the results (default: most players)",
+    sort="Order of the results (default: posted as I find them, best first per batch)",
     ephemeral="Only you can see the results (default: yes). Set to False to post them for everyone",
 )
 @app_commands.choices(sort=[app_commands.Choice(name=v, value=k) for k, v in SORTS.items()])
@@ -2064,6 +2230,30 @@ async def search_command(
     async def status(text: str):
         await interaction.edit_original_response(content=text)
 
+    # Default order: every batch of hits is posted the moment it is found (so cards start arriving within seconds and
+    # a long hunt never ends with a pile of unsent cards). An explicit sort posts everything at the end instead.
+    stream = rules.get("sort", "ccu") == "ccu"
+    state, sent = {"channel": False, "dead": False}, {"ok": 0, "failed": 0}
+
+    async def post(games: list, links: dict):
+        datas = {}
+        for attempt in range(2):
+            try:
+                datas = await build_game_data_batch(games, links={g["id"]: links[g["id"]] for g in games})
+                break
+            except Exception as e:
+                print(f"[search] building cards failed (try {attempt + 1}): {e!r}")
+                await asyncio.sleep(1)
+        for g in games:
+            data = datas.get(g["id"])
+            if state["dead"] or data is None:
+                sent["failed"] += 1
+            elif await _send_card(interaction, data, ephemeral, state):
+                sent["ok"] += 1
+            else:
+                sent["failed"] += 1
+            await asyncio.sleep(SEND_DELAY)
+
     global _search_lock
     _search_lock = _search_lock or asyncio.Lock()
     if _search_lock.locked():
@@ -2071,41 +2261,29 @@ async def search_command(
     async with _search_lock:
         token = _HUNT.set(True)  # this search's Roblox requests go ahead of the background feed's
         try:
-            games, links_by_id, info = await find_games(limit, rules, status)
-            datas = await build_game_data_batch(games, links={g["id"]: links_by_id[g["id"]] for g in games})
-        except GameStatsError as e:
-            return await status(str(e))
+            games, links_by_id, info = await find_games(limit, rules, status, post if stream else None)
+            if not stream and games:
+                await post(games, links_by_id)
         finally:
             _HUNT.reset(token)
 
+    shown = sent["ok"]
     if not games:
         return await status(
             f"No games with a Discord found.\n{_summary(0, rules)}\n"
-            f"I scanned {info['scanned']:,} games for {_fmt_secs(info['seconds'])}. Try a wider CCU / visits range or fewer keywords."
+            f"I saw {info['new_ids']:,} different games in {_fmt_secs(info['seconds'])} and {info['scanned']:,} were read in detail. "
+            "Widen the CCU / visits / age range or drop keywords, then try again."
         )
-    shown = [datas[g["id"]] for g in games if g["id"] in datas]
-    note = _shortfall(len(shown), limit, info) if len(shown) < limit else ""
-    footer = (f"\n-# scanned {info['scanned']:,} games · {info['checked']:,} Discord-checked · "
-              f"{info['rounds']} live round{'s' if info['rounds'] != 1 else ''} · {_fmt_secs(info['seconds'])}")
+    note = _shortfall(len(games), limit, info) if len(games) < limit else ""
+    footer = (f"\n-# {info['new_ids']:,} games seen · {info['checked']:,} Discord-checked · "
+              f"{info['searches']} searches · {info['sorts']} chart reads · {_fmt_secs(info['seconds'])}")
+    problems = ""
+    if sent["failed"]:
+        problems = f"\n⚠️ {sent['failed']} card(s) couldn't be sent" + (" (the private reply expired: run it again with ephemeral False)." if state["dead"] else ".")
     try:
-        await status(_summary(len(shown), rules) + note + footer)
+        await status(_summary(shown, rules) + note + problems + footer)
     except discord.HTTPException as e:
         print(f"[search] couldn't edit the summary: HTTP {e.status}")
-
-    state, failed = {"channel": False, "dead": False}, 0
-    for n, data in enumerate(shown):
-        if state["dead"]:
-            failed += len(shown) - n
-            break
-        if not await _send_card(interaction, data, ephemeral, state):
-            failed += 1
-        await asyncio.sleep(SEND_DELAY)
-    if failed:
-        text = f"⚠️ {failed} of the {len(shown)} cards couldn't be sent" + (" (the private reply expired: run it again with ephemeral False)." if state["dead"] else ".")
-        try:
-            await (interaction.channel.send(text) if state["channel"] else interaction.followup.send(text, ephemeral=ephemeral))
-        except discord.HTTPException:
-            pass
 
 
 # ============================================================ 7. /watch (and its alarms)
