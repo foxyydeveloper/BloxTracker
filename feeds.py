@@ -24,6 +24,7 @@ import re
 import tempfile
 import time
 import traceback
+import unicodedata
 import uuid
 from collections import defaultdict, deque
 from dataclasses import dataclass, field
@@ -87,7 +88,7 @@ REMIND_POLL = 15  # seconds between checks for due reminders
 
 # --- feed scanning
 SCAN_GAP_SECONDS = 1  # pause between scans
-DISCOVERY_SECONDS = 45  # each scan reads charts + searches for this long (matching/posting now runs WHILE the next scan discovers)
+DISCOVERY_SECONDS = 90  # each scan reads charts + searches for this long (matching/posting now runs WHILE the next scan discovers)
 EXPLORE_WORKERS, SEARCH_WORKERS = 8, 10  # chart sorts / keyword searches read side by side
 MAX_PAGES = 5  # pages followed per chart sort / keyword search (when Roblox hands out a nextPageToken)
 MAX_PAUSE = 8  # a worker leaves the scan if its API is paused longer than this (after a 429)
@@ -166,6 +167,32 @@ SEARCH_KEYWORDS = list(dict.fromkeys(SEARCH_KEYWORDS + _words("""skibidi, sigma,
     boba, tea, drink, juice, food, chef, kitchen, mukbang, eat, hungry, feed, grow up, age, time, clock, future, past,
     ancient, egypt, rome, greek, mythology, god, angel, demon, devil, hell, heaven, soul, spirit, ghost hunt, paranormal,
     cursed, curse, evil, dark, shadow, light, fire, water, earth, wind, lightning, storm, rain, snow, ice, lava, rock, sand""")))
+
+
+# Extra coverage: newer trends, common title formats and a two-letter sweep
+EXTRA_KEYWORDS = _words("""
+    99 nights, forest, grow a, build a, be a, raise a, my, don't, dont, how to, find the, guess the, choose,
+    would you rather, one tap, +1, +1 speed, per step, per click, every second, to escape, for brainrots,
+    a brainrot, lucky blocks, aura, mutations, offline, x2""")
+_LETTERS = "abcdefghijklmnopqrstuvwxyz"
+SEARCH_KEYWORDS = list(dict.fromkeys(SEARCH_KEYWORDS + EXTRA_KEYWORDS + [a + b for a in _LETTERS for b in _LETTERS]))
+
+
+MORE_KEYWORDS = _words("""
+    aimbot training, aim, airsoft, arsenal, rivals, gunfight, zombies tower, siege, conquest, territory, nation, country,
+    geography, flag, airline, airport tycoon, cruise, submarine, rocket, mars, moon, asteroid, miner, drill, dig, excavate,
+    fossil, gem, crystal, gold, diamond, money, cash, rich, billionaire, business, company, startup, office, job, work,
+    cashier, barista, mechanic, garage, repair, wash, power wash, paint, renovate, flip, pawn, thrift, garage sale,
+    storage hunt, unbox, case opening, cards, packs, collectible, plushie, figure, museum, library, laundry, salon, nail,
+    makeup, tattoo, barber, gym, strength, muscle, lift, training, punch, kick, fight, slap, throw, push, pull, jump,
+    swing, grapple, glide, swim, dive, surf, ski, snowboard, sled, slide, waterpark, theme park, roller coaster, carnival,
+    circus, casino night, arcade, retro, neon, synth, rhythm, piano, guitar, drum, sing, radio, studio, movie, youtuber,
+    streamer, influencer, famous, idol, model, runway, outfit, catalog, emotes, voice chat, mic up, 17+, vibe, chill,
+    aesthetic, cozy, comfy, neighborhood, suburb, village, mansion, apartment, dorm, daycare, orphanage, asylum,
+    hospital roleplay, emergency, ambulance, rescue, 911, dispatch, sheriff, swat, fbi, spy, agent, stealth, sneak,
+    thief, burglar, prisoner, warden, guard, night shift, anomaly, exit, liminal, poolrooms, doors, rooms, hotel horror,
+    forest horror, cabin, cave, abyss, deep, underground, sky, cloud, floating, portal, dimension, multiverse, timeline""")
+SEARCH_KEYWORDS = list(dict.fromkeys(SEARCH_KEYWORDS + MORE_KEYWORDS))
 
 
 _STOP_WORDS = frozenset("the and for with from you your our all new game games roblox official 2026 2027 2025 beta alpha update".split())
@@ -1300,6 +1327,11 @@ def _name_has(name: str, squashed: str, word: str) -> bool:
     return bool(sq) and f" {sq} " in f" {squashed} "
 
 
+def _latin_only(name: str) -> bool:
+    """False if the name has letters from another alphabet (fancy fonts and emojis are fine)."""
+    return all(unicodedata.name(c, "").startswith("LATIN") for c in unicodedata.normalize("NFKC", name) if c.isalpha())
+
+
 def matches(g: dict, rules: dict, age: float) -> bool:
     """Does a game pass a feed's (or a /search's) filters? Keywords are casefolded, so capitals never matter.
     keywords: any of them (all of them when rules['all_keywords']) must be in the name; none of rules['exclude']."""
@@ -1308,6 +1340,8 @@ def matches(g: dict, rules: dict, age: float) -> bool:
     if "visits" in rules and not _in_range(g.get("visits", 0), rules["visits"]):
         return False
     if "days_old" in rules and not _in_range(age, rules["days_old"]):
+        return False
+    if not _latin_only(g.get("name") or ""):
         return False
     words, banned = rules.get("keywords"), rules.get("exclude")
     if not words and not banned:
