@@ -97,6 +97,9 @@ MAX_PAUSE = 8  # a worker leaves the scan if its API is paused longer than this 
 SORT_LIST_TTL, MAX_SORTS = 30 * 60, 60
 POSTS_PER_CYCLE = 25  # max new games posted per channel per scan
 POST_DELAY = 0.2
+POST_EVERY = 15 * 60  # queued games are sent this often (use 30 * 60 for half an hour)
+NO_REPEAT_SECONDS = 24 * 3600  # a game sent to ANY feed channel isn't sent to another one for this long
+_queue: dict = {}  # universe id -> (channel id, card data), ready to send
 DETAILS_CHUNK = 50  # Roblox rejects more than 50 universe ids per request
 DETAILS_REQUEST_BUDGET = 400
 DETAILS_CONCURRENCY = 6
@@ -195,6 +198,22 @@ MORE_KEYWORDS = _words("""
     thief, burglar, prisoner, warden, guard, night shift, anomaly, exit, liminal, poolrooms, doors, rooms, hotel horror,
     forest horror, cabin, cave, abyss, deep, underground, sky, cloud, floating, portal, dimension, multiverse, timeline""")
 SEARCH_KEYWORDS = list(dict.fromkeys(SEARCH_KEYWORDS + MORE_KEYWORDS))
+
+
+WIDE_KEYWORDS = _words("""
+    run from, escape the, survive the, climb and, jump to, kick a, throw a, punch a, break a, open a, buy a, sell,
+    catch a, fish a, hatch a, roll a, spin a, draw a, cut, smash, crush, destroy, explode, shoot, hit, eat to, drink,
+    sleep, work at a, work in a, my restaurant, my shop, my farm, my city, idle tycoon, clicker simulator, rng battle,
+    anime rng, anime defense, anime adventure, pet simulator, mining simulator, fishing simulator, training simulator,
+    speed simulator, strength simulator, color, shape, number, letter, word, spelling, guessing, voting, outfit battle,
+    lifting, balloon, bubble, ball, marble, domino, tower, stairs, wall, door, button, box, crate, egg, seed, tree,
+    leaf, flower, mushroom, fruit, banana, apple, bread, cheese, milk, noodle, taco, donut, cookie, chocolate,
+    animal, bird, fish, frog, duck, chicken, cow, pig, sheep, goat, monkey, lion, tiger, panda, snake, spider, bug,
+    insect, ant, worm, whale, octopus, crab, turtle, penguin, sword art, blox, kaiju, titan, giant boss, vampire,
+    werewolf, mummy, skeleton, zombie survival, horror story, scary obby, fun obby, easy obby, tower of""")
+SEARCH_KEYWORDS = list(dict.fromkeys(SEARCH_KEYWORDS + WIDE_KEYWORDS + list(_LETTERS) + list("0123456789")))
+# every three-letter combination, rotated on its own so it doesn't crowd out the real words
+SWEEP_KEYWORDS = [a + b + c for a in _LETTERS for b in _LETTERS for c in _LETTERS]
 
 
 _STOP_WORDS = frozenset("the and for with from you your our all new game games roblox official 2026 2027 2025 beta alpha update".split())
@@ -1075,6 +1094,7 @@ class _Rotation:
 
 
 _variants, _priority, _general = _Rotation(CHART_VARIANTS), _Rotation(PRIORITY_KEYWORDS), _Rotation(SEARCH_KEYWORDS)
+_sweep = _Rotation(SWEEP_KEYWORDS)
 _search_turn = itertools.count()
 _dead_variants: set = set()
 _sort_cache: dict = {}  # (device, country) -> (monotonic time, [sort ids])
@@ -1217,6 +1237,8 @@ async def _search_worker(deadline: float, session_id: str, found: list, report: 
             turn = next(_search_turn)
             if turn % 5 == 2 and (learned := _learned_word()):
                 kw = learned
+            elif turn % 5 == 4:
+                kw = _sweep.next()
             else:
                 kw = _priority.next() if turn % 3 == 0 else (f"{_general.next()} {_general.next()}" if turn % 4 == 1 else _general.next())
         ids, failed = await _read_pages(f"{SEARCH_URL}?searchQuery={quote(kw)}&sessionId={session_id}&pageType=all", f"search:{kw}", "search", pages)
@@ -1503,41 +1525,70 @@ async def send_game(bot, channel_id: int, data: dict):
     )
 
 
-async def _post_all(bot, selected: list, datas: dict):
-    """Channels run side by side (each has its own Discord rate limit); games within one channel go out one by one."""
-    by_channel = defaultdict(list)
-    for entry, game in selected:
-        by_channel[entry["channel_id"]].append((entry, game))
+async def _sent_today() -> set:
+    rows = await db.query("SELECT uid FROM posted WHERE at > ?", (int(time.time()) - NO_REPEAT_SECONDS,))
+    return {r["uid"] for r in rows}
 
-    async def post_channel(cid, items):
-        for entry, game in items:
-            data = datas.get(game["id"])
-            if not data:
-                entry["errors"].append("missing data")
-                continue
-            if not game_links(data["links"]):
-                continue  # the full lookup found no game/group Discord after all: never post it
-            try:
-                await send_game(bot, cid, data)
-            except Exception as e:
-                print(f"[feed] failed to post {game.get('id')} to {cid}: {e}")
-                entry["errors"].append(str(e)[:80])
-                continue
-            entry["posted"].append(game.get("name", "?"))
-            db.mark_posted(cid, game["id"])
-            await asyncio.sleep(POST_DELAY)
 
-    try:
-        await asyncio.gather(*(post_channel(c, items) for c, items in by_channel.items()))
-    finally:
+_send_lock: Optional[asyncio.Lock] = None
+
+
+async def _send_queue(bot, report: dict = None):
+    """Sends everything queued. A game leaves the queue only once it was sent, so a failed send is retried next time."""
+    global _send_lock
+    _send_lock = _send_lock or asyncio.Lock()
+    entries = {e["channel_id"]: e for e in (report or {}).get("feeds", ())}
+    async with _send_lock:
         await db.flush()
+        sent = await _sent_today()
+        by_channel = defaultdict(list)
+        for uid, (cid, data) in list(_queue.items()):
+            if uid in sent or uid in db.posted_ids(cid):
+                del _queue[uid]
+            else:
+                by_channel[cid].append((uid, data))
+
+        async def post_channel(cid, items):
+            for uid, data in items:
+                try:
+                    await send_game(bot, cid, data)
+                except Exception as e:
+                    print(f"[feed] failed to post {uid} to {cid} (kept for the next batch): {e}")
+                    if cid in entries:
+                        entries[cid]["errors"].append(str(e)[:80])
+                    continue
+                db.mark_posted(cid, uid)
+                _queue.pop(uid, None)
+                await db.flush()  # the 24h block must see it at once, not after the whole batch
+                if cid in entries:
+                    entries[cid]["posted"].append(data.get("game", {}).get("name", "?"))
+                await asyncio.sleep(POST_DELAY)
+
+        try:
+            await asyncio.gather(*(post_channel(c, items) for c, items in by_channel.items()))
+        finally:
+            await db.flush()
+
+
+async def _post_loop(bot):
+    await bot.wait_until_ready()
+    while True:
+        await asyncio.sleep(POST_EVERY)
+        try:
+            print(f"[feed] sending {len(_queue)} queued games")
+            await _send_queue(bot)
+        except asyncio.CancelledError:
+            raise
+        except Exception:
+            traceback.print_exc()
 
 
 async def _match_and_post(bot, aged: list, post: bool, report: dict) -> dict:
     """Feed matching for games whose details were just read: filter, Discord-check, post. Fills report['feeds'] and
     report['discord_check']. Used by the scan AND by the 15-minute pass over every tracked game.
     Returns {universe id: links} for the games found with a Discord."""
-    per_feed = [(f, _ranked(aged, f, db.posted_ids(f["channel_id"]))) for f in FEEDS]
+    blocked = await _sent_today() | set(_queue)
+    per_feed = [(f, _ranked(aged, f, db.posted_ids(f["channel_id"]) | blocked)) for f in FEEDS]
     candidates = _interleave([m for _, m in per_feed])  # take turns between channels so each gets a share
     links_by_id: dict = {}  # universe id -> links, only games with a Discord on the game or group
     budget = _Budget(deadline=time.monotonic() + CHECK_SECONDS)
@@ -1546,7 +1597,8 @@ async def _match_and_post(bot, aged: list, post: bool, report: dict) -> dict:
 
     selected = []
     for feed, found in per_feed:
-        chosen = [g for g in found if g["id"] in links_by_id][:POSTS_PER_CYCLE]
+        room = POSTS_PER_CYCLE - sum(cid == feed["channel_id"] for cid, _ in _queue.values())
+        chosen = [g for g in found if g["id"] in links_by_id][:max(0, room)]
         entry = {
             "channel_id": feed["channel_id"], "matches_total": len(found), "with_discord": len(chosen), "posted": [],
             "errors": [], "matches": [(g.get("name", "?"), g.get("playing", 0)) for g in found[:3]],
@@ -1556,7 +1608,7 @@ async def _match_and_post(bot, aged: list, post: bool, report: dict) -> dict:
     used = MAX_DISCORD_CHECKS - budget.checks
     report["discord_check"] = (used, budget.found, budget.failed, budget.cached, budget.known_none, len(_pending))
     print(f"[feed] discord: {used} checked, {budget.found} found, {budget.cached} cached, {budget.known_none} known none, "
-          f"{budget.failed} failed, {len(_pending)} waiting | to post: {sum(e['with_discord'] for e in report['feeds'])}")
+          f"{budget.failed} failed, {len(_pending)} waiting | to queue: {sum(e['with_discord'] for e in report['feeds'])}")
 
     if post and selected:
         unique = list({g["id"]: g for _, g in selected}.values())
@@ -1566,7 +1618,10 @@ async def _match_and_post(bot, aged: list, post: bool, report: dict) -> dict:
                 db.remember_discord(uid, found)
             elif uid in links_by_id:  # the full lookup failed this time, but the quick check had found one
                 d["links"] = links_by_id[uid]
-        await _post_all(bot, selected, datas)
+        for entry, game in selected:  # store the finished card; _post_loop sends it
+            data = datas.get(game["id"])
+            if data and game_links(data["links"]):
+                _queue.setdefault(game["id"], (entry["channel_id"], data))
     return links_by_id
 
 
@@ -1624,6 +1679,8 @@ async def _run_cycle(bot, post: bool, background: bool = False) -> dict:
         _finish_task.add_done_callback(_log_finish_error)
         return report
     await _finish_cycle(bot, aged, post, report)
+    if post:  # a manual /feedscan post:True still sends right away
+        await _send_queue(bot, report)
     return report
 
 
@@ -2350,8 +2407,7 @@ def _start_tracked_feed(bot, games: list):
             report: dict = {"feeds": []}
             await _match_and_post(bot, aged, True, report)
             await db.flush()
-            posted = sum(len(e["posted"]) for e in report["feeds"])
-            print(f"[feed] tracked-games pass: {len(games)} games read, {posted} posted")
+            print(f"[feed] tracked-games pass: {len(games)} games read, {len(_queue)} waiting to be sent")
 
     def done(t):
         if not t.cancelled() and t.exception():
@@ -2893,4 +2949,5 @@ def start(bot) -> list:
     print(f"[feed] active channels: {[f['channel_id'] for f in FEEDS]}")
     loop = asyncio.get_running_loop()
     return [loop.create_task(_feed_loop(bot), name="feed-loop"), loop.create_task(_watch_loop(bot), name="watch-loop"),
-            loop.create_task(_remind_loop(bot), name="remind-loop")]
+            loop.create_task(_remind_loop(bot), name="remind-loop"),
+            loop.create_task(_post_loop(bot), name="post-loop")]
