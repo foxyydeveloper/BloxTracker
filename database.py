@@ -33,7 +33,7 @@ DB_PATH = os.getenv("DB_PATH") or os.path.join(BASE_DIR, "bot.db")
 # ------------------------------------------------------------------ retention
 DISCORD_HAS_TTL = 24 * 3600  # a Discord link found for a game is reused this long
 DISCORD_NONE_TTL = 6 * 3600  # a game found without Discord is not re-checked this long
-POOL_KEEP = 3 * 24 * 3600  # /search pool: games not seen for this long are dropped (a wider pool = more games /search can use)
+POOL_KEEP = 7 * 24 * 3600  # /search pool: games not seen for this long are dropped (a wider pool = more games /search can use)
 CLAIM_LOCK = 72 * 3600  # a DMed game can be claimed again after this long (games marked GC stay locked)
 POSTED_KEEP = 90 * 86400  # posted-game memory per channel
 SAMPLE_KEEP = 14 * 86400  # /watch CCU samples
@@ -66,7 +66,7 @@ CREATE TABLE IF NOT EXISTS posted (
 ) WITHOUT ROWID;
 CREATE TABLE IF NOT EXISTS games (
     uid INTEGER PRIMARY KEY, name TEXT NOT NULL, ccu INTEGER NOT NULL, visits INTEGER NOT NULL,
-    created INTEGER NOT NULL, seen INTEGER NOT NULL);
+    created INTEGER NOT NULL, seen INTEGER NOT NULL, updated INTEGER NOT NULL DEFAULT 0);
 CREATE INDEX IF NOT EXISTS games_ccu ON games(ccu);
 CREATE INDEX IF NOT EXISTS games_seen ON games(seen);
 CREATE INDEX IF NOT EXISTS never_at ON never(at);
@@ -204,6 +204,8 @@ def _connect():
             "DROP TABLE game_gcs_old;"
             "CREATE INDEX IF NOT EXISTS game_gcs_at ON game_gcs(marked_at);"
         )
+    if "updated" not in {r["name"] for r in conn.execute("PRAGMA table_info(games)")}:  # the pool had no update date before
+        conn.execute("ALTER TABLE games ADD COLUMN updated INTEGER NOT NULL DEFAULT 0")  # 0 = not read yet
     if first_time:  # games watched before per-person watching existed belong to the person who added them
         conn.execute("INSERT OR IGNORE INTO watchers SELECT uid, added_by FROM watches WHERE added_by != 0")
     conn.commit()
@@ -578,10 +580,10 @@ async def flush():
 
 
 async def save_games(rows):
-    """rows: (uid, name casefolded, ccu, visits, created epoch, seen epoch)."""
+    """rows: (uid, name casefolded, ccu, visits, created epoch, seen epoch, updated epoch)."""
     await execute_many(
-        "INSERT INTO games VALUES (?, ?, ?, ?, ?, ?) ON CONFLICT(uid) DO UPDATE SET "
-        "name = excluded.name, ccu = excluded.ccu, visits = excluded.visits, created = excluded.created, seen = excluded.seen",
+        "INSERT INTO games (uid, name, ccu, visits, created, seen, updated) VALUES (?, ?, ?, ?, ?, ?, ?) ON CONFLICT(uid) DO UPDATE SET "
+        "name = excluded.name, ccu = excluded.ccu, visits = excluded.visits, created = excluded.created, seen = excluded.seen, updated = excluded.updated",
         rows, chunk=500,
     )
 
@@ -591,7 +593,7 @@ async def recent_ccu(since: int) -> dict:
     return {r["uid"]: r["ccu"] for r in await query("SELECT uid, ccu FROM games WHERE seen >= ?", (since,))}
 
 
-async def search_pool(ccu: tuple, visits: tuple, days: Optional[tuple], keywords: tuple, limit: int,
+async def search_pool(ccu: tuple, visits: tuple, updated: Optional[tuple], keywords: tuple, limit: int,
                       match_all: bool = False, exclude: tuple = ()) -> list:
     """Universe ids of recently seen games that COULD fit (CCU band widened, visits only upper-bounded because
     they only grow). Games already known to HAVE a Discord come first (they cost no lookups), then the rest,
@@ -606,9 +608,9 @@ async def search_pool(ccu: tuple, visits: tuple, days: Optional[tuple], keywords
     ]
     args = [now - POOL_KEEP, int(ccu[0] * POOL_CCU_SLACK[0]), int(ccu[1] * POOL_CCU_SLACK[1]) + 1, visits[1],
             now - DISCORD_NONE_TTL]
-    if days is not None:
-        where.append("g.created BETWEEN ? AND ?")
-        args += [now - days[1] * 86400, now - days[0] * 86400]
+    if updated is not None:  # a saved date can only be older than the real one, so look back further and re-check live
+        where.append("(g.updated = 0 OR g.updated BETWEEN ? AND ?)")
+        args += [now - updated[1] * 86400 - POOL_KEEP, now - updated[0] * 86400]
     if keywords:
         where.append("(" + (" AND " if match_all else " OR ").join("instr(g.name, ?) > 0" for _ in keywords) + ")")
         args += list(keywords)
@@ -624,14 +626,14 @@ async def search_pool(ccu: tuple, visits: tuple, days: Optional[tuple], keywords
     return [r["uid"] for r in rows]
 
 
-async def pool_names(ccu: tuple, limit: int = 400, days: Optional[tuple] = None) -> list:
-    """Casefolded names of a random sample of recently seen games around a CCU range (and age range): the words in
+async def pool_names(ccu: tuple, limit: int = 400, updated: Optional[tuple] = None) -> list:
+    """Casefolded names of a random sample of recently seen games around a CCU range (and last-update range): the words in
     them are what games like these are called, which makes good search words for /search."""
     now = time.time()
     where, args = ["seen >= ?", "ccu BETWEEN ? AND ?"], [now - POOL_KEEP, int(ccu[0] * POOL_CCU_SLACK[0]), int(ccu[1] * POOL_CCU_SLACK[1]) + 1]
-    if days is not None:
-        where.append("created BETWEEN ? AND ?")
-        args += [now - days[1] * 86400, now - days[0] * 86400]
+    if updated is not None:
+        where.append("updated BETWEEN ? AND ?")
+        args += [now - updated[1] * 86400, now - updated[0] * 86400]
     rows = await query(f"SELECT name FROM games WHERE {' AND '.join(where)} ORDER BY RANDOM() LIMIT ?", args + [limit])
     return [r["name"] for r in rows]
 

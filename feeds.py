@@ -61,20 +61,20 @@ PROMPT = "``*Hey there! Hope you're doing well!\nI'm reaching out from Evernight
 
 # --- /search
 MAX_LIMIT = 100  # most games one /search can return
-SEARCH_MAX_SECONDS = 10 * 60  # a search hunts at most this long (Discord's interaction token dies after 15 minutes)
-SEARCH_STALL_SECONDS = 150  # no NEW game from Roblox for this long (and nothing left to check) ends the hunt
-SEARCH_PAGES = 8  # pages followed per keyword search / chart sort during /search (the feed uses MAX_PAGES)
+SEARCH_MAX_SECONDS = 12 * 60  # a search hunts at most this long (Discord's interaction token dies after 15 minutes)
+SEARCH_STALL_SECONDS = 240  # no NEW game from Roblox for this long (and nothing left to check) ends the hunt
+SEARCH_PAGES = 10  # pages followed per keyword search / chart sort during /search (the feed uses MAX_PAGES)
 SEARCH_EXPLORE_WORKERS, SEARCH_SEARCH_WORKERS = 3, 7  # run non-stop in the background for the whole hunt
-SEARCH_POOL = 12000  # saved games /search may re-check live (taken in slices, only as many as needed)
+SEARCH_POOL = 40000  # saved games /search may re-check live (taken in slices, only as many as needed)
 POOL_SLICE = 1000  # saved games re-read from Roblox at a time
 SEARCH_CHECK_WORKERS = 16  # games Discord-checked side by side during /search
 SEARCH_BATCH_MAX = 96  # most games Discord-checked per round
 SEARCH_AHEAD = 6  # keep this many unchecked candidates per game still missing, else look for more games
-SEARCH_RETRIES = 3  # a game whose Discord lookup keeps failing is given up on after this many tries
+SEARCH_RETRIES = 4  # a game whose Discord lookup keeps failing is given up on after this many tries
 SEARCH_STATUS_EVERY = 4  # seconds between progress edits
 SEARCH_ABSORB = 400  # most newly found games read in detail per loop (the loop also has checks to run)
 SEARCH_BACKLOG = 2500  # discovery pauses while this many found games still wait to be read
-SEARCH_SNOWBALL = 300  # most game names (and their words) fed back in as search queries per hunt
+SEARCH_SNOWBALL = 1500  # most game names (and their words) fed back in as search queries per hunt
 SEARCH_COOLDOWN = 30  # seconds, per user
 MAX_KEYWORDS = 5
 SEND_DELAY = 0.3  # seconds between result cards
@@ -214,6 +214,29 @@ WIDE_KEYWORDS = _words("""
 SEARCH_KEYWORDS = list(dict.fromkeys(SEARCH_KEYWORDS + WIDE_KEYWORDS + list(_LETTERS) + list("0123456789")))
 # every three-letter combination, rotated on its own so it doesn't crowd out the real words
 SWEEP_KEYWORDS = [a + b + c for a in _LETTERS for b in _LETTERS for c in _LETTERS]
+
+
+# The words Roblox titles use most: popular genres, title formats, update tags, hit-game themes and the season.
+# A /search tries these first. Add your own here any time.
+TITLE_KEYWORDS = _words("""
+    simulator, tycoon, obby, anime, rng, tower defense, horror, roleplay, rp, simulator 2, battlegrounds, steal a,
+    grow a, brainrot, steal an egg, egg, pet, fruit, blox, fish, fishing, garden, forest, 99 nights, nights, survive,
+    survival, escape, tsunami, +1, +1 speed, +1 jump, per click, per step, clicker, incremental, idle, merge,
+    ragdoll, physics, realistic, crash, destruction, destroy, engine, bike, plane, car, driving, build a, build an,
+    build your, be a, raise a, feed, eat, throw, chop, snipe, hunt, flip, sell, clean, craft, mine, dig, one block,
+    but, drops, guns, gun, fps, pvp, ffa, 2v2, 1v1, smp, lifesteal, minecraft, multiplayer, 1-4 player, co-op,
+    duo, friends, teacher, school, studio, salon, bakery, restaurant, prison, police, army, war, purge, zombie,
+    skinwalker, anomaly, train, backrooms, doors, area 51, murder mystery, evade, forsaken, violence, hide and seek,
+    dress, avatar, catalog, thrift, volleyball, soccer, football, basketball, parkour, race, anime defense,
+    anime simulator, anime adventure, legends, crusaders, pixel, shinobi, ninja, titan, sol's rng, powers, planet,
+    army tycoon, monkey, monke, floppa, ai""")
+UPDATE_KEYWORDS = _words("""
+    update, [update], upd, [upd], new update, update 1, update 2, update 3, new, [new], release, [release], beta,
+    [beta], early access, alpha, christmas, [christmas], x-mas, xmas, winter, winterfest, santa, snow, gift,
+    holiday, new year, 2027, event, [event], limited, season, x2, double, revamp, overhaul, part 2, chapter 2,
+    new map, new pets, new codes""")
+SEARCH_KEYWORDS = list(dict.fromkeys(SEARCH_KEYWORDS + TITLE_KEYWORDS + UPDATE_KEYWORDS))
+PRIORITY_KEYWORDS = list(dict.fromkeys(PRIORITY_KEYWORDS + UPDATE_KEYWORDS))
 
 
 _STOP_WORDS = frozenset("the and for with from you your our all new game games roblox official 2026 2027 2025 beta alpha update".split())
@@ -1325,7 +1348,8 @@ async def ingest(games: list) -> list:
                 continue
             age = (now - created) / 86400
             aged.append((g, age))
-            rows.append((g["id"], (g.get("name") or "").casefold()[:100], g.get("playing", 0), g.get("visits", 0), int(created), int(now)))
+            updated = _updated_at(g)
+            rows.append((g["id"], (g.get("name") or "").casefold()[:100], g.get("playing", 0), g.get("visits", 0), int(created), int(now), int(updated or 0)))
             if age > MAX_AGE_DAYS or g.get("visits", 0) > MAX_VISITS:
                 hopeless.append(g["id"])
         return aged, rows, hopeless
@@ -1356,6 +1380,14 @@ async def ingest(games: list) -> list:
 
 def _in_range(value, rng) -> bool:
     return rng[0] <= value <= rng[1]
+
+
+def _updated_at(g: dict) -> Optional[float]:
+    """When Roblox says the game was last updated (epoch), or None."""
+    try:
+        return parse_iso(g["updated"]).timestamp()
+    except (KeyError, TypeError, ValueError):
+        return None
 
 
 _NONWORD = re.compile(r"[^\w+]+")
@@ -1391,6 +1423,10 @@ def matches(g: dict, rules: dict, age: float) -> bool:
         return False
     if "days_old" in rules and not _in_range(age, rules["days_old"]):
         return False
+    if "updated" in rules:  # /search only: days since the last update
+        at = _updated_at(g)
+        if at is None or not _in_range(max(0.0, time.time() - at) / 86400, rules["updated"]):
+            return False
     if not _latin_only(g.get("name") or ""):
         return False
     words, banned = rules.get("keywords"), rules.get("exclude")
@@ -1795,7 +1831,7 @@ class _Plan:
 
     def __init__(self, gen):
         self._gen, self.done = gen, False
-        self._front: deque = deque(maxlen=3000)
+        self._front: deque = deque(maxlen=10000)
         self.seen: set = set()
 
     def push(self, query: str) -> bool:
@@ -1822,10 +1858,11 @@ class _Plan:
                 return q
 
 
-def _hunt_plan(keywords: tuple, mined: list):
+def _hunt_plan(keywords: tuple, mined: list, recent: bool = False):
     """Every query a hunt will try, best first. With keywords: each one alone, then together, then each with
     modifiers / words common among games of that size (both orders), then pairs, then random mixes.
-    Without: words mined from games of that size, generic words and 'new game' words taken in turns, then mixes."""
+    Without: words mined from games of that size, popular title words, generic and 'new game' words taken in turns,
+    then mixes. recent=True (looking for freshly updated games) also tries update tags, alone and with popular words."""
     rnd = random.Random()
     if keywords:
         base = list(keywords) + ([" ".join(keywords)] if len(keywords) > 1 else [])
@@ -1835,14 +1872,20 @@ def _hunt_plan(keywords: tuple, mined: list):
             for kw in keywords:
                 yield f"{kw} {mod}"
                 yield f"{mod} {kw}"
+        if recent:
+            for tag in UPDATE_KEYWORDS:
+                for kw in keywords:
+                    yield f"{kw} {tag}"
         for a, b in itertools.permutations(keywords, 2):
             yield f"{a} {b}"
         for _ in range(5000):
             yield f"{rnd.choice(keywords)} {rnd.choice(SEARCH_KEYWORDS)}"
         return
-    lanes = [list(mined[:200]), rnd.sample(PRIORITY_KEYWORDS, len(PRIORITY_KEYWORDS)),
-             rnd.sample(SEARCH_KEYWORDS, len(SEARCH_KEYWORDS)), list(mined[:200]),
-             rnd.sample(SEARCH_KEYWORDS, len(SEARCH_KEYWORDS))]
+    tagged = [f"{w} {t}" for w in TITLE_KEYWORDS[:60] for t in ("update", "upd", "christmas", "new")]
+    lanes = [list(mined[:200]), list(TITLE_KEYWORDS), rnd.sample(PRIORITY_KEYWORDS, len(PRIORITY_KEYWORDS)),
+             rnd.sample(SEARCH_KEYWORDS, len(SEARCH_KEYWORDS)), rnd.sample(SWEEP_KEYWORDS, len(SWEEP_KEYWORDS))]
+    if recent:
+        lanes[1:1] = [list(UPDATE_KEYWORDS), rnd.sample(tagged, len(tagged))]
     iters = [iter(lane) for lane in lanes]
     while iters:
         for it in list(iters):
@@ -1895,10 +1938,10 @@ class _Hunt:
     Discovery workers run NON-STOP in the background (charts of every country + keyword searches); this loop reads the
     games they bring, Discord-checks the ones that fit, and hands each batch of hits to `on_found` right away."""
 
-    def __init__(self, limit: int, rules: dict, status=None, on_found=None):
+    def __init__(self, limit: int, rules: dict, status=None, on_found=None, max_seconds: float = SEARCH_MAX_SECONDS):
         self.limit, self.rules, self.status, self.on_found = limit, rules, status, on_found
         self.t0 = time.monotonic()
-        self.deadline = self.t0 + SEARCH_MAX_SECONDS
+        self.deadline = self.t0 + max_seconds
         self.live: dict = {}  # universe id -> (game, age): always the freshest reading
         self.links: dict = {}  # universe id -> links, games that HAVE a Discord
         self.reported: set = set()  # hits already handed to on_found
@@ -1918,9 +1961,6 @@ class _Hunt:
         self.last_novel = self.t0
         self.stats = {"pool": 0, "new_ids": 0, "prefiltered": 0, "checked": 0, "no_discord": 0, "given_up": 0, "cooldowns": 0}
         self._last_say = 0.0
-        days = rules.get("days_old")
-        # games the feed rejected for good are skipped, but only when this search can't want them either
-        self.skip_never = days is not None and days[1] <= MAX_AGE_DAYS and rules["visits"][1] <= MAX_VISITS
 
     def left(self) -> float:
         return self.deadline - time.monotonic()
@@ -1944,7 +1984,7 @@ class _Hunt:
     # ---- discovery workers (non-stop, restart-proof)
     def start_workers(self):
         keywords = bool(self.rules.get("keywords"))
-        n_explore = 0 if keywords else SEARCH_EXPLORE_WORKERS  # charts can't know about keywords
+        n_explore = 1 if keywords else SEARCH_EXPLORE_WORKERS  # charts show some games a keyword search misses
         n_search = SEARCH_SEARCH_WORKERS + (2 if keywords else 0)
         self.workers = [asyncio.ensure_future(self._explore_loop()) for _ in range(n_explore)]
         self.workers += [asyncio.ensure_future(self._search_loop()) for _ in range(n_search)]
@@ -2032,7 +2072,6 @@ class _Hunt:
         self.pos += len(ids)
         if not ids:
             return 0
-        tracked = await db.tracked_ids() if self.skip_never else set()  # untracked games are read once, so their history can start
         lo, hi = self.rules["ccu"]
         now, novel, new = time.monotonic(), 0, []
         for raw in ids:
@@ -2047,8 +2086,6 @@ class _Hunt:
             shown = _SEEN_CCU.get(uid)  # the chart / search result already told us the players: don't read hopeless games
             if shown and now - shown[1] < SEEN_CCU_TTL and not (lo * 0.4 <= shown[0] <= hi * 2.5 + 5):
                 self.stats["prefiltered"] += 1
-            elif self.skip_never and db.is_never(uid) and (uid in tracked or db.recently_low(uid)):
-                continue
             else:
                 new.append(uid)
         if novel:
@@ -2124,16 +2161,17 @@ class _Hunt:
     async def _run(self):
         r = self.rules
         keywords = r.get("keywords", ())
-        days = r.get("days_old")
+        updated = r.get("updated")
+        recent = updated is not None and updated[1] <= 30
         try:
-            mined = mine_words(await db.pool_names(r["ccu"], days=days))
+            mined = mine_words(await db.pool_names(r["ccu"], updated=updated))
         except Exception as e:
             warn(f"[search] couldn't read the pool's words: {e!r}")
             mined = []
-        self.plan = _Plan(_hunt_plan(keywords, [w for w in mined if w not in keywords]))
-        self.sorts = _SortFeed(self.sid, prefer_fresh=days is not None and days[1] <= 120)
+        self.plan = _Plan(_hunt_plan(keywords, [w for w in mined if w not in keywords], recent))
+        self.sorts = _SortFeed(self.sid, prefer_fresh=recent)
         pool = await db.search_pool(
-            r["ccu"], r["visits"], days, keywords, SEARCH_POOL, r.get("all_keywords", False), r.get("exclude", ())
+            r["ccu"], r["visits"], updated, keywords, SEARCH_POOL, r.get("all_keywords", False), r.get("exclude", ())
         )
         self.stats["pool"], pos = len(pool), 0
         while True:
@@ -2165,10 +2203,10 @@ class _Hunt:
             await self.say()
 
 
-async def find_games(limit: int, rules: dict, status=None, on_found=None) -> tuple:
+async def find_games(limit: int, rules: dict, status=None, on_found=None, max_seconds: float = SEARCH_MAX_SECONDS) -> tuple:
     """-> (games to show, {universe id: links}, info). Hunts until `limit` games with a Discord are found.
     on_found(games, links) is awaited with each batch of hits as they come in (to post them right away)."""
-    hunt = _Hunt(limit, rules, status, on_found)
+    hunt = _Hunt(limit, rules, status, on_found, max_seconds)
     await hunt.run()
     ranked = _ranked(hunt.live.values(), rules, (), rules.get("sort", "ccu"))
     picked = [g for g in ranked if g["id"] in hunt.links][:limit]
@@ -2188,8 +2226,8 @@ def _fmt_secs(n: int) -> str:
 
 def _summary(shown: int, rules: dict) -> str:
     parts = [f"CCU {_fmt_range(rules['ccu'])}", f"visits {_fmt_range(rules['visits'])}"]
-    if "days_old" in rules:
-        parts.append(f"age {_fmt_range(rules['days_old'])} days")
+    if "updated" in rules:
+        parts.append(f"updated {_fmt_range(rules['updated'])} days ago")
     if rules.get("keywords"):
         parts.append(("all of: " if rules.get("all_keywords") and len(rules["keywords"]) > 1 else "keywords: ")
                      + ", ".join(f"`{k}`" for k in rules["keywords"]))
@@ -2202,7 +2240,7 @@ def _summary(shown: int, rules: dict) -> str:
 
 def _shortfall(shown: int, limit: int, info: dict) -> str:
     if info["stop"] == "time":
-        why = f"I used my full {max(1, SEARCH_MAX_SECONDS // 60)} minute{'s' if SEARCH_MAX_SECONDS >= 120 else ''}"
+        why = "I ran out of search time"
     elif info["stop"] == "error":
         why = "the search hit an error"
     else:
@@ -2210,7 +2248,7 @@ def _shortfall(shown: int, limit: int, info: dict) -> str:
     return (
         f"\n⚠️ Only **{shown}** of the {limit} you asked for turned up ({why}). "
         f"I saw {info['new_ids']:,} different games and Discord-checked {info['checked']:,} of those that fit, in {_fmt_secs(info['seconds'])}. "
-        "A narrower range hides in few places: widen the CCU / visits / age range or drop keywords, then run it again."
+        "A narrower range hides in few places: widen the CCU / visits / last-updated range or drop keywords, then run it again."
     )
 
 
@@ -2242,12 +2280,12 @@ async def _send_card(interaction, data: dict, ephemeral: bool, state: dict) -> b
     return False
 
 
-@app_commands.command(name="search", description="Find Roblox games (with a Discord) by CCU, visits and age")
+@app_commands.command(name="search", description="Find Roblox games (with a Discord) by CCU, visits and last update")
 @app_commands.describe(
     limit=f"How many games (max {MAX_LIMIT}). I keep searching until I have them all",
     ccu="Players right now, as a range. Example: 1000-1500",
     visits="Total visits, as a range. Example: 0-1500000",
-    days_old="(Optional) Game age in days, as a range. Example: 0-60 (type null to leave blank)",
+    last_updated="(Optional) Days since the last update, as a range. Example: 0-7 (type null to leave blank)",
     keywords='(Optional) Name words. "quoted phrase" ok, -word excludes. Example: +1 ragdoll -obby',
     all_keywords="The name must hold ALL the keywords (default: any one of them)",
     sort="Order of the results (default: posted as I find them, best first per batch)",
@@ -2261,7 +2299,7 @@ async def search_command(
     limit: app_commands.Range[int, 1, MAX_LIMIT],
     ccu: str,
     visits: str,
-    days_old: Optional[str] = None,
+    last_updated: Optional[str] = None,
     keywords: Optional[str] = None,
     all_keywords: bool = False,
     sort: Optional[app_commands.Choice[str]] = None,
@@ -2269,8 +2307,8 @@ async def search_command(
 ):
     try:  # validate before doing any work, so a typo is answered instantly
         rules = {"ccu": parse_range(ccu, "CCU", "1000-1500"), "visits": parse_range(visits, "Visits", "0-1500000")}
-        if not is_blank(days_old):
-            rules["days_old"] = parse_range(days_old, "Days old", "0-60")
+        if not is_blank(last_updated):
+            rules["updated"] = parse_range(last_updated, "Last updated", "0-7")
         include, exclude = parse_search_terms(keywords)
         if include:
             rules["keywords"] = include
@@ -2318,7 +2356,11 @@ async def search_command(
     async with _search_lock:
         token = _HUNT.set(True)  # this search's Roblox requests go ahead of the background feed's
         try:
-            games, links_by_id, info = await find_games(limit, rules, status, post if stream else None)
+            # the reply can only be edited for 15 minutes, counting any wait behind another search
+            waited = (discord.utils.utcnow() - interaction.created_at).total_seconds()
+            games, links_by_id, info = await find_games(
+                limit, rules, status, post if stream else None, max(60.0, min(SEARCH_MAX_SECONDS, 13 * 60 - waited))
+            )
             if not stream and games:
                 await post(games, links_by_id)
         finally:
@@ -2329,7 +2371,7 @@ async def search_command(
         return await status(
             f"No games with a Discord found.\n{_summary(0, rules)}\n"
             f"I saw {info['new_ids']:,} different games in {_fmt_secs(info['seconds'])} and {info['scanned']:,} were read in detail. "
-            "Widen the CCU / visits / age range or drop keywords, then try again."
+            "Widen the CCU / visits / last-updated range or drop keywords, then try again."
         )
     note = _shortfall(len(games), limit, info) if len(games) < limit else ""
     footer = (f"\n-# {info['new_ids']:,} games seen · {info['checked']:,} Discord-checked · "
