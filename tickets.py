@@ -1866,7 +1866,9 @@ async def submit_game(
                 pass
         await db.abort_submission(uid)
         print(f"[tickets] opening ticket for {uid} failed: {e!r}")
-        return await reply("Couldn't open the ticket, so the game was NOT saved. Check my permissions or try again.")
+        traceback.print_exc()
+        why = f"{type(e).__name__}: {e}"[:300].replace("`", "'")
+        return await reply(f"Couldn't open the ticket, so the game was NOT saved. Check my permissions or try again.\n```{why}```")
 
     await db.attach_ticket(uid, ticket.id)  # the game stays blocked for new submissions until the ticket closes
     try:

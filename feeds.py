@@ -895,6 +895,11 @@ async def fetch_game_data(link: str, with_links: bool = False, thumbs: int = 0) 
     _FAST.set(True)  # only commands call this (the feed uses build_game_data_batch), so go to the front of the line
     match = PLACE_RE.search(link)
     if not match:
+        if re.search(r"roblox\.com/share|ro\.blox\.com/", link, re.I):
+            raise GameStatsError(
+                "That's a share link from the Roblox app, which I can't read. Open it in a browser and copy the "
+                "`roblox.com/games/...` link from the address bar."
+            )
         raise GameStatsError("That doesn't look like a valid Roblox game link.")
     place_id = match.group(1)
     key = (place_id, with_links, thumbs)
@@ -1946,6 +1951,7 @@ class _Hunt:
         self.links: dict = {}  # universe id -> links, games that HAVE a Discord
         self.reported: set = set()  # hits already handed to on_found
         self.settled: set = set()  # games whose Discord check is final (none found, or given up on)
+        self.locked: set = set()  # claimed games (claims.py): never shown
         self.seen_ids: set = set()  # every id already considered (read, or skipped on purpose)
         self.tries: dict = {}
         self.budget = _Budget(checks=10**9, deadline=self.deadline)
@@ -1979,7 +1985,13 @@ class _Hunt:
             pass  # a failed progress edit must never stop the hunt
 
     def candidates(self) -> list:
-        return _ranked(self.live.values(), self.rules, self.settled | self.links.keys(), self.rules.get("sort", "ccu"))
+        return _ranked(self.live.values(), self.rules, self.settled | self.links.keys() | self.locked, self.rules.get("sort", "ccu"))
+
+    async def drop_locked(self):
+        """Re-reads the claims (a scout may claim a game while the search runs); hits not shown yet are dropped."""
+        self.locked = await db.locked_uids()
+        for uid in (self.links.keys() & self.locked) - self.reported:
+            del self.links[uid]
 
     # ---- discovery workers (non-stop, restart-proof)
     def start_workers(self):
@@ -2128,6 +2140,7 @@ class _Hunt:
                 self.settled.add(uid)
                 self.stats["no_discord"] += 1
         self.stats["checked"] += len(batch)
+        await self.drop_locked()
         if self.on_found:
             hits = [g for g in batch if g["id"] in self.links and g["id"] not in self.reported]
             hits = hits[: max(0, self.limit - len(self.reported))]
@@ -2182,6 +2195,7 @@ class _Hunt:
                 self.stop = "time"
                 return
             got = await self.absorb() if self.workers else 0
+            await self.drop_locked()
             cands = self.candidates()
             if len(cands) < (self.limit - len(self.links)) * SEARCH_AHEAD:  # not enough to be sure: widen the net
                 if not self.workers:
@@ -2208,6 +2222,8 @@ async def find_games(limit: int, rules: dict, status=None, on_found=None, max_se
     on_found(games, links) is awaited with each batch of hits as they come in (to post them right away)."""
     hunt = _Hunt(limit, rules, status, on_found, max_seconds)
     await hunt.run()
+    if on_found is None:  # sorted search: nothing is posted yet, so check the claims one last time
+        await hunt.drop_locked()
     ranked = _ranked(hunt.live.values(), rules, (), rules.get("sort", "ccu"))
     picked = [g for g in ranked if g["id"] in hunt.links][:limit]
     info = {**hunt.stats, **hunt.report, "scanned": len(hunt.live), "stop": hunt.stop,
@@ -2289,7 +2305,7 @@ async def _send_card(interaction, data: dict, ephemeral: bool, state: dict) -> b
     keywords='(Optional) Name words. "quoted phrase" ok, -word excludes. Example: +1 ragdoll -obby',
     all_keywords="The name must hold ALL the keywords (default: any one of them)",
     sort="Order of the results (default: posted as I find them, best first per batch)",
-    ephemeral="Only you can see the results (default: yes). Set to False to post them for everyone",
+    ephemeral="Only you can see the results (default: no, everyone sees them). Set to True to keep them private",
 )
 @app_commands.choices(sort=[app_commands.Choice(name=v, value=k) for k, v in SORTS.items()])
 @app_commands.checks.cooldown(1, SEARCH_COOLDOWN)
@@ -2303,7 +2319,7 @@ async def search_command(
     keywords: Optional[str] = None,
     all_keywords: bool = False,
     sort: Optional[app_commands.Choice[str]] = None,
-    ephemeral: bool = True,
+    ephemeral: bool = False,
 ):
     try:  # validate before doing any work, so a typo is answered instantly
         rules = {"ccu": parse_range(ccu, "CCU", "1000-1500"), "visits": parse_range(visits, "Visits", "0-1500000")}

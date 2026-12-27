@@ -444,6 +444,16 @@ async def claim_locked(rec: Optional[dict]) -> bool:
     return time.time() - rec["claimed_at"] < CLAIM_LOCK or bool(await gcs_for(rec["uid"], "GC"))  # only a GC keeps it locked
 
 
+async def locked_uids() -> set:
+    """Universe ids nobody can claim right now (DMed in the last CLAIM_LOCK seconds, or marked GC). /search skips them."""
+    rows = await query(
+        "SELECT uid FROM claimed_games WHERE claimed_at > ? "
+        "UNION SELECT uid FROM game_gcs WHERE status = 'GC'",
+        (int(time.time()) - CLAIM_LOCK,),
+    )
+    return {r["uid"] for r in rows}
+
+
 async def find_claims(text: str, limit: int = 25) -> list:
     """Fully claimed games matching a name (or id) for the /mark list, newest claim first, with the statuses
     already marked on them (e.g. 'GC,Denied', or None)."""
