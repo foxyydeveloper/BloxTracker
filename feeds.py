@@ -1448,10 +1448,10 @@ def matches(g: dict, rules: dict, age: float) -> bool:
 
 
 def _ranked(aged, rules: dict, skip=(), sort: str = "ccu") -> list:
-    """Games that fit the rules and aren't in `skip`: highest CCU first (or newest / most visited first)."""
+    """Games that fit the rules and aren't in `skip`: highest CCU first (or recently updated / most visited first)."""
     picks = [(g, age) for g, age in aged if g["id"] not in skip and matches(g, rules, age)]
     if sort == "newest":
-        picks.sort(key=lambda p: p[1])
+        picks.sort(key=lambda p: _updated_at(p[0]) or 0, reverse=True)  # most recently updated first
     elif sort == "visits":
         picks.sort(key=lambda p: p[0].get("visits", 0), reverse=True)
     else:
@@ -1775,7 +1775,7 @@ _RANGE_RE = re.compile(rf"^\s*{_NUM}\s*(?:-|–|—|to)\s*{_NUM}\s*$")
 _MULT = {"": 1, "k": 1_000, "m": 1_000_000}
 BLANK_WORDS = {"null", "none"}  # typed into an optional input they mean "leave it blank"
 _search_lock: Optional[asyncio.Lock] = None  # one hunt at a time, so /search can't flood Roblox
-SORTS = {"ccu": "Most players", "newest": "Newest", "visits": "Most visits"}
+SORTS = {"ccu": "Most players", "newest": "Recently updated", "visits": "Most visits"}
 SEARCH_MODIFIERS = _words("""simulator, tycoon, obby, rng, anime, tower defense, pet, battlegrounds, clicker, idle, brainrot, [new],
     new, update, beta, 2026, 2027, free, roleplay, survival, horror, shooter, fighting, adventure, rpg, defense, factory,
     farm, world, legends, wars, simulator 2, tycoon 2""")
