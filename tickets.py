@@ -55,6 +55,7 @@ MAX_FILES_PER_MESSAGE = 10  # Discord's limit
 SEPARATOR_WIDTH = 120  # neon divider between joined /log images
 START_TIMEOUT, IDLE_TIMEOUT, TOTAL_COLLECT_SECONDS = 120, 60, 600  # /log: first upload, between uploads, hard cap (token dies at 15 min)
 FINISH_WORDS = {"skip", "done"}
+PROOF_TIMEOUT = 180  # /submit-game without an attached proof: how long to wait for the screenshot message
 
 
 def safe_ext(filename: str, default: str = ".png") -> str:
@@ -1780,12 +1781,26 @@ async def _on_channel_delete(channel):
 # ============================================================ COMMANDS
 
 
+async def wait_for_proof(interaction: discord.Interaction) -> Optional[discord.Attachment]:
+    """The first image the scout sends in this channel, or None (they typed cancel, or took too long)."""
+    def check(m: discord.Message) -> bool:
+        if m.author.id != interaction.user.id or m.channel.id != interaction.channel_id:
+            return False
+        return m.content.strip().lower() == "cancel" or any(is_image(a) for a in m.attachments)
+
+    try:
+        msg = await interaction.client.wait_for("message", check=check, timeout=PROOF_TIMEOUT)
+    except asyncio.TimeoutError:
+        return None
+    return next((a for a in msg.attachments if is_image(a)), None)
+
+
 @app_commands.command(name="submit-game", description="Submit a game you scouted")
 @app_commands.describe(
     link="Roblox game link",
     owner_id="The game owner's DISCORD user ID (17-20 digits; an @mention or discord.com/users/ link also works)",
     deal_type="What the owner is offering",
-    proof="Screenshot proof of the stats",
+    proof="Screenshot of the stats. On phone, leave this out: I'll ask you to send it as a normal message",
     price_usd="Only for '$[Y] for X%': the price Y in USD",
     percent="Only for '$[Y] for X%': the percentage X",
 )
@@ -1797,7 +1812,7 @@ async def submit_game(
     link: str,
     owner_id: str,
     deal_type: app_commands.Choice[str],
-    proof: discord.Attachment,
+    proof: Optional[discord.Attachment] = None,
     price_usd: Optional[app_commands.Range[int, 1, 100_000_000]] = None,
     percent: Optional[app_commands.Range[int, 1, 100]] = None,
 ):
@@ -1809,7 +1824,7 @@ async def submit_game(
     # cheap input checks first
     if (owner_dc := parse_discord_id(owner_id)) is None:
         return await reply(discord_id_problem(owner_id))
-    if not is_image(proof):
+    if proof is not None and not is_image(proof):
         return await reply("The proof must be an image (png, jpg, gif or webp).")
     key = deal_type.value
     if key == "revenue_share" and (price_usd is None or percent is None):
@@ -1838,6 +1853,12 @@ async def submit_game(
     }
     if open_ticket := find_ticket(interaction.guild, uid):
         return await reply(f"⚠️ This game already has an open ticket: {open_ticket.mention}")
+    if proof is None:
+        await reply(f"📸 Now send your proof screenshot as a normal message in this channel (within {PROOF_TIMEOUT // 60} minutes), "
+                    "or type `cancel`.")
+        if (proof := await wait_for_proof(interaction)) is None:
+            return await reply("No screenshot, so the game was NOT submitted. Run `/submit-game` again when you're ready.")
+        rec["submitted_at"] = int(time.time())  # the wait must not count against the new submission
     existing = await db.begin_submission(rec)  # one atomic write: two scouts at once can't both get through
     if existing and existing["channel_id"] and existing["closed_at"] is None:
         try:  # the ticket was deleted while the bot missed it: it is not open any more, so the game is free
