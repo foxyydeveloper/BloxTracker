@@ -81,6 +81,7 @@ SEND_DELAY = 0.3  # seconds between result cards
 
 # --- /watch
 WATCH_INTERVAL = 15 * 60  # CCU is sampled at :00 :15 :30 :45 (and alarms checked)
+SAMPLE_BATCH = 1000  # games read and saved together by the sampler
 SAMPLE_REUSE_SECONDS = 120  # a CCU read this recently is saved as the sample instead of asking Roblox again
 MAX_WATCHES = 300  # games ONE person can watch
 MAX_ALARMS_PER_USER = 10
@@ -237,6 +238,31 @@ UPDATE_KEYWORDS = _words("""
     new map, new pets, new codes""")
 SEARCH_KEYWORDS = list(dict.fromkeys(SEARCH_KEYWORDS + TITLE_KEYWORDS + UPDATE_KEYWORDS))
 PRIORITY_KEYWORDS = list(dict.fromkeys(PRIORITY_KEYWORDS + UPDATE_KEYWORDS))
+
+
+# Built-in combinations ("dragon tycoon", "pizza obby", ...): every word above paired with the common title formats,
+# filling the total up to KEYWORD_TOTAL. Rotated on their own, like the sweep, so the real words keep their turns.
+KEYWORD_TOTAL = 46_000
+_FORMATS = _words("""simulator, tycoon, obby, rng, defense, survival, roleplay, battlegrounds, clicker, incremental, horror,
+    story, adventure, escape, race, fight, legends, wars, world, tower, evolution, merge, anime, game, update, idle,
+    battle, quest, rush, clash, hunt, factory, empire, island, city, run, parkour, arena, training, life""")
+
+
+def _combo_keywords() -> list:
+    single = set(PRIORITY_KEYWORDS) | set(SEARCH_KEYWORDS) | set(SWEEP_KEYWORDS)
+    bases = [w for w in dict.fromkeys(SEARCH_KEYWORDS + PRIORITY_KEYWORDS) if len(w) >= 3]
+    out: dict = {}
+    for fmt in _FORMATS:
+        for base in bases:
+            if len(single) + len(out) >= KEYWORD_TOTAL:
+                return list(out)
+            combo = f"{base} {fmt}"
+            if fmt not in base.split() and combo not in single:
+                out[combo] = None
+    return list(out)
+
+
+COMBO_KEYWORDS = _combo_keywords()
 
 
 _STOP_WORDS = frozenset("the and for with from you your our all new game games roblox official 2026 2027 2025 beta alpha update".split())
@@ -1123,6 +1149,7 @@ class _Rotation:
 
 _variants, _priority, _general = _Rotation(CHART_VARIANTS), _Rotation(PRIORITY_KEYWORDS), _Rotation(SEARCH_KEYWORDS)
 _sweep = _Rotation(SWEEP_KEYWORDS)
+_combo = _Rotation(COMBO_KEYWORDS)
 _search_turn = itertools.count()
 _dead_variants: set = set()
 _sort_cache: dict = {}  # (device, country) -> (monotonic time, [sort ids])
@@ -1267,6 +1294,8 @@ async def _search_worker(deadline: float, session_id: str, found: list, report: 
                 kw = learned
             elif turn % 5 == 4:
                 kw = _sweep.next()
+            elif turn % 5 == 1:
+                kw = _combo.next()
             else:
                 kw = _priority.next() if turn % 3 == 0 else (f"{_general.next()} {_general.next()}" if turn % 4 == 1 else _general.next())
         ids, failed = await _read_pages(f"{SEARCH_URL}?searchQuery={quote(kw)}&sessionId={session_id}&pageType=all", f"search:{kw}", "search", pages)
@@ -1888,7 +1917,8 @@ def _hunt_plan(keywords: tuple, mined: list, recent: bool = False):
         return
     tagged = [f"{w} {t}" for w in TITLE_KEYWORDS[:60] for t in ("update", "upd", "christmas", "new")]
     lanes = [list(mined[:200]), list(TITLE_KEYWORDS), rnd.sample(PRIORITY_KEYWORDS, len(PRIORITY_KEYWORDS)),
-             rnd.sample(SEARCH_KEYWORDS, len(SEARCH_KEYWORDS)), rnd.sample(SWEEP_KEYWORDS, len(SWEEP_KEYWORDS))]
+             rnd.sample(SEARCH_KEYWORDS, len(SEARCH_KEYWORDS)), rnd.sample(SWEEP_KEYWORDS, len(SWEEP_KEYWORDS)),
+             rnd.sample(COMBO_KEYWORDS, len(COMBO_KEYWORDS))]
     if recent:
         lanes[1:1] = [list(UPDATE_KEYWORDS), rnd.sample(tagged, len(tagged))]
     iters = [iter(lane) for lane in lanes]
@@ -2426,19 +2456,41 @@ def _chunks(lines: list, limit: int = 1900) -> list:
 
 async def sample_watched(bot, slot: int):
     """Saves the CCU of every watched game at `slot` (the exact :00 :15 :30 :45 mark, even if the fetch takes a while),
-    then fires any alarm whose condition is met."""
+    then fires any alarm whose condition is met. Saved batch by batch, games people watch first, so graphs and alarms
+    don't wait for the whole list."""
     rows = await db.watches()
     if not rows:
         return
+    started = time.monotonic()
+    token = _HUNT.set(True)  # this task only: the sampler's requests go ahead of the background feed scan's
+    # people's games first; the auto-tracked rest shuffled, so a slow round never leaves out the same ones every time
+    rows.sort(key=lambda w: (w["added_by"] == 0, random.random()))
     # games the feed or /search read moments ago don't need asking again
     fresh = await db.recent_ccu(int(time.time()) - SAMPLE_REUSE_SECONDS)
-    ids = [w["uid"] for w in rows if w["uid"] not in fresh]
-    # the default budget (200 requests = 10,000 games) would silently skip the newest games once more are tracked
-    games = await fetch_game_details(ids, budget=len(ids) // DETAILS_CHUNK + 25)
-    ccu = {w["uid"]: fresh[w["uid"]] for w in rows if w["uid"] in fresh}
-    ccu.update({g["id"]: g.get("playing", 0) for g in games})
-    await db.add_samples([(uid, slot, c) for uid, c in ccu.items()])
-    await _fire_alarms(bot, ccu)
+    games: list = []
+    saved: set = set()
+
+    async def save(ccu: dict):
+        if ccu:
+            await db.add_samples([(uid, slot, c) for uid, c in ccu.items()])
+            saved.update(ccu)
+            await _fire_alarms(bot, ccu)
+
+    async def read(ids: list):
+        # stop in time for the next mark (the batches already saved are kept)
+        for i in range(0, len(ids), SAMPLE_BATCH):
+            if time.time() > slot + WATCH_INTERVAL - 60:
+                return
+            part = ids[i : i + SAMPLE_BATCH]
+            got = await fetch_game_details(part, budget=len(part) // DETAILS_CHUNK + 5)
+            games.extend(got)
+            await save({g["id"]: g.get("playing", 0) for g in got})
+
+    await save({w["uid"]: fresh[w["uid"]] for w in rows if w["uid"] in fresh})
+    await read([w["uid"] for w in rows if w["uid"] not in fresh])
+    await read([w["uid"] for w in rows if w["uid"] not in saved])  # one retry for batches Roblox refused
+    print(f"[ccu] saved {len(saved):,} of {len(rows):,} tracked games in {time.monotonic() - started:.0f}s")
+    _HUNT.reset(token)  # the feed pass started below runs at normal priority
     _start_tracked_feed(bot, games)
 
 
