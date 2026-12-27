@@ -2301,9 +2301,8 @@ async def _send_card(interaction, data: dict, ephemeral: bool, state: dict) -> b
     limit=f"How many games (max {MAX_LIMIT}). I keep searching until I have them all",
     ccu="Players right now, as a range. Example: 1000-1500",
     visits="Total visits, as a range. Example: 0-1500000",
-    last_updated="(Optional) Days since the last update, as a range. Example: 0-7 (type null to leave blank)",
+    last_updated="Days since the last update, as a range. Example: 0-7",
     keywords='(Optional) Name words. "quoted phrase" ok, -word excludes. Example: +1 ragdoll -obby',
-    all_keywords="The name must hold ALL the keywords (default: any one of them)",
     sort="Order of the results (default: posted as I find them, best first per batch)",
     ephemeral="Only you can see the results (default: no, everyone sees them). Set to True to keep them private",
 )
@@ -2315,20 +2314,17 @@ async def search_command(
     limit: app_commands.Range[int, 1, MAX_LIMIT],
     ccu: str,
     visits: str,
-    last_updated: Optional[str] = None,
+    last_updated: str,
     keywords: Optional[str] = None,
-    all_keywords: bool = False,
     sort: Optional[app_commands.Choice[str]] = None,
     ephemeral: bool = False,
 ):
     try:  # validate before doing any work, so a typo is answered instantly
-        rules = {"ccu": parse_range(ccu, "CCU", "1000-1500"), "visits": parse_range(visits, "Visits", "0-1500000")}
-        if not is_blank(last_updated):
-            rules["updated"] = parse_range(last_updated, "Last updated", "0-7")
+        rules = {"ccu": parse_range(ccu, "CCU", "1000-1500"), "visits": parse_range(visits, "Visits", "0-1500000"),
+                 "updated": parse_range(last_updated, "Last updated", "0-7")}
         include, exclude = parse_search_terms(keywords)
         if include:
             rules["keywords"] = include
-            rules["all_keywords"] = bool(all_keywords)
         if exclude:
             rules["exclude"] = exclude
         if sort is not None and sort.value in SORTS:
