@@ -44,7 +44,7 @@ TRANSCRIPT_CHANNEL_ID = 0  # optional: force one specific channel
 CLOSE_REASON = "Submission closed"
 DEAL_LABELS = {
     "full_sale": "Selling full game",
-    "revenue_share": "$[Y] for X%",
+    "revenue_share": "Selling a % share",
     "liveops": "LiveOPS Partnership",
     "open": "Open to all offers",
 }
@@ -55,7 +55,6 @@ MAX_FILES_PER_MESSAGE = 10  # Discord's limit
 SEPARATOR_WIDTH = 120  # neon divider between joined /log images
 START_TIMEOUT, IDLE_TIMEOUT, TOTAL_COLLECT_SECONDS = 120, 60, 600  # /log: first upload, between uploads, hard cap (token dies at 15 min)
 FINISH_WORDS = {"skip", "done"}
-PROOF_TIMEOUT = 180  # /submit-game without an attached proof: how long to wait for the screenshot message
 
 
 def safe_ext(filename: str, default: str = ".png") -> str:
@@ -1421,10 +1420,6 @@ DISCORD_EPOCH_MS = 1_420_070_400_000  # Discord ids are snowflakes: the first 42
 ID_DIGITS = (17, 20)
 
 
-def deal_text(key: str, price: Optional[int], percent: Optional[int]) -> str:
-    return f"${price:,} for {percent}%" if key == "revenue_share" else DEAL_LABELS[key]
-
-
 def parse_discord_id(text: str) -> Optional[int]:
     """A Discord user id (17-20 digits), a <@mention> or a discord.com/users/ link -> the id. It must also decode
     to a date between 2015 and now, so random numbers fail."""
@@ -1599,8 +1594,8 @@ class ConfirmClose(discord.ui.View):
 class SubmissionView(GameView):
     """The normal game card with a submission header on top: Game link | Creator Dashboard | Owner Discord | Close."""
 
-    def __init__(self, data: dict, proof_name: str, rec: dict):
-        super().__init__(data, [], detailed=True)  # the proof lives in the top container
+    def __init__(self, data: dict, rec: dict):
+        super().__init__(data, [], detailed=True)
         uid = rec["uid"]
         link = lambda label, url, emoji: discord.ui.Button(style=discord.ButtonStyle.link, label=label, url=url, emoji=get_emoji(emoji))
         row = [
@@ -1617,7 +1612,6 @@ class SubmissionView(GameView):
         top = discord.ui.Container(
             discord.ui.TextDisplay(f"## 📥 {discord.utils.escape_markdown(rec['name'])}\n-# New game submission"),
             discord.ui.TextDisplay("\n".join([f"**Scout:** <@{rec['scout_id']}>", owner, f"**Deal:** {rec['deal']}", f"**Submitted:** <t:{rec['submitted_at']}:R>"])),
-            discord.ui.MediaGallery(discord.MediaGalleryItem(f"attachment://{proof_name}", description="Proof")),
             discord.ui.Separator(spacing=discord.SeparatorSpacing.small),
             discord.ui.ActionRow(*row),
             accent_colour=discord.Colour(0x5865F2),
@@ -1781,28 +1775,11 @@ async def _on_channel_delete(channel):
 # ============================================================ COMMANDS
 
 
-async def wait_for_proof(interaction: discord.Interaction) -> Optional[discord.Attachment]:
-    """The first image the scout sends in this channel, or None (they typed cancel, or took too long)."""
-    def check(m: discord.Message) -> bool:
-        if m.author.id != interaction.user.id or m.channel.id != interaction.channel_id:
-            return False
-        return m.content.strip().lower() == "cancel" or any(is_image(a) for a in m.attachments)
-
-    try:
-        msg = await interaction.client.wait_for("message", check=check, timeout=PROOF_TIMEOUT)
-    except asyncio.TimeoutError:
-        return None
-    return next((a for a in msg.attachments if is_image(a)), None)
-
-
 @app_commands.command(name="submit-game", description="Submit a game you scouted")
 @app_commands.describe(
     link="Roblox game link",
     owner_id="The game owner's DISCORD user ID (17-20 digits; an @mention or discord.com/users/ link also works)",
     deal_type="What the owner is offering",
-    proof="Screenshot of the stats. On phone, leave this out: I'll ask you to send it as a normal message",
-    price_usd="Only for '$[Y] for X%': the price Y in USD",
-    percent="Only for '$[Y] for X%': the percentage X",
 )
 @app_commands.choices(deal_type=[app_commands.Choice(name=label, value=key) for key, label in DEAL_LABELS.items()])
 @app_commands.guild_only()
@@ -1812,9 +1789,6 @@ async def submit_game(
     link: str,
     owner_id: str,
     deal_type: app_commands.Choice[str],
-    proof: Optional[discord.Attachment] = None,
-    price_usd: Optional[app_commands.Range[int, 1, 100_000_000]] = None,
-    percent: Optional[app_commands.Range[int, 1, 100]] = None,
 ):
     await interaction.response.defer(ephemeral=True)
 
@@ -1824,14 +1798,6 @@ async def submit_game(
     # cheap input checks first
     if (owner_dc := parse_discord_id(owner_id)) is None:
         return await reply(discord_id_problem(owner_id))
-    if proof is not None and not is_image(proof):
-        return await reply("The proof must be an image (png, jpg, gif or webp).")
-    key = deal_type.value
-    if key == "revenue_share" and (price_usd is None or percent is None):
-        return await reply("For **$[Y] for X%** you must also fill in `price_usd` and `percent`.")
-    if key != "revenue_share" and (price_usd is not None or percent is not None):
-        return await reply("`price_usd` and `percent` are only for the **$[Y] for X%** deal type.")
-
     try:
         data = await fetch_game_data(link, with_links=True, thumbs=THUMBNAILS)
     except GameStatsError as e:
@@ -1848,17 +1814,11 @@ async def submit_game(
     uid = int(data["universe_id"])
     rec = {
         "uid": uid, "name": game["name"], "place_id": int(game["rootPlaceId"]), "owner_id": roblox_id,
-        "owner_name": roblox_name, "owner_discord_id": owner_dc, "deal": deal_text(key, price_usd, percent),
+        "owner_name": roblox_name, "owner_discord_id": owner_dc, "deal": DEAL_LABELS[deal_type.value],
         "scout_id": interaction.user.id, "submitted_at": int(time.time()),
     }
     if open_ticket := find_ticket(interaction.guild, uid):
         return await reply(f"⚠️ This game already has an open ticket: {open_ticket.mention}")
-    if proof is None:
-        await reply(f"📸 Now send your proof screenshot as a normal message in this channel (within {PROOF_TIMEOUT // 60} minutes), "
-                    "or type `cancel`.")
-        if (proof := await wait_for_proof(interaction)) is None:
-            return await reply("No screenshot, so the game was NOT submitted. Run `/submit-game` again when you're ready.")
-        rec["submitted_at"] = int(time.time())  # the wait must not count against the new submission
     existing = await db.begin_submission(rec)  # one atomic write: two scouts at once can't both get through
     if existing and existing["channel_id"] and existing["closed_at"] is None:
         try:  # the ticket was deleted while the bot missed it: it is not open any more, so the game is free
@@ -1875,9 +1835,8 @@ async def submit_game(
     ticket = None  # open the ticket and post the card; if anything fails, undo everything
     try:
         ticket = await create_ticket(interaction, uid, game["name"])
-        proof_file = await proof.to_file(filename=f"proof{safe_ext(proof.filename)}")
-        view = SubmissionView(data, proof_file.filename, rec)
-        message = await ticket.send(view=view, files=[proof_file], allowed_mentions=discord.AllowedMentions.none())
+        view = SubmissionView(data, rec)
+        message = await ticket.send(view=view, allowed_mentions=discord.AllowedMentions.none())
         view.stop()  # the Close button is handled by the DynamicItem, so the view needn't stay in memory
     except Exception as e:
         if ticket:
