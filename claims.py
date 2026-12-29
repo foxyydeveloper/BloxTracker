@@ -163,7 +163,7 @@ async def _handle_claim_message(bot, message: discord.Message):
 # ============================================================ /mark (Executives): GC + studio
 
 
-def _clean_studio(text: str) -> str:
+def clean_studio(text: str) -> str:
     text = " ".join((text or "").split())[:60]
     return next((s for s in KNOWN_STUDIOS if s.casefold() == text.casefold()), text)
 
@@ -203,7 +203,7 @@ async def mark_command(interaction: discord.Interaction, game: str, status: app_
     if rec is None:
         return await reply("I couldn't find that claimed game. Pick it from the list, or paste its Roblox link (only claimed games can be marked).")
     label = status.value if status.value in STATUSES else "GC"
-    studio = _clean_studio(studio)  # "" when left empty
+    studio = clean_studio(studio)  # "" when left empty
     with_studio = f" with **{_esc(studio)}**" if studio else ""
     if not await db.add_gc(rec["uid"], studio, interaction.user.id, label):
         return await reply(f"**{_esc(rec['name'])}** is already marked as **{label}**{with_studio}.")

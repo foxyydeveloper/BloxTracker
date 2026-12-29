@@ -13,6 +13,9 @@ mirrored in memory and written through, so drawing a card or running a scan neve
     claimed_games  the claim system: the latest claim of each game (card link, scout, time)
     dm_log         every "marked as DMed" ever made: game link, scout id, time
     game_gcs       /mark: one row per mark (status GC / Denied / Deal done, studio optional; a game can have several)
+    receipts       /add-receipt: payments owed to a scout (pending / paid / cancelled)
+    invoices       /invoice: proof of every payment made (holds names and emails: keep bot.db private)
+    gc_invites     /gc-invite: every group chat invite sent, to whom and for which studio
 
 Nothing in here imports discord or roblox code, so every other module can import it freely.
 To move to MySQL/Postgres later, only this file has to change.
@@ -112,6 +115,20 @@ CREATE TABLE IF NOT EXISTS game_gcs (
     status TEXT NOT NULL DEFAULT 'GC' COLLATE NOCASE,
     marked_by INTEGER NOT NULL, marked_at INTEGER NOT NULL, UNIQUE(uid, studio, status));
 CREATE INDEX IF NOT EXISTS game_gcs_at ON game_gcs(marked_at);
+CREATE TABLE IF NOT EXISTS receipts (
+    id INTEGER PRIMARY KEY AUTOINCREMENT, user_id INTEGER NOT NULL, user_name TEXT NOT NULL,
+    amount INTEGER NOT NULL, currency TEXT NOT NULL, note TEXT, status TEXT NOT NULL DEFAULT 'pending',
+    added_by INTEGER NOT NULL, added_at INTEGER NOT NULL, closed_by INTEGER, closed_at INTEGER);
+CREATE INDEX IF NOT EXISTS receipts_user ON receipts(user_id, status);
+CREATE TABLE IF NOT EXISTS invoices (
+    id INTEGER PRIMARY KEY AUTOINCREMENT, user_id INTEGER NOT NULL, user_name TEXT NOT NULL,
+    amount INTEGER NOT NULL, currency TEXT NOT NULL, mode TEXT NOT NULL, email TEXT NOT NULL, real_name TEXT NOT NULL,
+    note TEXT, receipt_id INTEGER, issued_by INTEGER NOT NULL, issued_at INTEGER NOT NULL);
+CREATE TABLE IF NOT EXISTS gc_invites (
+    id INTEGER PRIMARY KEY AUTOINCREMENT, user_id INTEGER NOT NULL, user_name TEXT NOT NULL, studio TEXT NOT NULL,
+    invite_url TEXT NOT NULL, game_uid INTEGER, game_name TEXT, delivered INTEGER NOT NULL DEFAULT 0,
+    sent_by INTEGER NOT NULL, sent_at INTEGER NOT NULL);
+CREATE INDEX IF NOT EXISTS gc_invites_user ON gc_invites(user_id);
 """
 
 # ------------------------------------------------------------------ connection
@@ -493,6 +510,82 @@ async def gcs_between(start: int, end: int) -> list:
         "ORDER BY g.marked_at, g.id",
         (start, end),
     )
+
+
+# ------------------------------------------------------------------ payments (/add-receipt, /invoice)
+# Amounts are whole numbers of the smallest unit (cents / paise / hundredths of a Robux), so sums never drift.
+
+
+def _insert(c, table: str, row: dict) -> int:
+    """`table` and the column names always come from this file, never from a user."""
+    return c.execute(f"INSERT INTO {table} ({', '.join(row)}) VALUES ({', '.join('?' * len(row))})", list(row.values())).lastrowid
+
+
+def _filters(**equals) -> tuple:
+    """(" WHERE a = ? AND ...", values) for the filters that are not None."""
+    used = {column: value for column, value in equals.items() if value is not None}
+    return (" WHERE " + " AND ".join(f"{column} = ?" for column in used) if used else ""), list(used.values())
+
+
+async def add_receipt(row: dict) -> int:
+    return await transact(lambda c: _insert(c, "receipts", row))
+
+
+async def receipts(user_id: Optional[int] = None, status: Optional[str] = None, limit: int = 15) -> list:
+    """Newest first."""
+    where, args = _filters(user_id=user_id, status=status)
+    return await query(f"SELECT * FROM receipts{where} ORDER BY id DESC LIMIT ?", args + [limit])
+
+
+async def receipt_totals(user_id: Optional[int] = None, status: Optional[str] = None) -> list:
+    """[{currency, amount, n}] over every matching receipt."""
+    where, args = _filters(user_id=user_id, status=status)
+    return await query(f"SELECT currency, SUM(amount) AS amount, COUNT(*) AS n FROM receipts{where} GROUP BY currency", args)
+
+
+async def close_receipt(receipt_id: int, status: str, by: int) -> bool:
+    """Marks a PENDING receipt as paid / cancelled. False if it doesn't exist or was already closed."""
+    return bool(await execute(
+        "UPDATE receipts SET status = ?, closed_by = ?, closed_at = ? WHERE id = ? AND status = 'pending'",
+        (status, by, int(time.time()), receipt_id),
+    ))
+
+
+async def add_invoice(row: dict) -> Optional[int]:
+    """Saves an invoice -> its number. With row['receipt_id'] the receipt is marked paid in the same transaction;
+    None (nothing saved) if that receipt isn't pending for this person with this exact amount and currency."""
+    def work(c):
+        if row.get("receipt_id") is not None and not c.execute(
+            "UPDATE receipts SET status = 'paid', closed_by = ?, closed_at = ? "
+            "WHERE id = ? AND status = 'pending' AND user_id = ? AND amount = ? AND currency = ?",
+            (row["issued_by"], row["issued_at"], row["receipt_id"], row["user_id"], row["amount"], row["currency"]),
+        ).rowcount:
+            return None
+        return _insert(c, "invoices", row)
+
+    return await transact(work)
+
+
+# ------------------------------------------------------------------ /gc-invite
+
+
+async def add_gc_invite(row: dict) -> int:
+    return await transact(lambda c: _insert(c, "gc_invites", row))
+
+
+async def mark_gc_delivered(invite_id: int):
+    await execute("UPDATE gc_invites SET delivered = 1 WHERE id = ?", (invite_id,))
+
+
+async def gc_invites(user_id: Optional[int] = None, studio: Optional[str] = None, limit: int = 15) -> tuple:
+    """-> (newest matching invites, how many match in total). The studio is matched ignoring capitals."""
+    where, args = _filters(user_id=user_id)
+    if studio:
+        where += (" AND " if where else " WHERE ") + "studio = ? COLLATE NOCASE"
+        args.append(studio)
+    rows = await query(f"SELECT * FROM gc_invites{where} ORDER BY id DESC LIMIT ?", args + [limit])
+    total = (await query(f"SELECT COUNT(*) AS n FROM gc_invites{where}", args))[0]["n"]
+    return rows, total
 
 
 # ------------------------------------------------------------------ Discord link cache (memory + flush)

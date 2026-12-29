@@ -7,6 +7,8 @@
     lists.py     /top and /games: ranked lists of tracked games (growth, CCU, visits, age) with paged embeds
     claims.py    claim system (game link -> card, marked DMed), /mark (Executives mark GCs), daily GC claim logs
     tickets.py   /submit-game /remove-game /transcript /log and the transcript renderer
+    payments.py  /add-receipt /receipts /settle-receipt /invoice
+    gc_tracker.py  /gc-invite /gc-list
 """
 
 import asyncio
@@ -20,8 +22,10 @@ from discord.ext import commands
 import claims
 import database as db
 import feeds
+import gc_tracker
 import graphs
 import lists
+import payments
 import tickets
 
 
@@ -35,15 +39,18 @@ async def _lag_watchdog():
             print(f"[lag] the bot was frozen for {lag:.1f}s (buttons pressed now would fail)")
 
 
+EXECUTIVE_COMMANDS = {"mark", *payments.COMMANDS, *gc_tracker.COMMANDS}
+
+
 class RoleLockedTree(app_commands.CommandTree):
     """Every slash command goes through this check: only inside GUILD_ID, and only for the scout role (and the admin).
-    The one exception: Executives may use /mark (they don't need the scout role for it)."""
+    The one exception: Executives may use EXECUTIVE_COMMANDS without having the scout role."""
 
     async def interaction_check(self, interaction: discord.Interaction) -> bool:
         if interaction.guild_id != feeds.GUILD_ID:
             raise app_commands.CheckFailure("This bot only works in its own server.")
         allowed = feeds.is_scout(interaction.user) or (
-            interaction.command is not None and interaction.command.name == "mark" and claims.is_executive(interaction.user)
+            interaction.command is not None and interaction.command.name in EXECUTIVE_COMMANDS and claims.is_executive(interaction.user)
         )
         if not allowed:
             raise app_commands.CheckFailure("Only members with the scout role can use this bot.")
@@ -108,6 +115,8 @@ tickets.register(bot)
 graphs.register(bot)
 lists.register(bot)
 claims.register(bot)
+payments.register(bot)
+gc_tracker.register(bot)
 
 
 @bot.tree.error
