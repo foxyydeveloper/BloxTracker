@@ -2,8 +2,8 @@
 
     DMED       A claim marks the game as DMed (game link, scout id and time are saved). It locks the game for
                72 hours, then anyone can claim it again. A game marked GC stays locked.
-    CLAIM      A scout posts a Roblox game link in CLAIM_INPUT_CHANNEL_ID. The bot posts the game card in
-               CLAIMS_CHANNEL_ID and saves the game link, scout id and time. No thread, owner ID or screenshot.
+    CLAIM      A scout posts a Roblox game link in CLAIM_INPUT_CHANNEL_ID. The bot posts the game card (with the
+               outreach prompt and game link) in CLAIMS_CHANNEL_ID and saves the game link, scout id and time. No thread, owner ID or screenshot.
                While a game is locked, a scout posting it is told who DMed it and when it opens again.
     /stats     shows "Status: DMed / Unclaimed" (see feeds.py, it reads the claim from the database).
     /mark      Executives only. Marks a claimed game as GC / Denied / Deal done, with an optional typed studio name.
@@ -136,7 +136,8 @@ async def _do_claim(bot, message: discord.Message, place_id: str):
         if channel is None or not hasattr(channel, "send"):
             raise RuntimeError(f"claims channel {CLAIMS_CHANNEL_ID} not found")
         status = f"DMed by <@{author.id}> <t:{rec['claimed_at']}:f>"
-        card = await channel.send(view=GameView(data, status=status), allowed_mentions=NO_MENTIONS)
+        view = GameView(data, status=status, prompt=feeds.PROMPT)  # the card ends with the outreach message and game link
+        card = await channel.send(view=view, allowed_mentions=NO_MENTIONS)
         await db.attach_claim_card(uid, channel.id, card.id, card.jump_url)
     except Exception as e:
         print(f"[claims] claiming {uid} failed: {e!r}")
