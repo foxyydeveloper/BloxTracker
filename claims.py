@@ -81,7 +81,29 @@ async def _already_claimed_text(rec: dict) -> str:
     return f"⚠️ **{_esc(rec['name'])}** was already DMed by <@{rec['scout_id']}> <t:{rec['claimed_at']}:R>{where}\n{opens}"
 
 
+_place_locks: dict = {}  # place id -> [lock, users]: whoever posted first is served first, even while waiting on Roblox
+
+
 async def _claim_game(bot, message: discord.Message, place_id: str):
+    async def notify(seconds: float):
+        await message.reply(
+            "⏳ Roblox is rate limiting me. I'll keep retrying, no need to send the link again.",
+            mention_author=False, allowed_mentions=NO_MENTIONS,
+        )
+
+    entry = _place_locks.setdefault(place_id, [asyncio.Lock(), 0])
+    entry[1] += 1
+    try:
+        async with entry[0]:
+            with feeds.patient(feeds.CLAIM_PATIENCE, notify):
+                await _do_claim(bot, message, place_id)
+    finally:
+        entry[1] -= 1
+        if not entry[1]:  # nobody else is waiting: don't keep a lock for every link ever posted
+            _place_locks.pop(place_id, None)
+
+
+async def _do_claim(bot, message: discord.Message, place_id: str):
     author = message.author
 
     async def reply(text: str):
@@ -150,7 +172,7 @@ async def _find_claim(text: str) -> Optional[dict]:
     """A finished claim from what /mark was given: an id from the list, a Roblox link or a name."""
     text = text.strip()
     rec = None
-    if text.isdigit() and len(text) <= 18:
+    if text.isdecimal() and len(text) <= 18:
         rec = await db.claim(int(text))
     elif m := PLACE_RE.search(text):
         rec = await db.claim_by_place(int(m.group(1)))

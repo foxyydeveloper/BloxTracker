@@ -12,9 +12,12 @@ Layout of this file
 
 Rate limits: every Roblox API has its own adaptive speed limit (halves on a 429, creeps up while all is
 well) and a 429 pauses that whole API, so one limit hit can't snowball. Scans are time boxed.
+Patience: anything someone (or the sampler / feed) is waiting on keeps retrying through rate limits and
+Roblox outages until it succeeds or its deadline passes (see "patience" below).
 """
 
 import asyncio
+import contextlib
 import contextvars
 import itertools
 import math
@@ -88,6 +91,13 @@ MAX_ALARMS_PER_USER = 10
 MAX_REMINDERS_PER_USER = 25
 MAX_REMIND_HOURS = 720  # 30 days
 REMIND_POLL = 15  # seconds between checks for due reminders
+
+# --- patience: how long to keep retrying while Roblox rate limits or errors
+COMMAND_PATIENCE = 13 * 60  # slash commands (Discord stops accepting replies after 15 minutes)
+CLAIM_PATIENCE = 60 * 60  # claim links posted in the channel (no Discord time limit)
+FEED_PATIENCE = 2 * 60  # one step of a feed scan
+OPTIONAL_PATIENCE = 90  # votes / icons / screenshots: after this the card is sent without them
+ERROR_RETRIES = 6  # timeouts and Roblox 5xx errors are retried this many times (rate limits: until the deadline)
 
 # --- feed scanning
 SCAN_GAP_SECONDS = 1  # pause between scans
@@ -396,7 +406,9 @@ class GameStatsError(Exception):
 
 
 class RateLimited(GameStatsError):
-    pass
+    def __init__(self, message: str, wait: float = 0.0):
+        super().__init__(message)
+        self.wait = wait  # seconds Roblox asked for
 
 
 class TTLCache:
@@ -446,7 +458,7 @@ class _Gate:
 
     def __init__(self, start: float, floor: float, ceiling: float):
         self.rate, self.floor, self.ceiling, self.safe = start, floor, ceiling, ceiling
-        self._next = self._blocked_until = self._last_cut = self._hunt_next = 0.0
+        self._next = self._blocked_until = self._last_cut = self._hunt_next = self._fast_next = 0.0
         self._streak = 0
 
     def penalty(self) -> float:
@@ -467,10 +479,18 @@ class _Gate:
                 if time.monotonic() >= self._blocked_until:
                     return
         if _FAST.get():  # a person is waiting on this: skip the line the background scans build up
-            while (now := time.monotonic()) < self._blocked_until:
-                await asyncio.sleep(self._blocked_until - now)
-            self._next = max(self._next, now) + 1 / self.rate  # still counts toward the speed limit
-            return
+            while True:
+                now = time.monotonic()
+                if now < self._blocked_until:
+                    await asyncio.sleep(self._blocked_until - now)
+                    continue
+                start = max(now, self._fast_next)  # spaced, or everyone waiting would fire at once after a pause
+                self._fast_next = start + 1 / self.rate
+                self._next = max(self._next, start) + 1 / self.rate  # still counts toward the speed limit
+                if start > now:
+                    await asyncio.sleep(start - now)
+                if time.monotonic() >= self._blocked_until:
+                    return
         while True:
             now = time.monotonic()
             if now < self._blocked_until:
@@ -546,15 +566,111 @@ def _retry_after(resp) -> float:
     return wait + random.uniform(0, 1)  # jitter, so waiting requests don't all wake together
 
 
+# ---- patience: wait out rate limits instead of failing
+
+
+class Patience:
+    """How long the current job may keep retrying. notify(seconds) / recovered() tell the person what is going on."""
+
+    def __init__(self, seconds: float, notify=None, recovered=None):
+        self.deadline = time.monotonic() + seconds
+        self._notify, self._recovered = notify, recovered
+        self.told = False
+        self._waiters, self._since, self._total = 0, 0.0, 0.0
+
+    def left(self) -> float:
+        cap = _CAP.get()
+        return (self.deadline if cap is None else min(self.deadline, cap)) - time.monotonic()
+
+    def waited(self) -> float:
+        """Seconds spent waiting on Roblox (requests waiting side by side count once)."""
+        return self._total + (time.monotonic() - self._since if self._waiters else 0.0)
+
+    async def pause(self, seconds: float):
+        if not self._waiters:
+            self._since = time.monotonic()
+        self._waiters += 1
+        try:
+            if self._notify and not self.told and seconds >= 3:
+                self.told = True
+                await self._tell(self._notify, seconds)
+            await asyncio.sleep(seconds)
+        finally:
+            self._waiters -= 1
+            if not self._waiters:
+                self._total += time.monotonic() - self._since
+
+    async def success(self):
+        if self.told and self._recovered:
+            callback, self._recovered = self._recovered, None  # once
+            await self._tell(callback)
+
+    async def _tell(self, callback, *args):
+        try:
+            await callback(*args)
+        except Exception as e:  # a failed notice must never fail the job
+            print(f"[patience] couldn't send a notice: {e!r}")
+
+
+_PATIENCE: contextvars.ContextVar = contextvars.ContextVar("roblox_patience", default=None)
+_CAP: contextvars.ContextVar = contextvars.ContextVar("roblox_patience_cap", default=None)
+
+
+@contextlib.contextmanager
+def patient(seconds: float, notify=None, recovered=None):
+    """Roblox requests made inside retry until they succeed or `seconds` pass. An outer patience is kept."""
+    if _PATIENCE.get() is not None:
+        yield
+        return
+    token = _PATIENCE.set(Patience(seconds, notify, recovered))
+    try:
+        yield
+    finally:
+        _PATIENCE.reset(token)
+
+
+@contextlib.contextmanager
+def patience_cap(seconds: float):
+    """Inside, never wait longer than `seconds`, whatever the outer patience allows."""
+    end = time.monotonic() + seconds
+    cap = _CAP.get()
+    token = _CAP.set(end if cap is None else min(cap, end))
+    try:
+        yield
+    finally:
+        _CAP.reset(token)
+
+
+def command_patience(interaction: discord.Interaction):
+    """Called for every slash command (main.py): it waits out rate limits and says so while it does."""
+    age = (discord.utils.utcnow() - interaction.created_at).total_seconds()
+
+    async def notify(seconds: float):
+        if interaction.response.is_done():
+            await interaction.edit_original_response(
+                content=f"⏳ Roblox is rate limiting me. I'll keep retrying (next try <t:{int(time.time() + seconds) + 1}:R>), "
+                        "no need to run the command again."
+            )
+
+    async def recovered():
+        await interaction.edit_original_response(content="✅ Roblox answered. Your result follows below.")
+
+    _FAST.set(True)  # a person is waiting
+    _PATIENCE.set(Patience(COMMAND_PATIENCE - age, notify, recovered))
+
+
+BUSY = "Roblox is still rate limiting me after a long wait. Please try again in a few minutes."
+
+
 _inflight: dict = {}  # request -> task, while it is running
 
 
-async def request_json(url: str, headers: dict = None, retries: int = 2):
-    """_fetch_json, except that identical requests made at the same time are sent to Roblox once and share the answer.
+async def _attempt(url: str, headers: Optional[dict]):
+    """One request to Roblox. Identical requests made at the same time are sent once and share the answer.
     A person's request never joins a background one, so it never waits in the background line."""
-    key = (url, bool(headers), retries, _FAST.get(), _HUNT.get())
+    key = (url, bool(headers), _FAST.get(), _HUNT.get())
     if (task := _inflight.get(key)) is None:
-        task = _inflight[key] = asyncio.create_task(_fetch_json(url, headers, retries))
+        task = _inflight[key] = asyncio.create_task(_fetch_json(url, headers))
 
         def done(t):
             _inflight.pop(key, None)
@@ -565,22 +681,55 @@ async def request_json(url: str, headers: dict = None, retries: int = 2):
     return await asyncio.shield(task)  # one waiter cancelling must not cancel the others
 
 
-async def _fetch_json(url: str, headers: dict = None, retries: int = 2):
-    """GET json, paced per API. On HTTP 429 the whole API pauses for Retry-After (up to 15s) and the request retries."""
+async def request_json(url: str, headers: dict = None, retries: int = 2):
+    """GET json. With patience (see above) a rate limit is retried until the deadline and timeouts / 5xx up to
+    ERROR_RETRIES times. Without it: `retries` retries, and only for rate limits of 15s or less.
+    4xx answers such as 404 are never retried."""
+    gate, patience = _gate_for(url), _PATIENCE.get()
+    limited = errors = 0
+    while True:
+        if patience is not None and (pause := gate.penalty()) > 0:  # this API is already paused
+            if pause >= patience.left():
+                raise RateLimited(BUSY)
+            await patience.pause(pause)
+        try:
+            data = await _attempt(url, headers)
+        except RateLimited as e:
+            limited += 1
+            if patience is None:
+                if limited > retries or e.wait > 15:
+                    raise
+                continue  # the gate does the waiting
+            delay = max(e.wait, gate.penalty()) + min(30, 2 * (limited - 1))  # back off harder each time
+            if delay >= patience.left():
+                raise RateLimited(BUSY, e.wait) from e
+            await patience.pause(delay)
+        except (aiohttp.ClientError, asyncio.TimeoutError) as e:
+            temporary = not isinstance(e, aiohttp.ClientResponseError) or e.status >= 500
+            errors += 1
+            delay = min(30, 2 ** errors)
+            if patience is None or not temporary or errors > ERROR_RETRIES or delay >= patience.left():
+                raise
+            await patience.pause(delay)
+        else:
+            if patience is not None:
+                await patience.success()
+            return data
+
+
+async def _fetch_json(url: str, headers: dict = None):
+    """One GET, paced per API. On HTTP 429 the whole API pauses for Retry-After."""
     gate, session = _gate_for(url), get_session()
-    for attempt in range(retries + 1):
-        await gate.wait()
-        # a request carrying the Roblox cookie never follows redirects (the cookie must not travel elsewhere)
-        async with session.get(url, headers=headers, allow_redirects=not headers) as r:
-            if r.status == 429:
-                wait = _retry_after(r)
-                gate.limited(wait)
-                if attempt < retries and wait <= 15:
-                    continue
-                raise RateLimited(f"Roblox is rate limiting me, try again in about {int(wait)}s.")
-            r.raise_for_status()
-            gate.ok()
-            return await r.json(content_type=None)
+    await gate.wait()
+    # a request carrying the Roblox cookie never follows redirects (the cookie must not travel elsewhere)
+    async with session.get(url, headers=headers, allow_redirects=not headers) as r:
+        if r.status == 429:
+            wait = _retry_after(r)
+            gate.limited(wait)
+            raise RateLimited(f"Roblox is rate limiting me, try again in about {int(wait)}s.", wait)
+        r.raise_for_status()
+        gate.ok()
+        return await r.json(content_type=None)
 
 
 async def safe_json(url: str, label: str, headers: dict = None, retries: int = 2):
@@ -875,11 +1024,12 @@ async def _nothing() -> dict:
 async def _fetch_extras(ids: str, thumbs: int):
     """Votes, icons and screenshots for one or many universes at once -> three dicts keyed by universe id.
     Optional: a failure just leaves gaps."""
-    votes, icons, shots = await asyncio.gather(
-        safe_json(_VOTES_URL.format(ids=ids), "votes"),
-        safe_json(_ICONS_URL.format(ids=ids), "icons"),
-        safe_json(_THUMBS_URL.format(ids=ids, count=thumbs), "thumbnails") if thumbs else _nothing(),
-    )
+    with patience_cap(OPTIONAL_PATIENCE):
+        votes, icons, shots = await asyncio.gather(
+            safe_json(_VOTES_URL.format(ids=ids), "votes"),
+            safe_json(_ICONS_URL.format(ids=ids), "icons"),
+            safe_json(_THUMBS_URL.format(ids=ids, count=thumbs), "thumbnails") if thumbs else _nothing(),
+        )
     votes, icons, shots = votes or {}, icons or {}, shots or {}
     return (
         {v["id"]: v for v in votes.get("data", []) if "id" in v},
@@ -1344,7 +1494,7 @@ async def _details_batch(ids: list, budget: dict, depth: int = 0) -> list:
         warn(f"[game-details] {e}")
         budget["left"] = 0
     except aiohttp.ClientResponseError as e:
-        if e.status == 400 and len(ids) > 1 and depth < 3:
+        if e.status == 400 and len(ids) > 1 and depth < 6:  # 2**6 > 50: a bad id ends up alone
             mid = len(ids) // 2
             halves = await asyncio.gather(_details_batch(ids[:mid], budget, depth + 1), _details_batch(ids[mid:], budget, depth + 1))
             return halves[0] + halves[1]
@@ -1500,10 +1650,18 @@ class _Budget:
     known_none: int = 0
     cached: int = 0
     unchecked: set = field(default_factory=set)
+    patience: Optional[Patience] = field(default_factory=lambda: _PATIENCE.get())
+
+    def __post_init__(self):
+        self._waited0 = self.patience.waited() if self.patience else 0.0
+
+    def _paused(self) -> float:
+        """Time spent waiting on Roblox doesn't count against the deadline."""
+        return self.patience.waited() - self._waited0 if self.patience else 0.0
 
     @property
     def spent(self) -> bool:
-        return self.checks <= 0 or self.strikes >= STRIKE_LIMIT or time.monotonic() > self.deadline
+        return self.checks <= 0 or self.strikes >= STRIKE_LIMIT or time.monotonic() > self.deadline + self._paused()
 
 
 async def _check_game(g: dict, links_by_id: dict, budget: _Budget):
@@ -1710,10 +1868,12 @@ async def _finish_cycle(bot, aged: list, post: bool, report: dict):
     global _match_lock
     _match_lock = _match_lock or asyncio.Lock()
     async with _match_lock:  # never two matching passes at once (they share the posted / pending memory)
-        links_by_id = await _match_and_post(bot, aged, post, report)
+        with patient(FEED_PATIENCE):
+            links_by_id = await _match_and_post(bot, aged, post, report)
         if post:  # /remind-on-discord: tell people whose game has linked a Discord since they asked
             try:
-                await check_discord_reminders(bot, links_by_id)
+                with patient(FEED_PATIENCE):
+                    await check_discord_reminders(bot, links_by_id)
             except Exception:
                 traceback.print_exc()
         await db.flush()
@@ -1733,7 +1893,8 @@ async def _run_cycle(bot, post: bool, background: bool = False) -> dict:
     # only while already tracked (the watch loop samples them) or recently seen below the tracking minimum.
     tracked = await db.tracked_ids()
     fresh = [i for i in ids if not (db.is_never(i) and (i in tracked or db.recently_low(i)))]
-    games = await fetch_game_details(list(dict.fromkeys(fresh + _pending_ids(time.time()))))  # plus last scan's unchecked matches
+    with patient(FEED_PATIENCE):
+        games = await fetch_game_details(list(dict.fromkeys(fresh + _pending_ids(time.time()))))  # plus last scan's unchecked matches
     aged = await ingest(games)
     sorts_read = sum(n for n, _ in report["charts"].values())
     report.update(found=len(ids), details=len(games), skipped=len(ids) - len(fresh), posted_mode=post, feeds=[])
@@ -1802,6 +1963,8 @@ async def _feed_loop(bot):
 _NUM = r"(\d[\d,_]*(?:\.\d+)?)\s*([kKmM]?)"
 _RANGE_RE = re.compile(rf"^\s*{_NUM}\s*(?:-|–|—|to)\s*{_NUM}\s*$")
 _MULT = {"": 1, "k": 1_000, "m": 1_000_000}
+MAX_NUMBER = 10**15  # larger typed numbers are treated as this
+MAX_TERM_LENGTH = 50  # characters per keyword
 BLANK_WORDS = {"null", "none"}  # typed into an optional input they mean "leave it blank"
 _search_lock: Optional[asyncio.Lock] = None  # one hunt at a time, so /search can't flood Roblox
 SORTS = {"ccu": "Most players", "newest": "Recently updated", "visits": "Most visits"}
@@ -1815,7 +1978,7 @@ class InputError(Exception):
 
 
 def _number(digits: str, suffix: str):
-    value = float(digits.replace(",", "").replace("_", "")) * _MULT[suffix.lower()]
+    value = min(float(digits.replace(",", "").replace("_", "")) * _MULT[suffix.lower()], MAX_NUMBER)  # keeps SQLite happy
     return int(value) if value == int(value) else value
 
 
@@ -1845,7 +2008,7 @@ def parse_search_terms(text: Optional[str]) -> tuple:
     include, exclude = [], []
     for m in _TERM_RE.finditer(text.casefold()):
         neg, term = (m.group(1), m.group(2)) if m.group(2) is not None else (m.group(3), m.group(4))
-        term = " ".join(term.split())
+        term = " ".join(term.split())[:MAX_TERM_LENGTH].strip()
         if term and term != "-":
             (exclude if neg else include).append(term)
     include, exclude = tuple(dict.fromkeys(include)), tuple(dict.fromkeys(exclude))
@@ -2033,6 +2196,7 @@ class _Hunt:
         self.last_novel = time.monotonic()
 
     async def _explore_loop(self):
+        _PATIENCE.set(None)  # discovery just moves on to another query
         while self.left() > 0:
             try:
                 if _GATES["explore"].penalty() >= MAX_PAUSE:
@@ -2059,6 +2223,7 @@ class _Hunt:
                 await asyncio.sleep(2)
 
     async def _search_loop(self):
+        _PATIENCE.set(None)
         while self.left() > 0:
             try:
                 if _GATES["search"].penalty() >= MAX_PAUSE:
@@ -2251,7 +2416,16 @@ async def find_games(limit: int, rules: dict, status=None, on_found=None, max_se
     """-> (games to show, {universe id: links}, info). Hunts until `limit` games with a Discord are found.
     on_found(games, links) is awaited with each batch of hits as they come in (to post them right away)."""
     hunt = _Hunt(limit, rules, status, on_found, max_seconds)
-    await hunt.run()
+
+    async def waiting(seconds: float):
+        if status:
+            await status(f"⏳ Roblox asked me to slow down, retrying... ({len(hunt.links)}/{limit} so far)")
+
+    token = _PATIENCE.set(Patience(max_seconds, waiting))  # the hunt reports progress itself
+    try:
+        await hunt.run()
+    finally:
+        _PATIENCE.reset(token)
     if on_found is None:  # sorted search: nothing is posted yet, so check the claims one last time
         await hunt.drop_locked()
     ranked = _ranked(hunt.live.values(), rules, (), rules.get("sort", "ccu"))
@@ -2463,34 +2637,39 @@ async def sample_watched(bot, slot: int):
         return
     started = time.monotonic()
     token = _HUNT.set(True)  # this task only: the sampler's requests go ahead of the background feed scan's
-    # people's games first; the auto-tracked rest shuffled, so a slow round never leaves out the same ones every time
-    rows.sort(key=lambda w: (w["added_by"] == 0, random.random()))
-    # games the feed or /search read moments ago don't need asking again
-    fresh = await db.recent_ccu(int(time.time()) - SAMPLE_REUSE_SECONDS)
-    games: list = []
-    saved: set = set()
+    # keep retrying until shortly before the next mark
+    patience = _PATIENCE.set(Patience(slot + WATCH_INTERVAL - 60 - time.time()))
+    try:
+        # people's games first; the auto-tracked rest shuffled, so a slow round never leaves out the same ones every time
+        rows.sort(key=lambda w: (w["added_by"] == 0, random.random()))
+        # games the feed or /search read moments ago don't need asking again
+        fresh = await db.recent_ccu(int(time.time()) - SAMPLE_REUSE_SECONDS)
+        games: list = []
+        saved: set = set()
 
-    async def save(ccu: dict):
-        if ccu:
-            await db.add_samples([(uid, slot, c) for uid, c in ccu.items()])
-            saved.update(ccu)
-            await _fire_alarms(bot, ccu)
+        async def save(ccu: dict):
+            if ccu:
+                await db.add_samples([(uid, slot, c) for uid, c in ccu.items()])
+                saved.update(ccu)
+                await _fire_alarms(bot, ccu)
 
-    async def read(ids: list):
-        # stop in time for the next mark (the batches already saved are kept)
-        for i in range(0, len(ids), SAMPLE_BATCH):
-            if time.time() > slot + WATCH_INTERVAL - 60:
-                return
-            part = ids[i : i + SAMPLE_BATCH]
-            got = await fetch_game_details(part, budget=len(part) // DETAILS_CHUNK + 5)
-            games.extend(got)
-            await save({g["id"]: g.get("playing", 0) for g in got})
+        async def read(ids: list):
+            # stop in time for the next mark (the batches already saved are kept)
+            for i in range(0, len(ids), SAMPLE_BATCH):
+                if time.time() > slot + WATCH_INTERVAL - 60:
+                    return
+                part = ids[i : i + SAMPLE_BATCH]
+                got = await fetch_game_details(part, budget=len(part) // DETAILS_CHUNK + 5)
+                games.extend(got)
+                await save({g["id"]: g.get("playing", 0) for g in got})
 
-    await save({w["uid"]: fresh[w["uid"]] for w in rows if w["uid"] in fresh})
-    await read([w["uid"] for w in rows if w["uid"] not in fresh])
-    await read([w["uid"] for w in rows if w["uid"] not in saved])  # one retry for batches Roblox refused
-    print(f"[ccu] saved {len(saved):,} of {len(rows):,} tracked games in {time.monotonic() - started:.0f}s")
-    _HUNT.reset(token)  # the feed pass started below runs at normal priority
+        await save({w["uid"]: fresh[w["uid"]] for w in rows if w["uid"] in fresh})
+        await read([w["uid"] for w in rows if w["uid"] not in fresh])
+        await read([w["uid"] for w in rows if w["uid"] not in saved])  # one retry for batches Roblox refused
+        print(f"[ccu] saved {len(saved):,} of {len(rows):,} tracked games in {time.monotonic() - started:.0f}s")
+    finally:  # the feed pass started below runs at normal priority
+        _HUNT.reset(token)
+        _PATIENCE.reset(patience)
     _start_tracked_feed(bot, games)
 
 
@@ -2511,7 +2690,8 @@ def _start_tracked_feed(bot, games: list):
         _match_lock = _match_lock or asyncio.Lock()
         async with _match_lock:  # never at the same time as another matching pass (a scan's discovery may run meanwhile)
             report: dict = {"feeds": []}
-            await _match_and_post(bot, aged, True, report)
+            with patient(FEED_PATIENCE):
+                await _match_and_post(bot, aged, True, report)
             await db.flush()
             print(f"[feed] tracked-games pass: {len(games)} games read, {len(_queue)} waiting to be sent")
 
@@ -2629,7 +2809,7 @@ async def watch_command(
 @scouts_only()
 async def unwatch_command(interaction: discord.Interaction, game: str, alarm_only: bool = False):
     user_id = interaction.user.id
-    if not (game.isdigit() and len(game) <= 18):  # 18 digits always fit SQLite's integer range
+    if not (game.isdecimal() and len(game) <= 18):  # 18 digits always fit SQLite's integer range
         return await interaction.response.send_message("Pick a game from the list.", ephemeral=True)
     await interaction.response.defer(ephemeral=True)
     if alarm_only:
@@ -2911,11 +3091,15 @@ async def _live_search(query: str, limit: int = 10) -> list:
             f"{SEARCH_URL}?searchQuery={quote(query[:100])}&sessionId={uuid.uuid4()}&pageType=all", "stats-search", retries=1
         )
     except (aiohttp.ClientError, asyncio.TimeoutError):
-        return []
+        result = None
+    if result is None and _PATIENCE.get() is not None:
+        raise GameStatsError(BUSY)
     if not result:
         return []
     ids = list(dict.fromkeys(int(i) for i in await asyncio.to_thread(_universe_ids, result) if str(i).isdigit()))[:limit]
     games = await fetch_game_details(ids, budget=2) if ids else []
+    if ids and not games and _PATIENCE.get() is not None:
+        raise GameStatsError(BUSY)
     order = {uid: n for n, uid in enumerate(ids)}  # keep Roblox's own ranking
     games = sorted((g for g in games if g.get("rootPlaceId")), key=lambda g: order.get(g.get("id"), 99))
     for g in games:  # the place -> universe id is now known, so opening one of these games skips that lookup
@@ -2926,15 +3110,45 @@ async def _live_search(query: str, limit: int = 10) -> list:
     return games
 
 
+_TAGS_RE = re.compile(r"\[[^\]]*\]|\([^)]*\)")  # "[UPD]", "(2x)" and the like in game names
+
+
+def best_match(query: str, games: list, need_all: bool = False) -> Optional[dict]:
+    """The game a typed name most likely means. Ranked: the name itself (ignoring tags, emojis and punctuation),
+    a name starting with it, holding it as a phrase, holding every typed word. Among equals the one with the most
+    players wins, so the real game beats its copies. Nothing fits: Roblox's top result (None with need_all)."""
+    wanted = _squash(query)
+    words = wanted.split()
+
+    def tier(g: dict) -> int:
+        full = g.get("name") or ""
+        name = _squash(_TAGS_RE.sub(" ", full))
+        if not words:
+            return 0
+        if name == wanted:
+            return 4
+        if name.startswith(wanted + " "):
+            return 3
+        if f" {wanted} " in f" {name} ":
+            return 2
+        return int(all(w in _squash(full) for w in words))
+
+    ranked = [(tier(g), g.get("playing", 0), -i, g) for i, g in enumerate(games)]
+    fits = [r for r in ranked if r[0]]
+    if fits:
+        return max(fits, key=lambda r: r[:3])[3]
+    return None if need_all or not games else games[0]
+
+
 async def resolve_game_query(query: str) -> str:
     """A Roblox link, a bare place id or a game name -> a roblox.com/games link. Names use Roblox's own search
-    (any public game): exact name first, then names holding every typed word, then Roblox's top result."""
+    (any public game), ranked by best_match()."""
     query = (query or "").strip()
     if not query:
         raise GameStatsError("Give me a Roblox game link or a game name.")
     if PLACE_RE.search(query):
         return query
-    if query.isdigit() and len(query) <= 18:  # a bare place id
+    if query.isdecimal() and len(query) <= 18:  # a bare place id
         return f"https://www.roblox.com/games/{query}"
     games = await _live_search(query)
     if not games:
@@ -2942,11 +3156,7 @@ async def resolve_game_query(query: str) -> str:
             f"I couldn't find a game called **{discord.utils.escape_markdown(query[:80])}**. "
             "Try more of its name, or paste its Roblox link."
         )
-    low, words = query.casefold(), query.casefold().split()
-    exact = [g for g in games if (g.get("name") or "").casefold() == low]
-    fits = [g for g in games if all(w in (g.get("name") or "").casefold() for w in words)]
-    best = (exact or fits or games)[0]
-    return f"https://www.roblox.com/games/{best['rootPlaceId']}"
+    return f"https://www.roblox.com/games/{best_match(query, games)['rootPlaceId']}"
 
 
 @app_commands.command(name="stats", description="Show public stats for a Roblox game")
@@ -2955,6 +3165,7 @@ async def resolve_game_query(query: str) -> str:
     prompt="(Optional) Show the outreach message container (default: yes). Set to False to hide it; the game link stays",
 )
 @app_commands.checks.cooldown(1, 5.0)  # per user: spamming it would get the bot rate limited by Roblox
+@scouts_only()
 async def stats(interaction: discord.Interaction, game: str, prompt: bool = True):
     await interaction.response.defer()
     try:
@@ -2985,7 +3196,7 @@ async def _stats_games(interaction: discord.Interaction, current: str):
             add(w["name"], w["place_id"])
     except Exception as e:
         warn(f"[stats-autocomplete] {e!r}")
-    if len(current) >= 2 and not current.isdigit():
+    if len(current) >= 2 and not current.isdecimal():
         try:  # Discord gives autocomplete 3 seconds: past that, tracked games alone are shown
             for g in await asyncio.wait_for(_live_search(current), timeout=2.2):
                 add(g.get("name"), g.get("rootPlaceId"))

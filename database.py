@@ -57,7 +57,7 @@ DROP TABLE IF EXISTS claims;  -- the old Messaged / claim system is gone
 CREATE TABLE IF NOT EXISTS submissions (
     uid INTEGER PRIMARY KEY, name TEXT NOT NULL, place_id INTEGER NOT NULL, owner_id INTEGER, owner_name TEXT,
     owner_discord_id INTEGER NOT NULL, deal TEXT NOT NULL, scout_id INTEGER NOT NULL, submitted_at INTEGER NOT NULL,
-    channel_id INTEGER, closed_at INTEGER, closed_by INTEGER);
+    channel_id INTEGER, closed_at INTEGER, closed_by INTEGER, note TEXT);
 CREATE INDEX IF NOT EXISTS submissions_channel ON submissions(channel_id);
 CREATE TABLE IF NOT EXISTS discord_cache (uid INTEGER PRIMARY KEY, found_at INTEGER NOT NULL, links TEXT);
 CREATE TABLE IF NOT EXISTS never (uid INTEGER PRIMARY KEY, at INTEGER NOT NULL);
@@ -191,6 +191,8 @@ def _connect():
     conn.executescript(SCHEMA)
     if "thread_url" in {r["name"] for r in conn.execute("PRAGMA table_info(claimed_games)")}:  # claims had threads before
         conn.execute("ALTER TABLE claimed_games RENAME COLUMN thread_url TO card_url")
+    if "note" not in {r["name"] for r in conn.execute("PRAGMA table_info(submissions)")}:  # /submit-game had no message before
+        conn.execute("ALTER TABLE submissions ADD COLUMN note TEXT")
     if "status" not in {r["name"] for r in conn.execute("PRAGMA table_info(game_gcs)")}:
         # /mark used to only make GCs, always with a studio: rebuild the table (every old row becomes status 'GC')
         conn.executescript(
@@ -282,7 +284,8 @@ def _import_legacy(conn):
                  r.get("channel_id"), r.get("closed_at"), r.get("closed_by"))
                 for uid, r in old.items()
             ]
-            conn.executemany("INSERT OR IGNORE INTO submissions VALUES (?,?,?,?,?,?,?,?,?,?,?,?)", rows)
+            conn.executemany("INSERT OR IGNORE INTO submissions (uid, name, place_id, owner_id, owner_name, owner_discord_id, deal, "
+                             "scout_id, submitted_at, channel_id, closed_at, closed_by) VALUES (?,?,?,?,?,?,?,?,?,?,?,?)", rows)
             os.replace(path, path + ".imported")
             print(f"[db] imported {len(rows)} submissions from submitted_games.json")
         except Exception as e:
@@ -312,7 +315,7 @@ async def close():
 
 # ------------------------------------------------------------------ submissions
 
-_SUB_COLS = ("uid", "name", "place_id", "owner_id", "owner_name", "owner_discord_id", "deal", "scout_id", "submitted_at")
+_SUB_COLS = ("uid", "name", "place_id", "owner_id", "owner_name", "owner_discord_id", "deal", "scout_id", "submitted_at", "note")
 
 
 async def _one(sql: str, args) -> Optional[dict]:
@@ -849,11 +852,16 @@ async def auto_track(rows) -> int:
     now = int(time.time())
 
     def work(c):
-        room = MAX_AUTO_TRACK - c.execute("SELECT COUNT(*) FROM watches WHERE added_by = 0").fetchone()[0]
-        if room <= 0:
+        unique = {r[0]: r for r in rows}
+        ids = list(unique)
+        for i in range(0, len(ids), 500):  # look up only these games, never the whole watch list
+            chunk = ids[i : i + 500]
+            for (uid,) in c.execute(f"SELECT uid FROM watches WHERE uid IN ({', '.join('?' * len(chunk))})", chunk):
+                unique.pop(uid, None)
+        if not unique:
             return 0
-        known = {r[0] for r in c.execute("SELECT uid FROM watches")}
-        new = list({r[0]: r for r in rows if r[0] not in known}.values())[:room]
+        room = MAX_AUTO_TRACK - c.execute("SELECT COUNT(*) FROM watches WHERE added_by = 0").fetchone()[0]
+        new = list(unique.values())[: max(0, room)]
         c.executemany("INSERT OR IGNORE INTO watches VALUES (?, ?, ?, 0, ?)", [(u, n, int(p), now) for u, n, p, _ in new])
         c.executemany("INSERT OR REPLACE INTO samples VALUES (?, ?, ?)", [(u, slot_of(now), ccu) for u, _, _, ccu in new])
         return len(new)
@@ -1039,6 +1047,13 @@ EXPORT_GZ_ROWS = 50_000  # tables bigger than this are exported gzip-compressed
 EXPORT_CHECK_EVERY = 2000  # rows between size checks while writing
 
 
+def _csv_safe(value):
+    """Spreadsheet programs run cells that look like formulas, and game names are written by strangers."""
+    if isinstance(value, str) and value and (value[0] in "=@\t\r" or (value[0] in "+-" and any(c in value for c in "(|!"))):
+        return "'" + value
+    return value
+
+
 def _write_table(cur, cols: list, base: str, gz: bool, max_bytes: int) -> list:
     """Writes one table as CSV (split into parts if a part would pass max_bytes). Returns the file paths."""
     import csv
@@ -1072,7 +1087,7 @@ def _write_table(cur, cols: list, base: str, gz: bool, max_bytes: int) -> list:
     start()
     n = 0
     for row in cur:
-        state["writer"].writerow(row)
+        state["writer"].writerow([_csv_safe(v) for v in row])
         n += 1
         if n % EXPORT_CHECK_EVERY == 0 and size_now() > max_bytes * 0.95:
             finish()

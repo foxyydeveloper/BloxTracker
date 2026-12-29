@@ -42,11 +42,14 @@ class RoleLockedTree(app_commands.CommandTree):
     async def interaction_check(self, interaction: discord.Interaction) -> bool:
         if interaction.guild_id != feeds.GUILD_ID:
             raise app_commands.CheckFailure("This bot only works in its own server.")
-        if feeds.is_scout(interaction.user):
-            return True
-        if interaction.command is not None and interaction.command.name == "mark" and claims.is_executive(interaction.user):
-            return True
-        raise app_commands.CheckFailure("Only members with the scout role can use this bot.")
+        allowed = feeds.is_scout(interaction.user) or (
+            interaction.command is not None and interaction.command.name == "mark" and claims.is_executive(interaction.user)
+        )
+        if not allowed:
+            raise app_commands.CheckFailure("Only members with the scout role can use this bot.")
+        if interaction.type is discord.InteractionType.application_command:  # not autocomplete (3s limit)
+            feeds.command_patience(interaction)  # wait out Roblox rate limits instead of failing
+        return True
 
 
 class BloxBot(commands.Bot):

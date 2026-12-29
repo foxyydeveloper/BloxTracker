@@ -26,7 +26,7 @@ W, H, S = 960, 440, 2  # size in px, and the supersampling factor (drawn at 2x, 
 L, R, T, B = 78, 28, 112, 52  # plot margins
 BG, PANEL, GRID = (49, 51, 56), (43, 45, 49), (63, 65, 71)
 WHITE, MUTED, LINE = (255, 255, 255), (148, 155, 164), (88, 101, 242)
-AREA = tuple(int(b * 0.82 + l * 0.18) for b, l in zip(BG, LINE))
+AREA = tuple(int(back * 0.82 + fore * 0.18) for back, fore in zip(BG, LINE))
 GREEN, RED = (87, 242, 135), (237, 66, 69)
 PERIODS = [app_commands.Choice(name=n, value=v) for n, v in (("1 day", 1), ("3 days", 3), ("7 days", 7), ("14 days", 14))]
 
@@ -165,16 +165,17 @@ async def _search_roblox_by_name(text: str) -> Optional[dict]:
     result = await feeds.safe_json(
         f"{feeds.SEARCH_URL}?searchQuery={quote(text)}&sessionId={uuid.uuid4()}&pageType=all", "graph-search", retries=1
     )
+    if result is None:
+        raise GameStatsError(feeds.BUSY)
     if not result:
         return None
     ids = list(dict.fromkeys(int(i) for i in await asyncio.to_thread(feeds._universe_ids, result) if str(i).isdigit()))[:10]
     if not ids:
         return None
     games = await feeds.fetch_game_details(ids, budget=2)
-    words = text.lower().split()
-    fits = [g for g in games if all(w in (g.get("name") or "").lower() for w in words)]
-    exact = [g for g in fits if (g.get("name") or "").lower() == text.lower()]
-    return (exact or fits or [None])[0]
+    if not games:
+        raise GameStatsError(feeds.BUSY)
+    return feeds.best_match(text, games, need_all=True)
 
 
 @app_commands.command(name="ccu-graph", description="Graph a game's CCU history with 1d and 7d growth")
@@ -206,7 +207,7 @@ async def ccu_graph(
             f"CCU is saved every {feeds.WATCH_INTERVAL // 60} minutes: run this again in a while."
         )
 
-    if text.isdigit():
+    if text.isdecimal():
         watched = await db.watch(int(text)) if len(text) <= 18 else None  # 18 digits always fit SQLite's integer range
     elif PLACE_RE.search(text):  # a Roblox link
         try:

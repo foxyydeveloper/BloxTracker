@@ -183,6 +183,9 @@ class ListView(discord.ui.View):
 async def respond(interaction, params: dict, title: str = "🔎 Games", ephemeral: bool = True):
     """Builds the list and sends it. `interaction` needs response.defer / followup.send. Already deferred callers pass ephemeral as they like."""
     items, info = await build_list(params)
+    patience = feeds._PATIENCE.get()
+    if not items and info["candidates"] and patience and patience.told:
+        return await interaction.followup.send(feeds.BUSY, ephemeral=True)
     if not items:
         return await interaction.followup.send(
             f"No tracked games match that.\n-# {describe(params)}\nTry a wider range, fewer keywords, or allow games without a Discord. "

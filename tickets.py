@@ -7,7 +7,6 @@ channels) a numbered one is made. A game with an open ticket can't be submitted 
 """
 
 import asyncio
-import io
 import os
 import re
 import time
@@ -29,7 +28,7 @@ import database as db
 from claims import EXECUTIVE_ROLE_ID, is_executive
 from feeds import (
     ADMIN_ID, PLACE_RE, STAFF_ROLE_ID, THUMBNAILS, GameStatsError, GameView, admin_only, fetch_game_data, get_emoji,
-    is_admin, scouts_only,
+    is_admin, patience_cap, scouts_only,
 )
 
 Image.MAX_IMAGE_PIXELS = 40_000_000  # refuse decompression bombs
@@ -53,6 +52,7 @@ IMAGE_EXTS = (".png", ".jpg", ".jpeg", ".gif", ".webp")
 MAX_LOG_IMAGES = 20
 MAX_FILES_PER_MESSAGE = 10  # Discord's limit
 SEPARATOR_WIDTH = 120  # neon divider between joined /log images
+MAX_NOTE_LENGTH = 1000  # /submit-game message
 START_TIMEOUT, IDLE_TIMEOUT, TOTAL_COLLECT_SECONDS = 120, 60, 600  # /log: first upload, between uploads, hard cap (token dies at 15 min)
 FINISH_WORDS = {"skip", "done"}
 
@@ -61,6 +61,20 @@ def safe_ext(filename: str, default: str = ".png") -> str:
     """Upload extension, only if it is a known image type (it ends up in attachment:// URLs)."""
     ext = os.path.splitext(filename or "")[1].lower()
     return ext if ext in IMAGE_EXTS else default
+
+
+def _open_image(data: bytes) -> Image.Image:
+    """Opens a picture, refusing huge ones before they are unpacked (Pillow alone only warns up to twice the limit)."""
+    im = Image.open(BytesIO(data))
+    if im.width * im.height > Image.MAX_IMAGE_PIXELS:
+        raise ValueError("image is too large")
+    return im
+
+
+def clean_note(text: Optional[str]) -> Optional[str]:
+    """A scout's free text, safe to show: no markdown tricks (masked links), no pings, limited length."""
+    text = " ".join((text or "").split())[:MAX_NOTE_LENGTH]
+    return discord.utils.escape_mentions(discord.utils.escape_markdown(text)) if text else None
 
 
 def is_image(att) -> bool:
@@ -616,7 +630,7 @@ class Container:
 class InviteCard:
     """The invite embed. info is what Discord's invite lookup returned ({} = unknown, None = expired)."""
 
-    def __init__(self, code: str, info: Optional[dict]):
+    def __init__(self, info: Optional[dict]):
         self.info, self.w, self.h = info, 432, 132
 
     def draw(self, cv, x, y):
@@ -826,7 +840,7 @@ class MessageItem:
                 im = assets.get(("i", st["url"]))
                 body.append(ImageBlock(im, BG, (160, 160)) if im is not None else FileBlock(st["name"], 0))
             for code in _invite_codes(m.get("content", "")):
-                body.append(InviteCard(code, assets.get(("v", code), {})))
+                body.append(InviteCard(assets.get(("v", code), {})))
             for spec in m.get("cards", []):
                 if "blocks" in spec:
                     body.append(Container(spec, assets))
@@ -905,7 +919,7 @@ class MessageItem:
 class SummaryItem:
     """The channel's own welcome block, as the app shows it at the top."""
 
-    def __init__(self, channel_name, msgs, closed_by, reason, when, assets, topic=None):
+    def __init__(self, channel_name, closed_by, reason, assets, topic=None):
         width = CHAT_W - 2 * PAD
         about = f"This is the start of the #{channel_name} **private** channel." + (f" {topic}" if topic else "")
         self.parts = [
@@ -1025,7 +1039,7 @@ def make_pdf(pages: list, dpi: float) -> bytes:
         kids.append(no)
     objs[0] = b"<< /Type /Catalog /Pages 2 0 R >>"
     objs[1] = f"<< /Type /Pages /Kids [{' '.join(f'{k} 0 R' for k in kids)}] /Count {len(kids)} >>".encode()
-    out, offsets = io.BytesIO(), []
+    out, offsets = BytesIO(), []
     out.write(b"%PDF-1.4\n%\xe2\xe3\xcf\xd3\n")
     for i, data in enumerate(objs, 1):
         offsets.append(out.tell())
@@ -1263,7 +1277,7 @@ def _needs(msgs, extra_emoji=()) -> dict:
 
 def _decode(data: bytes, key) -> Optional[Image.Image]:
     try:
-        im = Image.open(io.BytesIO(data))
+        im = _open_image(data)
         im.load()
         im = im.convert("RGBA")
         im.thumbnail((128, 128) if key[0] in ("a", "e") else (1600, 1600), LANCZOS)
@@ -1360,7 +1374,7 @@ def _build_items(msgs, assets) -> list:
 def _render_pdf(msgs, assets, channel_name, closed_by, reason, size_limit, meta=None) -> bytes:
     meta, now = dict(meta or {}), datetime.now(timezone.utc)
     meta["members"] = list({m["author_id"]: m for m in msgs if not m["system"]}.values())
-    items = [SummaryItem(channel_name, msgs, closed_by, reason, now, assets, meta.get("topic"))] + _build_items(msgs, assets) + [FooterItem(now)]
+    items = [SummaryItem(channel_name, closed_by, reason, assets, meta.get("topic"))] + _build_items(msgs, assets) + [FooterItem(now)]
     shots = [im for url in _uploads(msgs) if (im := assets.get(("i", url))) is not None]
     items += [Screenshot(im, n, len(shots)) for n, im in enumerate(shots, 1)]
     pages, pdf = _paginate(items, PDF_PAGE_HEIGHT), b""
@@ -1371,7 +1385,7 @@ def _render_pdf(msgs, assets, channel_name, closed_by, reason, size_limit, meta=
             im = _render_page(page, n, len(pages), channel_name, meta, assets)
             if scale < 1:
                 im = im.resize((int(im.width * scale), int(im.height * scale)), LANCZOS)
-            buf = io.BytesIO()
+            buf = BytesIO()
             im.save(buf, "JPEG", quality=quality, subsampling=0, optimize=True)
             jpegs.append((buf.getvalue(), im.width, im.height))
         pdf = make_pdf(jpegs, PDF_DPI * SS * scale)
@@ -1597,7 +1611,10 @@ class SubmissionView(GameView):
     def __init__(self, data: dict, rec: dict):
         super().__init__(data, [], detailed=True)
         uid = rec["uid"]
-        link = lambda label, url, emoji: discord.ui.Button(style=discord.ButtonStyle.link, label=label, url=url, emoji=get_emoji(emoji))
+
+        def link(label, url, emoji):
+            return discord.ui.Button(style=discord.ButtonStyle.link, label=label, url=url, emoji=get_emoji(emoji))
+
         row = [
             link("Game Link", _game_link(rec), "roblox"),
             link("Creator Dashboard", f"https://create.roblox.com/dashboard/creations/experiences/{uid}/overview", "roblox"),
@@ -1609,9 +1626,11 @@ class SubmissionView(GameView):
             f"**Roblox Owner:** [{rec.get('owner_name') or 'Owner'}](https://www.roblox.com/users/{rec['owner_id']}/profile)"
             if rec.get("owner_id") else "**Roblox Owner:** unknown"
         )
+        note = [discord.ui.TextDisplay(f"**Message from the scout:**\n{rec['note']}")] if rec.get("note") else []
         top = discord.ui.Container(
             discord.ui.TextDisplay(f"## 📥 {discord.utils.escape_markdown(rec['name'])}\n-# New game submission"),
             discord.ui.TextDisplay("\n".join([f"**Scout:** <@{rec['scout_id']}>", owner, f"**Deal:** {rec['deal']}", f"**Submitted:** <t:{rec['submitted_at']}:R>"])),
+            *note,
             discord.ui.Separator(spacing=discord.SeparatorSpacing.small),
             discord.ui.ActionRow(*row),
             accent_colour=discord.Colour(0x5865F2),
@@ -1637,8 +1656,9 @@ class TranscriptView(discord.ui.LayoutView):
         people = f"**Scout** <@{rec['scout_id']}>\n" if rec else ""
         people += f"**Closed by** {closed_by.mention}\n**Reason** {reason}"
         span = _fmt_span(max(0, closed - opened))
+        note = [ui.Separator(), ui.TextDisplay(f"**Scout's message**\n{rec['note']}")] if rec and rec.get("note") else []
         parts = [
-            ui.TextDisplay(top), ui.Separator(), ui.TextDisplay(people),
+            ui.TextDisplay(top), ui.Separator(), ui.TextDisplay(people), *note,
             ui.TextDisplay(f"**Opened** <t:{opened}:f>\n**Closed** <t:{closed}:f> (<t:{closed}:R>)"),
             ui.TextDisplay(f"-# Open for {span} • {t.count:,} messages"),
         ]
@@ -1780,15 +1800,18 @@ async def _on_channel_delete(channel):
     link="Roblox game link",
     owner_id="The game owner's DISCORD user ID (17-20 digits; an @mention or discord.com/users/ link also works)",
     deal_type="What the owner is offering",
+    message="(Optional) Current offers, eval, or any extra note",
 )
 @app_commands.choices(deal_type=[app_commands.Choice(name=label, value=key) for key, label in DEAL_LABELS.items()])
 @app_commands.guild_only()
+@app_commands.checks.cooldown(1, 5.0)
 @scouts_only()
 async def submit_game(
     interaction: discord.Interaction,
     link: str,
     owner_id: str,
     deal_type: app_commands.Choice[str],
+    message: Optional[app_commands.Range[str, 1, MAX_NOTE_LENGTH]] = None,
 ):
     await interaction.response.defer(ephemeral=True)
 
@@ -1815,7 +1838,7 @@ async def submit_game(
     rec = {
         "uid": uid, "name": game["name"], "place_id": int(game["rootPlaceId"]), "owner_id": roblox_id,
         "owner_name": roblox_name, "owner_discord_id": owner_dc, "deal": DEAL_LABELS[deal_type.value],
-        "scout_id": interaction.user.id, "submitted_at": int(time.time()),
+        "scout_id": interaction.user.id, "submitted_at": int(time.time()), "note": clean_note(message),
     }
     if open_ticket := find_ticket(interaction.guild, uid):
         return await reply(f"⚠️ This game already has an open ticket: {open_ticket.mention}")
@@ -1836,7 +1859,7 @@ async def submit_game(
     try:
         ticket = await create_ticket(interaction, uid, game["name"])
         view = SubmissionView(data, rec)
-        message = await ticket.send(view=view, allowed_mentions=discord.AllowedMentions.none())
+        card = await ticket.send(view=view, allowed_mentions=discord.AllowedMentions.none())
         view.stop()  # the Close button is handled by the DynamicItem, so the view needn't stay in memory
     except Exception as e:
         if ticket:
@@ -1852,7 +1875,7 @@ async def submit_game(
 
     await db.attach_ticket(uid, ticket.id)  # the game stays blocked for new submissions until the ticket closes
     try:
-        await message.pin()
+        await card.pin()
         await ticket.send(
             f"{interaction.user.mention}, please submit stats (log the game) with `/log`. Let's hope for GC and keep up the good work! ^ ^",
             allowed_mentions=discord.AllowedMentions(users=[interaction.user]),
@@ -1864,6 +1887,7 @@ async def submit_game(
 
 @app_commands.command(name="transcript", description="Get a transcript of this submission ticket")
 @app_commands.guild_only()
+@app_commands.checks.cooldown(1, 30.0)  # drawing a long ticket is heavy work
 async def transcript(interaction: discord.Interaction):
     rec = await db.submission_by_channel(interaction.channel_id)
     if rec is None:
@@ -1885,7 +1909,7 @@ async def _find_submission(text: str) -> Optional[dict]:
     """A stored submission from a Roblox link, universe id or place id."""
     text = text.strip()
     match = PLACE_RE.search(text)
-    if not (place := match[1] if match else (text if text.isdigit() and len(text) <= 18 else None)):  # 18 digits fit SQLite
+    if not (place := match[1] if match else (text if text.isdecimal() and len(text) <= 18 else None)):  # 18 digits fit SQLite
         return None
     if rec := await db.submission(place) or await db.submission_by_place(place):
         return rec
@@ -1934,7 +1958,7 @@ async def remove_game_autocomplete(interaction: discord.Interaction, current: st
 
 def _merge_images(blobs: list) -> bytes:
     """Stitch images side by side with neon separators into one JPEG (runs in a thread)."""
-    imgs = [Image.open(BytesIO(b)).convert("RGB") for b in blobs]
+    imgs = [_open_image(b).convert("RGB") for b in blobs]
     height = min(im.height for im in imgs)
     imgs = [im if im.height == height else im.resize((max(1, round(im.width * height / im.height)), height), LANCZOS) for im in imgs]
     canvas = Image.new("RGB", (sum(im.width for im in imgs) + SEPARATOR_WIDTH * (len(imgs) - 1), height), (0, 0, 0))
@@ -2017,7 +2041,8 @@ async def collect_images(interaction: discord.Interaction) -> list:
 async def log(interaction: discord.Interaction, link: str):
     await interaction.response.defer(ephemeral=True)
     try:
-        data = await fetch_game_data(link, with_links=True)
+        with patience_cap(4 * 60):  # leaves time for the uploads before Discord's 15 minutes run out
+            data = await fetch_game_data(link, with_links=True)
     except GameStatsError as e:
         return await interaction.followup.send(str(e), ephemeral=True)
     await interaction.followup.send(
